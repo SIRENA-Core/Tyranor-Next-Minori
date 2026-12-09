@@ -1,7 +1,6 @@
 # Tyranor Next 集成说明（Minori 外置 APK 宿主）
 
-状态：**设计约定已定，宿主实现与验证仍在进行**。本文描述的是两端必须遵守的协议，
-不代表功能已完成、已适配或已验证。任何一项结论都要有设备/模拟器实测支撑后才可改写。
+状态：**宿主及契约已实现，已在 MuMu Android 15 / x86_64 完成核心流程验证；完整通关及 ARM64 真机尚未验证。** 各项范围见 [验收记录](validation.md)。
 
 角色划分：
 
@@ -76,7 +75,7 @@ GAME_KEY = lowercase_hex( SHA-256( profile + "\0" + canonicalPath )[0..12] )
 filesDir/games/<GAME_KEY>/userdata/
 ```
 
-- 存档、`system.dat` 类状态、用户设置全部落在这里；目录按需创建。
+- 槽位文件 `edenNNNN.sav` / 同名 `.png` 缩略图、`system.dat`、`settings.tsv` 与阅读/CG记录直接落在这里；目录按需创建。
 - `filesDir` 指应用内部存储（`Context.getFilesDir()`），不要用外部存储：Android 的共享存储
   与 app-specific 外部存储是 FUSE 挂载，不支持符号链接。
 - **不写游戏目录**：游戏目录当作只读资源树，只读取 `.paz`；不生成缓存、不改名、不删除文件。

@@ -2,7 +2,7 @@
 
 源自 [luoyily/ReMinori](https://github.com/luoyily/ReMinori) 的 Rust Minori 引擎，由 SIRENA-Core 独立维护，并为 Tyranor Next 提供 Android 外置宿主。本项目保留原提交历史、LICENSE 和作者署名；后续直接修改源码，不依赖上游更新、不维护补丁同步链路。
 
-**当前是 0.1.0-dev 开发版本，尚未完成《eden*》完整运行验收。** 已构建 Windows 程序、Android 双 ABI 原生库与 debug / 未签名 release APK。已实现汉化归档与混合编码、Android WMV3 流式视频后端，仍待模拟器完整验收，不能当作已验收版本发布。验证情况见 [开发状态](docs/development-status.md)。
+**当前是 0.1.0-dev 开发版本，尚未完整通关验收。** Windows / WASM 与 Android 双 ABI 构建、单测和 CI 已通过。MuMu Android 15 / x86_64 已验证中日文正文、OP 完整播放、存读档、设置保留和前后台恢复；中文连续快进至 `b005.sc`，约 13 分钟运行未见崩溃。结尾视频、二周目视频跳过、完整结局与 ARM64 真机尚未验证，不应宣传为全部兼容。详见 [开发状态](docs/development-status.md) 与 [验收记录](docs/validation.md)。
 
 ## 构建
 
