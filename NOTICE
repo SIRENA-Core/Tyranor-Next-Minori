@@ -30,7 +30,7 @@ LICENSE 全文必须原样保留，不得删除、替换或缩减为其它协议
 
 4. 本分支的改动范围
 ------------------
-相对上游，本分支新增（进行中，尚未完成、尚未验证、尚未发布）：
+相对上游，本分支新增以下实现（开发中、未发布；已验证范围见 docs/validation.md）：
 - Android 宿主层：`android/`、`crates/game` 的 Android 目标，入口组件
   `.MinoriLaunchActivity`，供 Tyranor Next 以外部 APK 引擎拉起。
 - 与 Tyranor Next 的启动协议常量与存档目录约定，见 `docs/tyn-integration.md`。
@@ -41,7 +41,7 @@ LICENSE 全文必须原样保留，不得删除、替换或缩减为其它协议
 ------------
 Rust 依赖（winit、wgpu、cpal、symphonia、fontdue、flate2 等）按各自 crate 的许可分发，
 其许可与版权归各自作者；构建产物中的许可清单以各依赖自带声明为准。
-本仓库不包含任何游戏资源、游戏数据、签名私钥或第三方素材。
+本仓库不包含任何游戏资源、游戏数据或签名私钥；随附开源字体见第 8 节。
 
 6. 游戏数据与商标
 ----------------
@@ -52,7 +52,7 @@ Rust 依赖（winit、wgpu、cpal、symphonia、fontdue、flate2 等）按各自
 7. 状态声明
 ----------
 当前版本为 `0.1.0-dev`（versionCode 1），属开发中状态，未发布、未正式签名。
-Android 宿主实现与验证仍在进行，不构成可用性或兼容性承诺。
+Android 宿主已在模拟器完成部分核心流程验证，尚未完整通关或完成真机覆盖；不构成全部兼容承诺。
 
 8. 内置字体
 ----------
