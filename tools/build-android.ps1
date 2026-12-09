@@ -2,7 +2,7 @@ param([switch]$Release)
 $ErrorActionPreference = 'Stop'
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
-    $buildArgs = @('ndk', '-t', 'arm64-v8a', '-t', 'x86_64', '--platform', '30', '-o', 'android/app/src/main/jniLibs', 'build', '-p', 'eden', '--lib', '-j', '2')
+    $buildArgs = @('ndk', '-t', 'arm64-v8a', '-t', 'x86_64', '--platform', '30', '--link-libcxx-shared', '-o', 'android/app/src/main/jniLibs', 'build', '-p', 'eden', '--lib', '-j', '2')
     if ($Release) { $buildArgs += '--release' }
     & cargo @buildArgs
     if ($LASTEXITCODE -ne 0) { throw 'Native Android build failed' }
