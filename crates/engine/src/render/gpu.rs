@@ -230,10 +230,20 @@ impl Renderer {
         let backends = std::env::var("EDEN_BACKEND")
             .ok()
             .and_then(|b| wgpu::Backends::from_bits(b.parse::<u32>().unwrap_or(0)))
-            .unwrap_or(wgpu::Backends::PRIMARY);
+            .unwrap_or(if cfg!(target_os = "android") {
+                // GLES avoids vendor Vulkan debug-utils crashes on Android emulators.
+                wgpu::Backends::GL
+            } else {
+                wgpu::Backends::PRIMARY
+            });
         let instance = wgpu::Instance::new(
             &wgpu::InstanceDescriptor {
                 backends,
+                flags: if cfg!(target_os = "android") {
+                    wgpu::InstanceFlags::empty()
+                } else {
+                    wgpu::InstanceFlags::default()
+                },
                 ..Default::default()
             },
         );
