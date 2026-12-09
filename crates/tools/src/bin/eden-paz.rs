@@ -76,10 +76,10 @@ fn common_for(slot: usize, path: Option<String>, xor_key: u8) -> Common {
 }
 fn open(c: &Common) -> anyhow::Result<PazArchive> {
     let pz = if c.slot == 9 {
-        PazArchive::open_main_with_material(&c.path, c.slot, c.xor_key)?
+        PazArchive::open_main_with_material(&c.path, c.slot, c.xor_key)
     } else {
-        PazArchive::open_main(&c.path, c.slot, c.xor_key)?
-    };
+        PazArchive::open_main(&c.path, c.slot, c.xor_key)
+    }.or_else(|_| PazArchive::open_auto(&c.path, c.slot, c.slot == 9))?;
     println!(
         "{}: prefix={:?} entries={}", c.path.display(), pz.prefix, pz.entries.len()
     );
@@ -227,7 +227,8 @@ fn cmd_dump_scripts(c: &Common, out: Option<String>) -> anyhow::Result<()> {
             );
             continue;
         }
-        let text = eden_formats::encoding::cp932_to_string(&data);
+        let translated = c.path.file_stem().is_some_and(|name| name.to_string_lossy().to_ascii_lowercase().ends_with("_cn"));
+        let text = if translated { eden_formats::ScriptIr::parse_chinese_bytes(&data).serialize() } else { eden_formats::encoding::cp932_to_string(&data) };
         let dest = out_dir.join(e.name.to_ascii_lowercase().replace(".sc", ".txt"));
         std::fs::write(dest, text)?;
         ok += 1;

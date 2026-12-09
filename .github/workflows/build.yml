@@ -44,6 +44,7 @@ jobs:
           targets: aarch64-linux-android,x86_64-linux-android
       - run: cargo install cargo-ndk --version 4.1.2 --locked -j 2
       - run: cargo ndk -t arm64-v8a -t x86_64 --platform 30 --link-libcxx-shared -o android/app/src/main/jniLibs build -p eden --lib --release --locked -j 2
+      - run: rm android/app/src/main/jniLibs/{arm64-v8a,x86_64}/libc++_shared.so
       - run: bash gradlew -p android assembleDebug assembleRelease --no-daemon --max-workers=2
       - uses: actions/upload-artifact@v4
         with:

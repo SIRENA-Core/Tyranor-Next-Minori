@@ -171,7 +171,7 @@ impl MovieSource {
                 Err(format!("movie source unavailable on this platform: {name}"))
             }
             MovieSource::File(path) => Ok(path.clone()),
-            MovieSource::Archive { archive, name, xor_key } => {
+            MovieSource::Archive { archive, name, xor_key: _ } => {
                 let metadata = std::fs::metadata(archive)
                     .map_err(|error| format!("stat {}: {error}", archive.display()))?;
                 let modified = metadata
@@ -204,7 +204,7 @@ impl MovieSource {
                     return Ok(output);
                 }
                 log::info!("解包影片 {safe_name} → {}", output.display());
-                let archive = PazArchive::open_main_with_material(archive, 9, *xor_key)
+                let archive = PazArchive::open_auto(archive, 9, true)
                     .map_err(|error| format!("open movie archive: {error}"))?;
                 let bytes = archive
                     .read(safe_name)
@@ -238,6 +238,8 @@ pub struct Vfs {
     override_mount: Option<OverrideMount>,
     xor_key: u8,
     archives: RefCell<HashMap<&'static str, Option<Rc<PazArchive>>>>,
+    translations: RefCell<HashMap<&'static str, Option<Rc<PazArchive>>>>,
+    chinese: bool,
     scripts: RefCell<HashMap<String, Option<Rc<ScriptIr>>>>,
     images: RefCell<HashMap<String, Option<Rc<Image>>>>,
     anis: RefCell<HashMap<String, Option<Rc<Ani>>>>,
@@ -254,6 +256,13 @@ impl Vfs {
         if !root.is_dir() {
             anyhow::bail!("游戏目录不存在: {}", root.display());
         }
+        let language = std::env::var("MINORI_LANGUAGE").unwrap_or_else(|_| "auto".into());
+        anyhow::ensure!(matches!(language.as_str(), "auto" | "ja" | "zh-CN"), "不支持的语言：{language}");
+        let chinese = language != "ja" && root.join("scr_cn.paz").is_file();
+        anyhow::ensure!(language != "zh-CN" || chinese, "游戏目录没有中文脚本归档 scr_cn.paz");
+        if chinese {
+            PazArchive::open_auto(&root.join("scr_cn.paz"), 0, false)?;
+        }
         let explicit_override = override_root.is_some();
         let override_root = override_root.unwrap_or_else(|| root.join("override"));
         let override_mount = if override_root.is_dir() {
@@ -268,6 +277,8 @@ impl Vfs {
             override_mount,
             xor_key: 0xAA,
             archives: RefCell::new(HashMap::new()),
+            translations: RefCell::new(HashMap::new()),
+            chinese,
             scripts: RefCell::new(HashMap::new()),
             images: RefCell::new(HashMap::new()),
             anis: RefCell::new(HashMap::new()),
@@ -276,8 +287,9 @@ impl Vfs {
     pub fn has_override(&self) -> bool {
         self.override_mount.is_some()
     }
+    pub fn is_chinese(&self) -> bool { self.chinese }
     pub fn has_script_overrides(&self) -> bool {
-        self.override_mount
+        self.chinese || self.override_mount
             .as_ref()
             .is_some_and(|mount| mount.files.keys().any(|key| key.starts_with("scr/")))
     }
@@ -297,7 +309,7 @@ impl Vfs {
         }
         let slot = SLOT_NAMES.iter().find(|(g, _)| *g == group).map(|(_, s)| *s)?;
         let path = self.root.join(format!("{group}.paz"));
-        let opened = PazArchive::open_main(&path, slot, self.xor_key)
+        let opened = PazArchive::open_auto(&path, slot, false)
             .map_err(|e| {
                 log::warn!("打开 {} 失败: {e}", path.display());
                 e
@@ -307,8 +319,22 @@ impl Vfs {
         arcs.insert(group, opened.clone());
         opened
     }
+    fn translation_archive(&self, group: &'static str) -> Option<Rc<PazArchive>> {
+        if !self.chinese { return None; }
+        if let Some(cached) = self.translations.borrow().get(group) { return cached.clone(); }
+        let slot = SLOT_NAMES.iter().find(|(g, _)| *g == group).map(|(_, s)| *s)?;
+        let path = self.root.join(format!("{group}_cn.paz"));
+        let opened = if path.is_file() {
+            match PazArchive::open_auto(&path, slot, false) {
+                Ok(archive) => Some(Rc::new(archive)),
+                Err(error) => { log::error!("汉化归档 {group}: {error}"); None }
+            }
+        } else { None };
+        self.translations.borrow_mut().insert(group, opened.clone());
+        opened
+    }
     fn read_entry(&self, group: &'static str, name: &str) -> Option<Vec<u8>> {
-        let arc = self.archive(group)?;
+        let arc = self.translation_archive(group).filter(|archive| archive.find(name).is_some()).or_else(|| self.archive(group))?;
         let entry = arc.find(name)?;
         let entry_name = entry.name.clone();
         let mut data = arc
@@ -365,6 +391,14 @@ impl Vfs {
                 return MovieSource::File(candidate);
             }
         }
+        if self.chinese {
+            let translated = self.root.join("mov_cn.paz");
+            if let Ok(archive) = PazArchive::open_auto(&translated, 9, true) {
+                if archive.find(safe_name).is_some() {
+                    return MovieSource::Archive { archive: translated, name: safe_name.to_ascii_lowercase(), xor_key: archive.xor_key };
+                }
+            }
+        }
         MovieSource::Archive {
             archive: self.root.join("mov.paz"),
             name: safe_name.to_ascii_lowercase(),
@@ -389,7 +423,9 @@ impl Vfs {
             }
         } else {
             self.read_entry("scr", &key)
-                .map(|bytes| Rc::new(ScriptIr::parse_bytes(&bytes)))
+                .map(|bytes| Rc::new(if self.translation_archive("scr").is_some_and(|archive| archive.find(&key).is_some()) {
+                    ScriptIr::parse_chinese_bytes(&bytes)
+                } else { ScriptIr::parse_bytes(&bytes) }))
         };
         self.scripts.borrow_mut().insert(key, ir.clone());
         ir

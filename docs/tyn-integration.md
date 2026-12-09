@@ -46,7 +46,7 @@ extras 全部为 `String`：
 | `com.tyranor.next.minori.extra.PROFILE` | 否 | 默认 `eden`，当前只有此 profile |
 | `com.tyranor.next.minori.extra.LANGUAGE` | 否 | `auto`（默认）/ `ja` / `zh-CN` |
 
-未知 extra 忽略；LANGUAGE 为预留字段，目前尚未选择汉化资源，不能据此验收中文支持。TITLE 当前未使用。
+未知 extra 忽略；LANGUAGE=auto 时有效 scr_cn.paz 存在则启用汉化叠加，否则日文；ja 强制原版；zh-CN 要求中文脚本存在，否则明确报错。TITLE 当前未使用。
 
 ### GAME_DIR 校验（宿主侧，必做）
 

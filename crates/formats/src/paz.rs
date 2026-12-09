@@ -1,11 +1,13 @@
 use crate::blowfish::{negate_key, Blowfish};
-use crate::paz_keys::{key_index, ARCHIVE_ORDER, DATA_KEYS_SLOT0, INDEX_KEYS_SLOT0};
+use crate::paz_keys::{key_index, ARCHIVE_ORDER, DATA_KEYS_SLOT0, DATA_KEYS_SLOTN, INDEX_KEYS_SLOT0, INDEX_KEYS_SLOTN};
 use flate2::read::ZlibDecoder;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Mutex;
 pub const PAZ_HEADER_LEN: usize = 36;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PazKeySet { Primary, Alternate }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PazEntry {
     pub name: String,
@@ -34,6 +36,7 @@ pub struct PazIndex {
     slot: usize,
     xor_key: u8,
     rc4_material: Option<[u8; 256]>,
+    key_set: PazKeySet,
 }
 impl PazIndex {
     pub fn parse_header(header: &[u8], xor_key: u8) -> Result<PazHeader, PazError> {
@@ -61,13 +64,20 @@ impl PazIndex {
         slot: usize,
         material: bool,
     ) -> Result<Self, PazError> {
+        Self::parse_index_with_keys(header, encrypted_index, slot, material, PazKeySet::Primary)
+    }
+    pub fn parse_index_with_keys(
+        header: PazHeader, encrypted_index: &[u8], slot: usize, material: bool, key_set: PazKeySet,
+    ) -> Result<Self, PazError> {
         let index_size = header.index_size as usize;
         if index_size < 4 || encrypted_index.len() != index_size {
             return Err(PazError::BadIndex);
         }
         let mut index = encrypted_index.to_vec();
         apply_file_xor(&mut index, header.xor_key);
-        Blowfish::new(&negate_key(&INDEX_KEYS_SLOT0[key_index(slot)]))
+        if slot >= ARCHIVE_ORDER.len() { return Err(PazError::BadIndex); }
+        let keys = match key_set { PazKeySet::Primary => &INDEX_KEYS_SLOT0, PazKeySet::Alternate => &INDEX_KEYS_SLOTN };
+        Blowfish::new(&negate_key(&keys[key_index(slot)]))
             .decrypt(&mut index);
         let count = u32::from_le_bytes(index[..4].try_into().unwrap()) as usize;
         let mut cursor = 4usize;
@@ -113,6 +123,7 @@ impl PazIndex {
                 });
         }
         Ok(Self {
+            key_set,
             prefix: header.prefix,
             entries,
             slot,
@@ -139,6 +150,7 @@ impl PazIndex {
         encrypted: &mut [u8],
     ) -> Result<Vec<u8>, PazError> {
         decode_entry_impl(
+            self.key_set,
             self.slot,
             self.xor_key,
             self.rc4_material.as_ref(),
@@ -238,8 +250,35 @@ pub struct PazArchive {
     source: FileRangeSource,
     slot: usize,
     rc4_material: Option<[u8; 256]>,
+    key_set: PazKeySet,
 }
 impl PazArchive {
+    /// A seekable decrypted view of a movie. Only the requested range is read;
+    /// the archive and movie are never extracted or copied to another file.
+    pub fn into_movie_reader(self, name: &str) -> Result<PazMovieReader, PazError> {
+        let entry = self.find(name).cloned().ok_or_else(|| PazError::EntryNotFound(name.into()))?;
+        let material = self.rc4_material.ok_or(PazError::BadIndex)?;
+        entry_read_len(true, &entry, self.source.len())?;
+        let mut header = self.source.read_range(entry.offset64(), (entry.size as usize).min(12))?;
+        apply_file_xor(&mut header, self.xor_key);
+        let stream = if is_plain_movie(&material, &header) { vec![0; 65536] } else { movie_key_stream(&material, &entry) };
+        Ok(PazMovieReader { source: self.source, offset: entry.offset64(), length: entry.size as u64, position: 0, xor_key: self.xor_key, stream })
+    }
+    /// Detect the archive's XOR byte and known key family by validating its index.
+    /// Selection depends on archive structure, never a machine-specific path.
+    pub fn open_auto(path: &Path, slot: usize, material: bool) -> Result<Self, PazError> {
+        let source = FileRangeSource::open(path)?;
+        let raw = source.read_range(0, PAZ_HEADER_LEN)?;
+        let header = PazIndex::parse_header(&raw, raw[35])?;
+        if !matches!(header.prefix.as_str(), "eden_main" | "eden_PlusMosaic") { return Err(PazError::BadIndex); }
+        let encrypted = source.read_range(PAZ_HEADER_LEN as u64, header.index_size as usize)?;
+        for key_set in [PazKeySet::Primary, PazKeySet::Alternate] {
+            let Ok(index) = PazIndex::parse_index_with_keys(header.clone(), &encrypted, slot, material, key_set) else { continue; };
+            if index.entries.iter().any(|entry| entry.name.is_empty() || index.entry_read_len(entry, source.len()).is_err()) { continue; }
+            return Ok(Self { prefix: index.prefix, xor_key: index.xor_key, entries: index.entries, source, slot, rc4_material: index.rc4_material, key_set });
+        }
+        Err(PazError::BadIndex)
+    }
     pub fn open_main(path: &Path, slot: usize, xor_key: u8) -> Result<Self, PazError> {
         Self::open_inner(path, slot, xor_key, false)
     }
@@ -263,6 +302,7 @@ impl PazArchive {
             .read_range(PAZ_HEADER_LEN as u64, header.index_size as usize)?;
         let index = PazIndex::parse_index(header, &raw_index, slot, material)?;
         Ok(Self {
+            key_set: index.key_set,
             prefix: index.prefix,
             xor_key: index.xor_key,
             entries: index.entries,
@@ -286,6 +326,7 @@ impl PazArchive {
         )?;
         let mut encrypted = self.source.read_range(entry.offset64(), length)?;
         decode_entry_impl(
+            self.key_set,
             self.slot,
             self.xor_key,
             self.rc4_material.as_ref(),
@@ -295,6 +336,78 @@ impl PazArchive {
     }
     pub fn group_name(slot: usize) -> &'static str {
         ARCHIVE_ORDER.get(slot).copied().unwrap_or("?")
+    }
+}
+pub struct PazMovieReader {
+    source: FileRangeSource,
+    offset: u64,
+    length: u64,
+    position: u64,
+    xor_key: u8,
+    stream: Vec<u8>,
+}
+impl PazMovieReader { pub fn len(&self) -> u64 { self.length } }
+impl Read for PazMovieReader {
+    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+        let count = output.len().min(self.length.saturating_sub(self.position) as usize);
+        if count == 0 { return Ok(0); }
+        let bytes = self.source.read_range(self.offset + self.position, count).map_err(std::io::Error::other)?;
+        for (i, (out, byte)) in output.iter_mut().zip(bytes).enumerate() {
+            *out = byte ^ self.xor_key ^ self.stream[((self.position + i as u64) & 0xffff) as usize];
+        }
+        self.position += count as u64;
+        Ok(count)
+    }
+}
+impl Seek for PazMovieReader {
+    fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
+        let next = match position { SeekFrom::Start(p) => p as i128, SeekFrom::End(p) => self.length as i128 + p as i128, SeekFrom::Current(p) => self.position as i128 + p as i128 };
+        if next < 0 || next > self.length as i128 { return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "movie seek outside archive entry")); }
+        self.position = next as u64;
+        Ok(self.position)
+    }
+}
+fn movie_key_stream(material: &[u8; 256], entry: &PazEntry) -> Vec<u8> {
+    let text = format!("{} {:08X} Uyiu4Ruy", entry.name.to_ascii_lowercase(), entry.size);
+    let text = text.as_bytes();
+    let key: Vec<u8> = material.iter().enumerate().map(|(i, byte)| byte ^ text[i % text.len()]).collect();
+    let mut stream = vec![0; 0x10000];
+    crate::resource::rc4_xor(&key, &mut stream);
+    stream
+}
+fn is_plain_movie(material: &[u8; 256], bytes: &[u8]) -> bool {
+    material.iter().all(|byte| *byte == 0) && bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"AVI ")
+}
+
+#[cfg(test)]
+mod movie_reader_tests {
+    use super::*;
+    #[test]
+    fn recognizes_unencrypted_repacked_avi_without_disabling_encrypted_movies() {
+        let avi=b"RIFF\x10\0\0\0AVI ";
+        assert!(is_plain_movie(&[0;256],avi));
+        assert!(!is_plain_movie(&[1;256],avi));
+        assert!(!is_plain_movie(&[0;256],b"not an AVI"));
+    }
+    #[test]
+    fn seeks_across_stream_period_without_reading_outside_entry() {
+        let nonce=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path=std::env::temp_dir().join(format!("minori-movie-{}-{nonce}.bin",std::process::id()));
+        let length=65540u64;
+        std::fs::write(&path,vec![0xaa;length as usize+17]).unwrap();
+        {
+            let stream:Vec<u8>=(0..65536).map(|i|(i%251) as u8).collect();
+            let mut reader=PazMovieReader{source:FileRangeSource::open(&path).unwrap(),offset:17,length,position:0,xor_key:0xaa,stream};
+            reader.seek(SeekFrom::Start(65535)).unwrap();
+            let mut bytes=[0;4];reader.read_exact(&mut bytes).unwrap();
+            assert_eq!(bytes,[(65535%251) as u8,0,1,2]);
+            reader.seek(SeekFrom::End(-1)).unwrap();
+            let mut tail=[0;8];assert_eq!(reader.read(&mut tail).unwrap(),1);
+            assert_eq!(reader.read(&mut tail).unwrap(),0);
+            assert!(reader.seek(SeekFrom::Start(length+1)).is_err());
+            assert!(reader.seek(SeekFrom::End(-(length as i64)-1)).is_err());
+        }
+        std::fs::remove_file(path).unwrap();
     }
 }
 fn entry_name_eq(left: &str, right: &str) -> bool {
@@ -358,6 +471,7 @@ fn apply_file_xor(bytes: &mut [u8], xor_key: u8) {
     }
 }
 fn decode_entry_impl(
+    key_set: PazKeySet,
     slot: usize,
     xor_key: u8,
     rc4_material: Option<&[u8; 256]>,
@@ -366,21 +480,13 @@ fn decode_entry_impl(
 ) -> Result<Vec<u8>, PazError> {
     apply_file_xor(encrypted, xor_key);
     if let Some(material) = rc4_material {
+        if is_plain_movie(material, encrypted) { return take_logical_size(entry, encrypted); }
         if encrypted.len() != entry.size as usize {
             return Err(
                 invalid_length(entry, "mov", encrypted.len(), entry.size as usize),
             );
         }
-        let key_text = format!(
-            "{} {:08X} Uyiu4Ruy", entry.name.to_ascii_lowercase(), entry.size
-        );
-        let key_text = key_text.as_bytes();
-        let mut key = [0u8; 256];
-        for (index, byte) in key.iter_mut().enumerate() {
-            *byte = material[index] ^ key_text[index % key_text.len()];
-        }
-        let mut key_stream = vec![0u8; 0x10000];
-        crate::resource::rc4_xor(&key, &mut key_stream);
+        let key_stream = movie_key_stream(material, entry);
         for (index, byte) in encrypted.iter_mut().enumerate() {
             *byte ^= key_stream[index & 0xffff];
         }
@@ -391,7 +497,8 @@ fn decode_entry_impl(
             invalid_length(entry, "Blowfish", encrypted.len(), entry.aligned as usize),
         );
     }
-    Blowfish::new(&negate_key(&DATA_KEYS_SLOT0[key_index(slot)])).decrypt(encrypted);
+    let keys = match key_set { PazKeySet::Primary => &DATA_KEYS_SLOT0, PazKeySet::Alternate => &DATA_KEYS_SLOTN };
+    Blowfish::new(&negate_key(&keys[key_index(slot)])).decrypt(encrypted);
     match entry.method {
         0 => take_logical_size(entry, encrypted),
         1 => {

@@ -36,6 +36,11 @@ fn parse_cli() -> Result<Cli, String> {
                     PathBuf::from(args.next().ok_or("--override 缺少目录参数")?),
                 );
             }
+            "--language" => {
+                let language = args.next().ok_or("--language 缺少 auto/ja/zh-CN")?;
+                if !matches!(language.as_str(), "auto" | "ja" | "zh-CN") { return Err("语言必须为 auto/ja/zh-CN".into()); }
+                std::env::set_var("MINORI_LANGUAGE", language);
+            }
             _ if !arg.starts_with('-') => {
                 if load.is_none() {
                     load = Some(arg);

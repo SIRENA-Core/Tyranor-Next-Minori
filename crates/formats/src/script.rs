@@ -31,6 +31,29 @@ pub const KNOWN_TAGS: &[&str] = &[
 pub struct ScriptIr {
     pub nodes: Vec<Node>,
 }
+
+#[cfg(test)]
+mod translation_tests {
+    use super::*;
+    #[test]
+    fn decodes_gbk_body_without_corrupting_cp932_speaker() {
+        let mut script = b".message\t1\ttest-voice\t@".to_vec();
+        script.extend(crate::encoding::string_to_cp932("　亮　"));
+        script.push(b'\t');
+        script.extend(encoding_rs::GBK.encode("测试文本\\v\\a").0.iter());
+        let ir = ScriptIr::parse_chinese_bytes(&script);
+        let NodeKind::Message(message) = &ir.nodes[0].kind else { panic!("message was not parsed"); };
+        assert_eq!(message.speaker.as_ref().unwrap().text, "　亮　");
+        assert!(ir.serialize().contains("测试文本"));
+        assert!(ir.serialize().contains("\\v\\a"));
+    }
+    #[test]
+    fn accepts_utf8_translations_and_tab_commands() {
+        let ir = ScriptIr::parse_chinese_bytes(".wait\t10\r\n.message\t1\tvoice\t@姓名\t合成测试文本".as_bytes());
+        assert!(matches!(ir.nodes[0].kind, NodeKind::Wait(_)));
+        assert!(ir.serialize().contains("姓名 合成测试文本"));
+    }
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Node {
     pub line: u32,
@@ -410,6 +433,32 @@ pub struct Movie {
     pub y: Option<Arg>,
 }
 impl ScriptIr {
+    /// Translation archives can retain CP932 command metadata/speakers while
+    /// replacing message bodies with GBK and separators with tabs.
+    pub fn parse_chinese_bytes(bytes: &[u8]) -> ScriptIr {
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return Self::parse(&text.trim_start_matches('\u{feff}').replace('\t', " "));
+        }
+        let mut text = String::new();
+        for line in bytes.split(|byte| *byte == b'\n') {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let delimiter = if line.starts_with(b".message\t") { b'\t' } else { b' ' };
+            let fields: Vec<_> = line.splitn(5, |byte| *byte == delimiter).collect();
+            if fields.len() == 5 && fields[0] == b".message" {
+                for field in &fields[..4] {
+                    text.push_str(&crate::encoding::cp932_to_string(field));
+                    text.push(' ');
+                }
+                let (body, errors) = encoding_rs::GBK.decode_without_bom_handling(fields[4]);
+                if errors { log::warn!("GBK message contains invalid bytes"); }
+                text.push_str(&body);
+            } else {
+                text.push_str(&crate::encoding::cp932_to_string(line).replace('\t', " "));
+            }
+            text.push('\n');
+        }
+        Self::parse(&text)
+    }
     pub fn parse_bytes(bytes: &[u8]) -> ScriptIr {
         Self::parse(&crate::encoding::cp932_to_string(bytes))
     }

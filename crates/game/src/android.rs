@@ -121,6 +121,29 @@ impl ApplicationHandler for App {
             return;
         };
         match event {
+            WindowEvent::KeyboardInput { event, .. } => {
+                use winit::keyboard::{Key, NamedKey};
+                let mapped = match event.logical_key {
+                    Key::Named(NamedKey::BrowserBack | NamedKey::Escape) => Some(InputKey::Escape),
+                    Key::Named(NamedKey::Enter) => Some(InputKey::Enter),
+                    Key::Named(NamedKey::Space) => Some(InputKey::Space),
+                    Key::Named(NamedKey::Control) => Some(InputKey::Control),
+                    Key::Named(NamedKey::F5) => Some(InputKey::F5),
+                    Key::Named(NamedKey::F9) => Some(InputKey::F9),
+                    _ => None,
+                };
+                if let Some(mapped) = mapped {
+                    key(
+                        e,
+                        mapped,
+                        if event.state.is_pressed() {
+                            ButtonState::Pressed
+                        } else {
+                            ButtonState::Released
+                        },
+                    );
+                }
+            }
             WindowEvent::Resized(s) => e.resize(s.width, s.height),
             WindowEvent::Focused(true) => e.notify_focus_gained(),
             WindowEvent::Focused(false) => e.notify_focus_lost(),
@@ -206,6 +229,9 @@ impl ApplicationHandler for App {
                 );
                 self.last = now;
                 e.render();
+                if let Some(error) = e.take_runtime_error() {
+                    self.java.error(&error);
+                }
                 for req in e.drain_platform_requests() {
                     match req {
                         PlatformRequest::ShowContextMenu { request_id, .. } => {
@@ -254,6 +280,9 @@ pub fn android_main(android: AndroidApp) {
     let result = (|| -> anyhow::Result<()> {
         let root = java.field("gameDir")?;
         std::env::set_var("MINORI_SAVE_DIR", java.field("saveDir")?);
+        std::env::set_var("MINORI_LANGUAGE", java.field("language")?);
+        std::env::set_var("HOME", java.field("saveDir")?);
+        std::env::set_var("VLC_DATA_PATH", "/system/usr/share");
         let mut builder = EventLoop::builder();
         builder.with_android_app(android);
         let el = builder.build()?;

@@ -17,6 +17,7 @@ pub struct CpalAudio {
     shared: Arc<MixerShared>,
     tx: Sender<LoaderCmd>,
     _stream: cpal::Stream,
+    paused: bool,
     vfs: Rc<Vfs>,
     names: RefCell<[Option<String>; SLOTS]>,
     active: RefCell<[Option<usize>; 4]>,
@@ -91,6 +92,7 @@ impl CpalAudio {
             shared,
             tx,
             _stream: stream,
+            paused: false,
             vfs,
             names: RefCell::new(std::array::from_fn(|_| None)),
             active: RefCell::new([None; 4]),
@@ -164,6 +166,7 @@ mod tests {
 }
 impl AudioBackend for CpalAudio {
     fn set_paused(&mut self, paused: bool) {
+        if paused == self.paused { return; }
         let result = if paused {
             self._stream.pause().map_err(|error| error.to_string())
         } else {
@@ -171,6 +174,8 @@ impl AudioBackend for CpalAudio {
         };
         if let Err(error) = result {
             log::warn!("音频流暂停/恢复失败: {error}");
+        } else {
+            self.paused = paused;
         }
     }
     fn play_bgm(

@@ -19,6 +19,8 @@ pub mod settings;
 pub mod storage;
 pub mod vfs;
 pub mod video;
+#[cfg(target_os = "android")]
+mod android_video;
 pub use audio::{AudioBackend, NullAudio};
 pub use cgmode::{CgGallery, CgSeen, CgViewer};
 pub use config::ConfigState;

@@ -34,6 +34,7 @@ public final class MinoriLaunchActivity extends Activity {
             if (!root.isDirectory() || !new File(root,"scr.paz").canRead()) throw new IllegalArgumentException("无法读取游戏目录或缺少 scr.paz。");
             // Fail in the launcher's normal error UI rather than crashing NativeActivity.
             System.loadLibrary("c++_shared");
+            System.loadLibrary("vlc");
             System.loadLibrary("minori");
             String profile=getIntent().getStringExtra(PREFIX+"PROFILE");
             if (profile==null) profile="eden";

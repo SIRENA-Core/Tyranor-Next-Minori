@@ -52,6 +52,8 @@ pub enum MovieStatus {
     Failed,
 }
 pub trait VideoBackend {
+    fn set_paused(&mut self, _paused: bool) {}
+    fn take_error(&mut self) -> Option<String> { None }
     fn play(
         &mut self,
         source: MovieSource,

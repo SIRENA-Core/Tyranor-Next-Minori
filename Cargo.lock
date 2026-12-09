@@ -707,6 +707,7 @@ dependencies = [
  "eden-formats",
  "eden-vm",
  "fontdue",
+ "libloading",
  "log",
  "png",
  "pollster",

@@ -27,8 +27,10 @@ use crate::scene::Scene;
 use crate::settings::Settings;
 use crate::storage::StorageBackend;
 use crate::vfs::Vfs;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
 use crate::video::NativeVideoBackend;
+#[cfg(target_os = "android")]
+use crate::android_video::AndroidVideoBackend as NativeVideoBackend;
 use crate::video::{MovieStatus, MovieTarget, VideoBackend};
 use eden_vm::{RunState, Scheduler, Step, Vm};
 use std::cell::RefCell;
@@ -222,6 +224,9 @@ pub struct Engine {
     start: web_time::Instant,
 }
 impl Engine {
+    pub fn take_runtime_error(&mut self) -> Option<String> {
+        self.movie.borrow_mut().take_error()
+    }
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new(
         window: impl wgpu::WindowHandle + 'static,
@@ -264,7 +269,7 @@ impl Engine {
             FontSource::bytes(bytes, name)
         } else {
             FontSource::System {
-                preferred: settings.borrow().fontname.clone(),
+                preferred: if vfs.is_chinese() { "Microsoft YaHei".into() } else { settings.borrow().fontname.clone() },
             }
         };
         let storage: Rc<dyn StorageBackend> = Rc::new(
@@ -2043,6 +2048,8 @@ impl Engine {
     pub fn notify_focus_lost(&mut self) {
         #[cfg(target_os = "android")]
         self.audio.borrow_mut().set_paused(true);
+        #[cfg(target_os = "android")]
+        self.movie.borrow_mut().set_paused(true);
         self.focused = false;
         self.menu_press = None;
         if self.pending_exit || self.quit {
@@ -2055,6 +2062,8 @@ impl Engine {
     pub fn notify_focus_gained(&mut self) {
         #[cfg(target_os = "android")]
         self.audio.borrow_mut().set_paused(false);
+        #[cfg(target_os = "android")]
+        self.movie.borrow_mut().set_paused(false);
         self.focused = true;
     }
     fn background_progress_allowed(&self) -> bool {
