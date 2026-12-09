@@ -60,6 +60,18 @@ impl Java {
             Ok(())
         });
     }
+    fn edit_comment(&self, initial: &str, max: u16) {
+        let _ = self.with(|env, obj| {
+            let text = env.new_string(initial)?;
+            env.call_method(
+                obj,
+                "showSaveComment",
+                "(Ljava/lang/String;I)V",
+                &[JValue::Object(&text), JValue::Int(max as i32)],
+            )?;
+            Ok(())
+        });
+    }
 }
 struct App {
     java: Java,
@@ -70,6 +82,7 @@ struct App {
     last: Instant,
     touch: Option<(u64, Instant, f32, f32, bool)>,
     menu: Option<u64>,
+    comment: Option<u64>,
 }
 fn key(engine: &mut Engine, key: InputKey, state: ButtonState) {
     engine.input(InputEvent::Key {
@@ -191,6 +204,21 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::RedrawRequested if self.active => {
+                if let Some(request_id) = self.comment {
+                    let result = self.java.int("consumeCommentState");
+                    if result != -2 {
+                        let comment = if result == 1 {
+                            self.java.field("saveComment").ok()
+                        } else {
+                            None
+                        };
+                        e.platform_response(PlatformResponse::SaveCommentClosed {
+                            request_id,
+                            comment,
+                        });
+                        self.comment = None;
+                    }
+                }
                 if self.java.int("consumeBack") == 1 {
                     key(e, InputKey::Escape, ButtonState::Pressed);
                     key(e, InputKey::Escape, ButtonState::Released);
@@ -238,11 +266,29 @@ impl ApplicationHandler for App {
                             self.menu = Some(request_id);
                             self.java.call("showMenu");
                         }
-                        PlatformRequest::EditSaveComment { request_id, .. } => {
-                            e.platform_response(PlatformResponse::SaveCommentClosed {
-                                request_id,
-                                comment: None,
-                            })
+                        PlatformRequest::EditSaveComment {
+                            request_id,
+                            initial,
+                            max_chars,
+                        } => {
+                            self.comment = Some(request_id);
+                            self.java.edit_comment(&initial, max_chars);
+                        }
+                        PlatformRequest::QueryWindowGeometry => {
+                            let size = self
+                                .window
+                                .as_ref()
+                                .map(|w| w.inner_size())
+                                .unwrap_or(winit::dpi::PhysicalSize::new(1024, 640));
+                            e.platform_response(PlatformResponse::WindowGeometry(
+                                eden_engine::WindowGeometry {
+                                    x: 0,
+                                    y: 0,
+                                    width: size.width,
+                                    height: size.height,
+                                    maximized: false,
+                                },
+                            ));
                         }
                         PlatformRequest::SetScreenMode { mode } => {
                             e.platform_response(PlatformResponse::ScreenModeApplied {
@@ -296,6 +342,7 @@ pub fn android_main(android: AndroidApp) {
             last: Instant::now(),
             touch: None,
             menu: None,
+            comment: None,
         };
         el.run_app(&mut app)?;
         Ok(())
