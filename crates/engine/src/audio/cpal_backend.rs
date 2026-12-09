@@ -29,13 +29,14 @@ impl CpalAudio {
         let supported = device
             .supported_output_configs()
             .ok()?
-            .find(|c| c.channels() == 2 && c.sample_format() == cpal::SampleFormat::F32)
-            .or_else(|| {
-                device.supported_output_configs().ok()?.find(|c| c.channels() == 2)
-            })?;
-        let rate = supported.min_sample_rate().max(cpal::SampleRate(44100)).0;
+            .filter(|c| c.channels() == 2 && matches!(c.sample_format(), cpal::SampleFormat::F32 | cpal::SampleFormat::I16))
+            .max_by_key(|c| (
+                c.sample_format() == cpal::SampleFormat::F32,
+                c.min_sample_rate().0 <= 48000 && c.max_sample_rate().0 >= 48000,
+                c.max_sample_rate().0.min(48000),
+            ))?;
         let sample_format = supported.sample_format();
-        let config = supported.with_sample_rate(cpal::SampleRate(rate)).config();
+        let config = output_config(supported)?.config();
         let shared = Arc::new(MixerShared::new(config.sample_rate.0));
         let (tx, rx) = std::sync::mpsc::channel::<LoaderCmd>();
         {
@@ -144,6 +145,21 @@ impl CpalAudio {
         self.shared.start(&self.tx, slot, bytes, looping, volume, pan, fade_in, kind);
         self.names.borrow_mut()[slot] = Some(name.to_string());
         Some(slot)
+    }
+}
+fn output_config(range: cpal::SupportedStreamConfigRange) -> Option<cpal::SupportedStreamConfig> {
+    let rate = 48000u32.clamp(range.min_sample_rate().0, range.max_sample_rate().0);
+    range.try_with_sample_rate(cpal::SampleRate(rate))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn accepts_fixed_rate_android_devices() {
+        for rate in [8000, 44100, 48000] {
+            let range = cpal::SupportedStreamConfigRange::new(2, cpal::SampleRate(rate), cpal::SampleRate(rate), cpal::SupportedBufferSize::Unknown, cpal::SampleFormat::F32);
+            assert_eq!(super::output_config(range).unwrap().sample_rate().0, rate);
+        }
     }
 }
 impl AudioBackend for CpalAudio {

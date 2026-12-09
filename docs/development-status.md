@@ -2,7 +2,7 @@
 
 这是开发检查点，任务尚未交付完成。
 
-已完成编译：Windows eden 与工具、Android arm64-v8a / x86_64 原生库、debug APK、未签名 release APK。基础 formats / vm / tools 单测通过（后续完整 workspace 回归另记）。
+已完成编译：Windows eden 与工具、Android arm64-v8a / x86_64 原生库、debug APK、未签名 release APK。完整 workspace cargo test 通过（新增 3 个存档测试；上游原有用例数为 0），Windows 与 WASM 编译通过。
 
 未完成：汉化包数据解密与编码、Android 视频（本地原版 op.avi 是 AVI/WMV3，不能直接依赖 Android 平台解码器）、完整剧情验收、长时间内存增长验证、正式签名和发布。后两项发布动作本任务不授权。
 
@@ -16,7 +16,7 @@
 
 ## Android 结构
 
-NativeActivity / winit 0.30 native-activity → wgpu 26 → 现有 Engine / VM；CPAL 音频。Java 只负责启动、权限、菜单、错误界面。surface 挂起时释放，恢复时重建，VM 保留在内存。
+NativeActivity / winit 0.30 native-activity → wgpu 26 / GLES → 现有 Engine / VM；CPAL 音频。Java 只负责启动、权限、菜单、错误界面。surface 挂起时释放，恢复时重建，VM 保留在内存。
 
 启动契约见 tyn-integration.md。LANGUAGE 仍是预留字段，尚未实现语言切换；当前读取原版资源。必须完成中文实现后再给主 App 接入验收。
 
