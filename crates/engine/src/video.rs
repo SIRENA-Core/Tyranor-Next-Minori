@@ -26,6 +26,7 @@ pub enum MovieColorMatrix {
 pub enum MoviePixels {
     Nv12 { luma: Arc<Vec<u8>>, chroma: Arc<Vec<u8>> },
     Bgra8(Arc<Vec<u8>>),
+    Rgba8(Arc<Vec<u8>>),
     Rgba8Texture(Arc<wgpu::Texture>),
 }
 #[derive(Clone, Debug)]

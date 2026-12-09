@@ -233,6 +233,83 @@ impl MovieSource {
         }
     }
 }
+const IMAGE_CACHE_BUDGET: usize = 128 * 1024 * 1024;
+const ANI_CACHE_BUDGET: usize = 64 * 1024 * 1024;
+
+struct ByteLru<V> {
+    map: HashMap<String, (V, usize, u64)>,
+    bytes: usize,
+    clock: u64,
+    budget: usize,
+}
+
+impl<V: Clone> ByteLru<V> {
+    fn new(budget: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            bytes: 0,
+            clock: 0,
+            budget,
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<V> {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        self.map.get_mut(key).map(|entry| {
+            entry.2 = tick;
+            entry.0.clone()
+        })
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.map.contains_key(key)
+    }
+
+    fn insert(&mut self, key: String, value: V, cost: usize) -> Vec<V> {
+        let mut evicted = Vec::new();
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if let Some((old, old_cost, _)) = self.map.insert(key, (value, cost, tick)) {
+            self.bytes = self.bytes.saturating_sub(old_cost);
+            evicted.push(old);
+        }
+        self.bytes = self.bytes.saturating_add(cost);
+        while self.bytes > self.budget && self.map.len() > 1 {
+            let Some(victim) = self
+                .map
+                .iter()
+                .min_by_key(|(_, (_, _, last))| *last)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some((old, old_cost, _)) = self.map.remove(&victim) {
+                self.bytes = self.bytes.saturating_sub(old_cost);
+                evicted.push(old);
+            }
+        }
+        evicted
+    }
+
+    fn remove(&mut self, key: &str) -> Option<V> {
+        let (old, old_cost, _) = self.map.remove(key)?;
+        self.bytes = self.bytes.saturating_sub(old_cost);
+        Some(old)
+    }
+}
+
+fn image_cost(key: &str, img: &Image) -> usize {
+    img.rgba.len().saturating_add(key.len())
+}
+
+fn ani_cost(key: &str, ani: &Ani) -> usize {
+    ani.frames
+        .iter()
+        .map(|f| f.rgba.len())
+        .fold(key.len(), usize::saturating_add)
+}
+
 pub struct Vfs {
     root: PathBuf,
     override_mount: Option<OverrideMount>,
@@ -241,8 +318,8 @@ pub struct Vfs {
     translations: RefCell<HashMap<&'static str, Option<Rc<PazArchive>>>>,
     chinese: bool,
     scripts: RefCell<HashMap<String, Option<Rc<ScriptIr>>>>,
-    images: RefCell<HashMap<String, Option<Rc<Image>>>>,
-    anis: RefCell<HashMap<String, Option<Rc<Ani>>>>,
+    images: RefCell<ByteLru<Rc<Image>>>,
+    anis: RefCell<ByteLru<Rc<Ani>>>,
 }
 impl Vfs {
     pub fn open(root: impl Into<PathBuf>) -> anyhow::Result<Self> {
@@ -280,8 +357,8 @@ impl Vfs {
             translations: RefCell::new(HashMap::new()),
             chinese,
             scripts: RefCell::new(HashMap::new()),
-            images: RefCell::new(HashMap::new()),
-            anis: RefCell::new(HashMap::new()),
+            images: RefCell::new(ByteLru::new(IMAGE_CACHE_BUDGET)),
+            anis: RefCell::new(ByteLru::new(ANI_CACHE_BUDGET)),
         })
     }
     pub fn has_override(&self) -> bool {
@@ -451,8 +528,8 @@ impl Vfs {
                     .to_ascii_lowercase()
                 )
             });
-        if let Some(hit) = self.images.borrow().get(&key) {
-            return hit.clone();
+        if let Some(hit) = self.images.borrow_mut().get(&key) {
+            return Some(hit);
         }
         let mut img: Option<Rc<Image>> = None;
         if let Some(resource_key) = canonical.as_deref() {
@@ -497,7 +574,11 @@ impl Vfs {
                 .and_then(|b| decode_png(&b).ok())
                 .map(Rc::new);
         }
-        self.images.borrow_mut().insert(key, img.clone());
+        if let Some(ref image) = img {
+            let cost = image_cost(&key, image);
+            let evicted = self.images.borrow_mut().insert(key, Rc::clone(image), cost);
+            drop(evicted);
+        }
         img
     }
     pub fn ani(&self, png_name: &str) -> Option<Rc<Ani>> {
@@ -505,13 +586,12 @@ impl Vfs {
         let ani_key = format!(
             "{}.ani", key.strip_suffix(".png").unwrap_or(key.as_str())
         );
-        if let Some(hit) = self.anis.borrow().get(&ani_key) {
-            return hit.clone();
+        if let Some(hit) = self.anis.borrow_mut().get(&ani_key) {
+            return Some(hit);
         }
         if self.has_override_entry("bg", &key)
             && !self.has_override_entry("bg", &ani_key)
         {
-            self.anis.borrow_mut().insert(ani_key, None);
             return None;
         }
         let ani = self
@@ -524,16 +604,25 @@ impl Vfs {
                     .ok()
             })
             .map(Rc::new);
-        self.anis.borrow_mut().insert(ani_key, ani.clone());
+        if let Some(ref parsed) = ani {
+            let cost = ani_cost(&ani_key, parsed);
+            let evicted = self.anis.borrow_mut().insert(ani_key, Rc::clone(parsed), cost);
+            drop(evicted);
+        }
         ani
     }
     pub fn store_image(&self, name: &str, img: Rc<Image>) {
         let key = name.to_ascii_lowercase();
-        self.images.borrow_mut().insert(key, Some(img));
+        let cost = image_cost(&key, &img);
+        let evicted = self.images.borrow_mut().insert(key, img, cost);
+        drop(evicted);
     }
     pub fn invalidate_image(&self, name: &str) {
+        let mut evicted = Vec::new();
         if let Some(key) = canonical_resource_name(name) {
-            self.images.borrow_mut().remove(&key);
+            if let Some(old) = self.images.borrow_mut().remove(&key) {
+                evicted.push(old);
+            }
         }
         let path = Path::new(name);
         if path.is_absolute() {
@@ -541,8 +630,11 @@ impl Vfs {
                 "~file:{}", path.to_string_lossy().replace('\\', "/")
                 .to_ascii_lowercase()
             );
-            self.images.borrow_mut().remove(&key);
+            if let Some(old) = self.images.borrow_mut().remove(&key) {
+                evicted.push(old);
+            }
         }
+        drop(evicted);
     }
     pub fn ani_frame_image(
         &self,
@@ -559,7 +651,7 @@ impl Vfs {
             "~anif:{}#{}", png_name.strip_suffix(".png").unwrap_or(png_name)
             .to_ascii_lowercase(), frame
         );
-        if self.images.borrow().get(&key).is_none() {
+        if !self.images.borrow().contains_key(&key) {
             let img = Rc::new(Image {
                 w: f.w as u32,
                 h: f.h as u32,
@@ -567,7 +659,9 @@ impl Vfs {
                 logical_h: f.h as f32 / density_y.max(1e-6),
                 rgba: f.rgba.clone(),
             });
-            self.images.borrow_mut().insert(key.clone(), Some(img));
+            let cost = image_cost(&key, &img);
+            let evicted = self.images.borrow_mut().insert(key.clone(), img, cost);
+            drop(evicted);
         }
         Some((
             key,
@@ -673,4 +767,24 @@ pub fn composite_ani(img: &mut Image, ani: &Ani, frame: usize) -> bool {
     }
     wrote
 }
+
+#[cfg(test)]
+mod tests {
+    use super::ByteLru;
+
+    #[test]
+    fn byte_lru_evicts_oldest_over_budget() {
+        let mut lru = ByteLru::new(120);
+        assert!(lru.insert("a".into(), 1, 60).is_empty());
+        assert!(lru.insert("b".into(), 2, 40).is_empty());
+        assert_eq!(lru.get("a"), Some(1));
+        let evicted = lru.insert("c".into(), 3, 50);
+        assert_eq!(evicted, vec![2]);
+        assert!(!lru.contains_key("b"));
+        assert!(lru.contains_key("a"));
+        assert!(lru.contains_key("c"));
+        assert_eq!(lru.bytes, 110);
+    }
+}
+
 

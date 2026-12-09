@@ -176,7 +176,7 @@ unsafe extern "C" fn setup(
     pic.pitch = stride;
     pic.bytes.resize(length + 31, 0);
     pic.start = (32 - pic.bytes.as_ptr() as usize % 32) % 32;
-    ptr::copy_nonoverlapping(b"RV32".as_ptr(), chroma.cast(), 4);
+    ptr::copy_nonoverlapping(b"RGBA".as_ptr(), chroma.cast(), 4);
     *pitch = stride as u32;
     *lines = rows as u32;
     1
@@ -208,7 +208,7 @@ unsafe extern "C" fn display(data: P, _picture: P) {
         revision: ctx.revision.fetch_add(1, Ordering::Relaxed),
         width: pic.width,
         height: pic.height,
-        pixels: MoviePixels::Bgra8(Arc::new(pixels)),
+        pixels: MoviePixels::Rgba8(Arc::new(pixels)),
         matrix: MovieColorMatrix::Bt601Limited,
         rect: [
             t.x as f32,

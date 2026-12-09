@@ -5,7 +5,7 @@ use crate::resource::ResourceStore;
 use crate::vfs::Image;
 use crate::video::{MovieColorMatrix, MovieFrame, MoviePixels};
 use bytemuck::{Pod, Zeroable};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 #[repr(C)]
@@ -117,6 +117,7 @@ struct EffectTexture {
 enum MovieTextureKind {
     Nv12 { luma: wgpu::Texture, chroma: wgpu::Texture, bind: wgpu::BindGroup },
     Bgra8 { texture: wgpu::Texture, bind: wgpu::BindGroup },
+    Rgba8 { texture: wgpu::Texture, bind: wgpu::BindGroup },
     External { texture: Arc<wgpu::Texture>, bind: wgpu::BindGroup },
 }
 struct MovieTexture {
@@ -213,6 +214,7 @@ pub struct Renderer {
     effect_texture: Option<EffectTexture>,
     movie_texture: Option<MovieTexture>,
     textures: HashMap<String, TextureEntry>,
+    missing_textures: HashSet<String>,
     texture_bytes: u64,
     texture_clock: u64,
     texture_budget: u64,
@@ -571,6 +573,7 @@ impl Renderer {
             effect_texture: None,
             movie_texture: None,
             textures: HashMap::new(),
+            missing_textures: HashSet::new(),
             texture_bytes: 0,
             texture_clock: 0,
             texture_budget: 256 * 1024 * 1024,
@@ -722,7 +725,7 @@ impl Renderer {
             }
             if let Some(img) = resources.request_image(name).ready() {
                 self.ensure_texture(name, &img, true);
-            } else {
+            } else if self.missing_textures.insert((*name).to_string()) {
                 log::warn!("贴图缺失: {name}");
             }
         }
@@ -844,7 +847,8 @@ impl Renderer {
                 texture.width == frame.width && texture.height == frame.height
                     && match (&texture.kind, &frame.pixels) {
                         (MovieTextureKind::Nv12 { .. }, MoviePixels::Nv12 { .. })
-                        | (MovieTextureKind::Bgra8 { .. }, MoviePixels::Bgra8(_)) => true,
+                        | (MovieTextureKind::Bgra8 { .. }, MoviePixels::Bgra8(_))
+                        | (MovieTextureKind::Rgba8 { .. }, MoviePixels::Rgba8(_)) => true,
                         (
                             MovieTextureKind::External { texture, .. },
                             MoviePixels::Rgba8Texture(source),
@@ -964,6 +968,46 @@ impl Renderer {
                         bind,
                     }
                 }
+                MoviePixels::Rgba8(_) => {
+                    let texture = self
+                        .device
+                        .create_texture(
+                            &wgpu::TextureDescriptor {
+                                label: Some("movie-rgba"),
+                                size,
+                                mip_level_count: 1,
+                                sample_count: 1,
+                                dimension: wgpu::TextureDimension::D2,
+                                format: wgpu::TextureFormat::Rgba8Unorm,
+                                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                                    | wgpu::TextureUsages::COPY_DST,
+                                view_formats: &[],
+                            },
+                        );
+                    let view = texture.create_view(&Default::default());
+                    let bind = self
+                        .device
+                        .create_bind_group(
+                            &wgpu::BindGroupDescriptor {
+                                label: Some("movie-rgba-bind"),
+                                layout: &self.tex_bgl,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: wgpu::BindingResource::TextureView(&view),
+                                    },
+                                ],
+                            },
+                        );
+                    MovieTextureKind::Rgba8 {
+                        texture,
+                        bind,
+                    }
+                }
                 MoviePixels::Rgba8Texture(external) => {
                     let view = external.create_view(&Default::default());
                     let bind = self
@@ -1047,7 +1091,8 @@ impl Renderer {
                         },
                     );
             }
-            (MovieTextureKind::Bgra8 { texture, .. }, MoviePixels::Bgra8(pixels)) => {
+            (MovieTextureKind::Bgra8 { texture, .. }, MoviePixels::Bgra8(pixels))
+            | (MovieTextureKind::Rgba8 { texture, .. }, MoviePixels::Rgba8(pixels)) => {
                 self.queue
                     .write_texture(
                         wgpu::TexelCopyTextureInfo {
@@ -1283,7 +1328,7 @@ impl Renderer {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Bgra8Unorm,
+                    format: self.config.format,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                         | wgpu::TextureUsages::COPY_SRC,
                     view_formats: &[],
@@ -1333,10 +1378,15 @@ impl Renderer {
         self.device.poll(wgpu::PollType::Wait)?;
         rx.recv()??;
         let data = slice.get_mapped_range().to_vec();
+        let is_bgra = self.config.format == wgpu::TextureFormat::Bgra8Unorm;
         let mut rgba = Vec::with_capacity((vp.phys_w * vp.phys_h * 4) as usize);
         for row in data.chunks_exact(bpr as usize) {
             for px in row[..(vp.phys_w * 4) as usize].chunks_exact(4) {
-                rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                if is_bgra {
+                    rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                } else {
+                    rgba.extend_from_slice(px);
+                }
             }
         }
         let mut png_bytes = Vec::new();
@@ -1377,7 +1427,7 @@ impl Renderer {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Bgra8Unorm,
+                    format: self.config.format,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                         | wgpu::TextureUsages::COPY_SRC,
                     view_formats: &[],
@@ -1425,7 +1475,8 @@ impl Renderer {
             );
         self.device.poll(wgpu::PollType::Wait)?;
         rx.recv()??;
-        let bgra = slice.get_mapped_range().to_vec();
+        let raw = slice.get_mapped_range().to_vec();
+        let is_bgra = self.config.format == wgpu::TextureFormat::Bgra8Unorm;
         let (fx, fy) = (SW / TW, SH / TH);
         let mut rgba = vec![0u8; (TW * TH * 4) as usize];
         for ty in 0..TH {
@@ -1435,9 +1486,15 @@ impl Renderer {
                     let row_base = ((ty * fy + y) * SW + tx * fx) as usize * 4;
                     for x in 0..fx {
                         let p = row_base + (x as usize) * 4;
-                        b += bgra[p] as u32;
-                        g += bgra[p + 1] as u32;
-                        r += bgra[p + 2] as u32;
+                        if is_bgra {
+                            b += raw[p] as u32;
+                            g += raw[p + 1] as u32;
+                            r += raw[p + 2] as u32;
+                        } else {
+                            r += raw[p] as u32;
+                            g += raw[p + 1] as u32;
+                            b += raw[p + 2] as u32;
+                        }
                     }
                 }
                 let n = (fx * fy) as u32;
@@ -1740,6 +1797,7 @@ impl Renderer {
                         rpass.set_bind_group(0, bind, &[]);
                     }
                     MovieTextureKind::Bgra8 { bind, .. }
+                    | MovieTextureKind::Rgba8 { bind, .. }
                     | MovieTextureKind::External { bind, .. } => {
                         rpass.set_pipeline(&self.movie_bgra_pipe);
                         rpass.set_bind_group(0, bind, &[]);
