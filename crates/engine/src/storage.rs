@@ -78,3 +78,52 @@ impl StorageBackend for FileStorage {
     }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    struct TestRoot(std::path::PathBuf);
+    impl TestRoot {
+        fn new() -> Self {
+            let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let root = std::env::temp_dir().join(format!("minori-storage-{}-{nonce}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+    }
+    impl Drop for TestRoot {
+        fn drop(&mut self) {
+            assert!(self.0.starts_with(std::env::temp_dir()));
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    #[test]
+    fn persisted_data_survives_storage_recreation() {
+        let root = TestRoot::new();
+        FileStorage::new(&root.0).write("saves/slot01.sav", b"synthetic save").unwrap();
+        let reopened = FileStorage::new(&root.0);
+        assert_eq!(reopened.read("saves/slot01.sav").unwrap().as_deref(), Some(b"synthetic save".as_slice()));
+        reopened.remove("saves/slot01.sav").unwrap();
+        assert_eq!(reopened.read("saves/slot01.sav").unwrap(), None);
+    }
+    #[test]
+    fn separate_game_roots_do_not_share_saves() {
+        let root = TestRoot::new();
+        let first = FileStorage::new(root.0.join("game-one"));
+        let second = FileStorage::new(root.0.join("game-two"));
+        first.write("settings.ron", b"first game").unwrap();
+        assert_eq!(second.read("settings.ron").unwrap(), None);
+        second.write("settings.ron", b"second game").unwrap();
+        assert_eq!(first.read("settings.ron").unwrap().unwrap(), b"first game");
+    }
+    #[test]
+    fn storage_rejects_paths_outside_its_root() {
+        let root = TestRoot::new();
+        let store = FileStorage::new(&root.0);
+        for key in ["", "../outside", "saves/../../outside"] {
+            assert!(store.write(key, b"invalid").is_err(), "accepted {key:?}");
+        }
+        let absolute = root.0.join("outside");
+        assert!(store.write(absolute.to_str().unwrap(), b"invalid").is_err());
+    }
+}
+

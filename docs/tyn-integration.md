@@ -18,15 +18,15 @@
 | 入口组件 | `com.tyranor.next.minori.MinoriLaunchActivity` | 唯一 `exported="true"` 组件 |
 | action | `com.tyranor.next.minori.action.RUN` | 入口组件唯一的 action |
 | minSdk | 30 | 需要按路径读取共享存储上的游戏目录 |
-| versionCode / versionName | 1 / `0.1.0-dev` | 协议不兼容时才抬高 versionCode |
-| ABI | `arm64-v8a` | 单一 ABI，避免附带多份原生库 |
+| versionCode / versionName | 1 / `0.1.0-dev` | 每次可分发更新须递增 versionCode |
+| ABI | `arm64-v8a` / `x86_64` | 同时支持常见手机与模拟器 |
 
 参照主 App 对既有外置宿主的强制约束（同一套规则适用于本宿主）：
 
 - 清单里只能有一个 exported 组件，即入口 Activity；不得出现 `android.intent.action.MAIN`
   或 `LAUNCHER` / `LEANBACK_LAUNCHER` / `INFO` / `HOME` 类 category，即**不能有桌面图标**，
   宿主只由主 App 拉起。
-- 入口 Activity 用无界面主题，校验请求后再启动真正的游戏 Activity；游戏 Activity 不导出，
+- 入口 Activity 成功时直接跳转；失败或缺权限时显示明确提示，校验请求后再启动真正的游戏 Activity；游戏 Activity 不导出，
   单独进程（游戏进程崩溃不牵连入口），固定横屏，`configChanges` 覆盖运行期可能发生的
   所有变化（recreate 会终止游戏进程）。
 - 权限最小化：读取游戏目录需要「所有文件访问」（`MANAGE_EXTERNAL_STORAGE`）；
@@ -41,21 +41,21 @@ extras 全部为 `String`：
 | extra | 必填 | 取值 |
 | --- | --- | --- |
 | `com.tyranor.next.minori.extra.GAME_DIR` | 是 | 游戏数据目录的绝对路径（共享存储） |
-| `com.tyranor.next.minori.extra.GAME_KEY` | 是 | 见下节，24 位小写 hex |
+| `com.tyranor.next.minori.extra.GAME_KEY` | 否 | 建议传入；省略则宿主计算，传入必须匹配，24 位小写 hex |
 | `com.tyranor.next.minori.extra.TITLE` | 否 | 展示标题，超长截断（建议 ≤200 字符） |
-| `com.tyranor.next.minori.extra.PROFILE` | 是 | 目前只有 `eden` |
+| `com.tyranor.next.minori.extra.PROFILE` | 否 | 默认 `eden`，当前只有此 profile |
 | `com.tyranor.next.minori.extra.LANGUAGE` | 否 | `auto`（默认）/ `ja` / `zh-CN` |
 
-非字符串类型或未知 extra 一律忽略；额外字段向前兼容（未来只增不改、不改既有字段含义）。
+未知 extra 忽略；LANGUAGE 为预留字段，目前尚未选择汉化资源，不能据此验收中文支持。TITLE 当前未使用。
 
 ### GAME_DIR 校验（宿主侧，必做）
 
 入口组件是导出的，所有字段按不可信输入处理。校验顺序建议：
 
-1. 非空、无 `\0`、无控制字符；`trim()` 后去掉尾部 `/`。
-2. 必须是规范化绝对路径，且位于共享存储：以 `/storage/` 或 `/sdcard/` 开头。
-3. 路径段中不得出现 `.` / `..`；不得指向 `Android/data`、`Android/obb` 等应用私有区。
-4. 目录存在且可读（能 `list()` 出条目）。
+1. 必须非空；使用平台 File.getCanonicalFile 解析，非法路径拒绝。
+2. 规范化结果须以 `/storage/` 开头；`/sdcard/` 会解析到实际共享存储路径。
+3. 规范化后拒绝 `Android/data/`、`Android/obb/` 下的目录。
+4. 目录存在，且其中的 scr.paz 可读。
 5. 任一项不通过 → 拒绝启动并提示，不要尝试「尽力打开」。
 
 ### GAME_KEY 派生（两端必须逐字节一致）
@@ -67,7 +67,7 @@ GAME_KEY = lowercase_hex( SHA-256( profile + "\0" + canonicalPath )[0..12] )
 - `profile` 为 `PROFILE` 的值（`eden`），`"\0"` 为一个 NUL 字节，`canonicalPath` 为**规范化后**
   的游戏目录绝对路径（同上：去尾斜杠、无 `.`/`..`、已解析真实路径）。
 - 取摘要前 12 字节，格式化成 24 位小写十六进制。
-- 宿主必须用自己解析出的路径**重算**并与 `GAME_KEY` 比对，不符即拒绝——这样调用方无法
+- 宿主必须用自己解析出的路径**重算**；调用方传了 `GAME_KEY` 时必须比对，不符即拒绝——这样调用方无法
   把一个游戏的数据根指向另一个目录。
 
 ## 3. 数据根与存档
