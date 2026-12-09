@@ -1,0 +1,27 @@
+package com.tyranor.next.minori;
+
+import android.app.NativeActivity;
+import android.app.AlertDialog;
+import android.os.Bundle;
+import android.view.WindowManager;
+
+public final class MinoriActivity extends NativeActivity {
+    // Read by the native thread after NativeActivity.onCreate starts it.
+    public String gameDir, saveDir;
+    private volatile int back;
+    private volatile int menu=-2;
+    @Override public void onCreate(Bundle state) {
+        gameDir=getIntent().getStringExtra("gameDir"); saveDir=getIntent().getStringExtra("saveDir");
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        super.onCreate(state);
+    }
+    @Override public void onBackPressed() { back=1; }
+    public synchronized int consumeBack() {int value=back; back=0; return value;}
+    public synchronized int consumeMenu() {int value=menu; menu=-2; return value;}
+    public void showMenu() {runOnUiThread(()->new AlertDialog.Builder(this).setTitle("Minori")
+        .setItems(new String[]{"存档","读档","设置","自动播放","快进","返回标题","退出到 TYN"},(d,w)->menu=w)
+        .setOnCancelListener(d->menu=-1).show());}
+    public void showError(String message) {runOnUiThread(()->new AlertDialog.Builder(this).setTitle("Minori 引擎错误")
+        .setMessage(message).setPositiveButton("返回 TYN",(d,w)->finish()).setOnCancelListener(d->finish()).show());}
+    @Override protected void onDestroy() {super.onDestroy(); android.os.Process.killProcess(android.os.Process.myPid());}
+}

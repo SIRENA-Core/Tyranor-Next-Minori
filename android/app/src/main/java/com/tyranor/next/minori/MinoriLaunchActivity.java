@@ -1,0 +1,52 @@
+package com.tyranor.next.minori;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Bundle;
+import android.os.Environment;
+import android.provider.Settings;
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+
+/** The only public entry point. Game archives stay in the directory provided by TYN. */
+public final class MinoriLaunchActivity extends Activity {
+    public static final String PREFIX = "com.tyranor.next.minori.extra.";
+    private boolean requestedPermission;
+    @Override public void onCreate(Bundle state) { super.onCreate(state); launch(); }
+    @Override public void onResume() { super.onResume(); if (requestedPermission) { requestedPermission=false; launch(); } }
+    private void launch() {
+        try {
+            if (!("com.tyranor.next.minori.action.RUN").equals(getIntent().getAction())) throw new IllegalArgumentException("请从 Tyranor Next 启动游戏。");
+            String supplied = getIntent().getStringExtra(PREFIX + "GAME_DIR");
+            if (supplied == null || supplied.isEmpty()) throw new IllegalArgumentException("缺少游戏目录 GAME_DIR。");
+            File root = new File(supplied).getCanonicalFile();
+            String path=root.getPath();
+            if (!path.startsWith("/storage/") || path.contains("/Android/data/") || path.contains("/Android/obb/")) throw new IllegalArgumentException("游戏目录必须位于可共享存储中。");
+            if (!Environment.isExternalStorageManager()) {
+                new AlertDialog.Builder(this).setMessage("Minori 需要读取游戏目录。请允许“所有文件访问权限”，随后返回。").setPositiveButton("去设置",(d,w)->{
+                    requestedPermission=true;
+                    startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:"+getPackageName())));
+                }).setNegativeButton("取消",(d,w)->finish()).show(); return;
+            }
+            if (!root.isDirectory() || !new File(root,"scr.paz").canRead()) throw new IllegalArgumentException("无法读取游戏目录或缺少 scr.paz。");
+            String profile=getIntent().getStringExtra(PREFIX+"PROFILE");
+            if (profile==null) profile="eden";
+            if (!profile.equals("eden")) throw new IllegalArgumentException("不支持的游戏 profile："+profile);
+            byte[] digest=MessageDigest.getInstance("SHA-256").digest((profile+"\0"+path).getBytes(StandardCharsets.UTF_8));
+            StringBuilder key=new StringBuilder(); for(int i=0;i<12;i++) key.append(String.format(java.util.Locale.ROOT,"%02x",digest[i]&255));
+            String suppliedKey=getIntent().getStringExtra(PREFIX+"GAME_KEY");
+            if(suppliedKey!=null && !suppliedKey.equals(key.toString())) throw new IllegalArgumentException("GAME_KEY 与游戏目录不匹配。");
+            File save=new File(getFilesDir(),"games/"+key+"/userdata");
+            if(!save.isDirectory() && !save.mkdirs()) throw new IllegalStateException("无法创建存档目录。");
+            Intent game=new Intent(this,MinoriActivity.class);
+            game.putExtra("gameDir",path); game.putExtra("saveDir",save.getPath());
+            game.putExtra("language",getIntent().getStringExtra(PREFIX+"LANGUAGE"));
+            startActivity(game); finish();
+        } catch(Exception e) {
+            new AlertDialog.Builder(this).setTitle("Minori 启动失败").setMessage(e.getMessage()).setPositiveButton("返回",(d,w)->finish()).setOnCancelListener(d->finish()).show();
+        }
+    }
+}

@@ -40,6 +40,9 @@ use std::time::Duration;
 static SAVE_DIR: OnceLock<PathBuf> = OnceLock::new();
 const USER_DATA_DIR: &str = "userdata";
 fn resolve_save_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("MINORI_SAVE_DIR") {
+        return PathBuf::from(dir);
+    }
     if let Some(exe_dir) = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf))

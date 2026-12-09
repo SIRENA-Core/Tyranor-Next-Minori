@@ -57,6 +57,8 @@ impl GlyphAtlas {
             }
         }
         let candidates: &[(&str, u32)] = &[
+            ("/system/fonts/NotoSansCJK-Regular.ttc", 2),
+            ("/system/fonts/NotoSansCJK-Regular.ttc", 0),
             (r"C:\Windows\Fonts\msgothic.ttc", 2),
             (r"C:\Windows\Fonts\msgothic.ttc", 0),
             (r"C:\Windows\Fonts\YuGothM.ttc", 0),

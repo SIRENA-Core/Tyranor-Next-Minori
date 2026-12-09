@@ -194,7 +194,8 @@ pub struct MaskTransitionDraw {
 pub struct Renderer {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
-    surface: wgpu::Surface<'static>,
+    surface: Option<wgpu::Surface<'static>>,
+    instance: wgpu::Instance,
     config: wgpu::SurfaceConfiguration,
     sprite_pipe: wgpu::RenderPipeline,
     glyph_pipe: wgpu::RenderPipeline,
@@ -541,7 +542,8 @@ impl Renderer {
         Ok(Renderer {
             device,
             queue,
-            surface,
+            surface: Some(surface),
+            instance,
             config,
             sprite_pipe,
             glyph_pipe,
@@ -572,8 +574,20 @@ impl Renderer {
         if w > 0 && h > 0 && (self.config.width != w || self.config.height != h) {
             self.config.width = w;
             self.config.height = h;
-            self.surface.configure(&self.device, &self.config);
+            if let Some(surface) = &self.surface {
+                surface.configure(&self.device, &self.config);
+            }
         }
+    }
+    /// Android destroys its native surface on suspend; keep VM and GPU assets alive.
+    pub fn suspend_surface(&mut self) {
+        self.surface = None;
+    }
+    pub fn resume_surface(&mut self, window: impl wgpu::WindowHandle + 'static) -> anyhow::Result<()> {
+        let surface = self.instance.create_surface(wgpu::SurfaceTarget::Window(Box::new(window)))?;
+        surface.configure(&self.device, &self.config);
+        self.surface = Some(surface);
+        Ok(())
     }
     pub fn config_width(&self) -> u32 {
         self.config.width
@@ -1173,11 +1187,12 @@ impl Renderer {
         atlas: &mut GlyphAtlas,
         resources: &dyn ResourceStore,
     ) -> anyhow::Result<()> {
-        let frame = match self.surface.get_current_texture() {
+        let Some(surface) = self.surface.as_ref() else { return Ok(()); };
+        let frame = match surface.get_current_texture() {
             Ok(f) => f,
             Err(e) => {
                 log::warn!("获取表面失败: {e}（重配置后跳过本帧）");
-                self.surface.configure(&self.device, &self.config);
+                surface.configure(&self.device, &self.config);
                 return Ok(());
             }
         };
@@ -1187,11 +1202,12 @@ impl Renderer {
         Ok(())
     }
     pub fn render_clear(&mut self, rgba: [f64; 4]) -> anyhow::Result<()> {
-        let frame = match self.surface.get_current_texture() {
+        let Some(surface) = self.surface.as_ref() else { return Ok(()); };
+        let frame = match surface.get_current_texture() {
             Ok(frame) => frame,
             Err(error) => {
                 log::warn!("获取表面失败: {error}（重配置后跳过本帧）");
-                self.surface.configure(&self.device, &self.config);
+                surface.configure(&self.device, &self.config);
                 return Ok(());
             }
         };
