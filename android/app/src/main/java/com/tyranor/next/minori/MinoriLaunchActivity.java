@@ -32,6 +32,9 @@ public final class MinoriLaunchActivity extends Activity {
                 }).setNegativeButton("取消",(d,w)->finish()).show(); return;
             }
             if (!root.isDirectory() || !new File(root,"scr.paz").canRead()) throw new IllegalArgumentException("无法读取游戏目录或缺少 scr.paz。");
+            // Fail in the launcher's normal error UI rather than crashing NativeActivity.
+            System.loadLibrary("c++_shared");
+            System.loadLibrary("minori");
             String profile=getIntent().getStringExtra(PREFIX+"PROFILE");
             if (profile==null) profile="eden";
             if (!profile.equals("eden")) throw new IllegalArgumentException("不支持的游戏 profile："+profile);
@@ -45,7 +48,7 @@ public final class MinoriLaunchActivity extends Activity {
             game.putExtra("gameDir",path); game.putExtra("saveDir",save.getPath());
             game.putExtra("language",getIntent().getStringExtra(PREFIX+"LANGUAGE"));
             startActivity(game); finish();
-        } catch(Exception e) {
+        } catch(Exception | LinkageError e) {
             new AlertDialog.Builder(this).setTitle("Minori 启动失败").setMessage(e.getMessage()).setPositiveButton("返回",(d,w)->finish()).setOnCancelListener(d->finish()).show();
         }
     }

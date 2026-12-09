@@ -241,6 +241,7 @@ impl Engine {
     ) -> anyhow::Result<Self> {
         let renderer = pollster::block_on(Renderer::new(window, phys_w, phys_h))?;
         let vfs = Rc::new(Vfs::open_with_override(vfs_root, override_root)?);
+        anyhow::ensure!(vfs.script("a001.sc").is_some(), "无法读取入口脚本 a001.sc，请检查游戏版本与资源完整性");
         let audio: Rc<RefCell<dyn AudioBackend>> = match CpalAudio::new(
             Rc::clone(&vfs),
         ) {
@@ -2040,6 +2041,8 @@ impl Engine {
         queue_exit(&mut self.quit, &mut self.pending_exit, &mut self.platform_requests);
     }
     pub fn notify_focus_lost(&mut self) {
+        #[cfg(target_os = "android")]
+        self.audio.borrow_mut().set_paused(true);
         self.focused = false;
         self.menu_press = None;
         if self.pending_exit || self.quit {
@@ -2050,6 +2053,8 @@ impl Engine {
         }
     }
     pub fn notify_focus_gained(&mut self) {
+        #[cfg(target_os = "android")]
+        self.audio.borrow_mut().set_paused(false);
         self.focused = true;
     }
     fn background_progress_allowed(&self) -> bool {

@@ -16,6 +16,13 @@ public final class MinoriActivity extends NativeActivity {
         super.onCreate(state);
     }
     @Override public void onBackPressed() { back=1; }
+    @Override public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        if (event.getKeyCode()==android.view.KeyEvent.KEYCODE_BACK || event.getKeyCode()==android.view.KeyEvent.KEYCODE_MENU) {
+            if (event.getAction()==android.view.KeyEvent.ACTION_UP) back=1;
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
     public synchronized int consumeBack() {int value=back; back=0; return value;}
     public synchronized int consumeMenu() {int value=menu; menu=-2; return value;}
     public void showMenu() {runOnUiThread(()->new AlertDialog.Builder(this).setTitle("Minori")

@@ -147,6 +147,16 @@ impl CpalAudio {
     }
 }
 impl AudioBackend for CpalAudio {
+    fn set_paused(&mut self, paused: bool) {
+        let result = if paused {
+            self._stream.pause().map_err(|error| error.to_string())
+        } else {
+            self._stream.play().map_err(|error| error.to_string())
+        };
+        if let Err(error) = result {
+            log::warn!("音频流暂停/恢复失败: {error}");
+        }
+    }
     fn play_bgm(
         &mut self,
         name: &str,

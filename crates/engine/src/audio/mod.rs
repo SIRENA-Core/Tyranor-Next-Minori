@@ -45,6 +45,7 @@ fn scan_int_prefix(s: &str) -> Option<i64> {
     s[..i].parse().ok()
 }
 pub trait AudioBackend {
+    fn set_paused(&mut self, _paused: bool) {}
     fn tick(&mut self) {}
     fn play_bgm(
         &mut self,
