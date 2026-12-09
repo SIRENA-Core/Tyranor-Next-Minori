@@ -7,7 +7,7 @@ import android.view.WindowManager;
 
 public final class MinoriActivity extends NativeActivity {
     // Read by the native thread after NativeActivity.onCreate starts it.
-    public String gameDir, saveDir, language;
+    public String gameDir, saveDir, language, fontPath;
     private volatile int back;
     private volatile int menu=-2;
     private volatile int commentState=-2;
@@ -15,6 +15,7 @@ public final class MinoriActivity extends NativeActivity {
     @Override public void onCreate(Bundle state) {
         gameDir=getIntent().getStringExtra("gameDir"); saveDir=getIntent().getStringExtra("saveDir");
         language=getIntent().getStringExtra("language"); if(language==null) language="auto";
+        fontPath=getIntent().getStringExtra("fontPath");
         System.loadLibrary("c++_shared");
         System.loadLibrary("vlc");
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);

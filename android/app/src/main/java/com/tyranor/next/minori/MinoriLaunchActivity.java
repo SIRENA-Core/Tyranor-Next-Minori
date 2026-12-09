@@ -45,9 +45,18 @@ public final class MinoriLaunchActivity extends Activity {
             if(suppliedKey!=null && !suppliedKey.equals(key.toString())) throw new IllegalArgumentException("GAME_KEY 与游戏目录不匹配。");
             File save=new File(getFilesDir(),"games/"+key+"/userdata");
             if(!save.isDirectory() && !save.mkdirs()) throw new IllegalStateException("无法创建存档目录。");
+            File font=new File(getFilesDir(),"NotoSansSC-Regular-v1.ttf");
+            if(!font.isFile()) {
+                File temporary=new File(getFilesDir(),"NotoSansSC-Regular.tmp");
+                try(java.io.InputStream in=getAssets().open("fonts/NotoSansSC-Regular.ttf");java.io.OutputStream out=new java.io.FileOutputStream(temporary)) {
+                    byte[] buffer=new byte[16384];int count;while((count=in.read(buffer))!=-1) out.write(buffer,0,count);
+                }
+                if(!temporary.renameTo(font)) throw new java.io.IOException("无法安装内置字体。");
+            }
             Intent game=new Intent(this,MinoriActivity.class);
             game.putExtra("gameDir",path); game.putExtra("saveDir",save.getPath());
             game.putExtra("language",getIntent().getStringExtra(PREFIX+"LANGUAGE"));
+            game.putExtra("fontPath",font.getPath());
             startActivity(game); finish();
         } catch(Exception | LinkageError e) {
             new AlertDialog.Builder(this).setTitle("Minori 启动失败").setMessage(e.getMessage()).setPositiveButton("返回",(d,w)->finish()).setOnCancelListener(d->finish()).show();

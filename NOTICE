@@ -53,3 +53,8 @@ Rust 依赖（winit、wgpu、cpal、symphonia、fontdue、flate2 等）按各自
 ----------
 当前版本为 `0.1.0-dev`（versionCode 1），属开发中状态，未发布、未正式签名。
 Android 宿主实现与验证仍在进行，不构成可用性或兼容性承诺。
+
+8. 内置字体
+----------
+Android 版本随附 Noto Sans SC（SIL OFL 1.1），版权与授权见字体旁的 OFL.txt，
+来源、固定版本和可复现生成方式见 docs/third-party.md。它不是游戏资源。

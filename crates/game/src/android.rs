@@ -91,6 +91,20 @@ fn key(engine: &mut Engine, key: InputKey, state: ButtonState) {
         repeat: false,
     });
 }
+fn back(engine: &mut Engine) {
+    if matches!(engine.phase, eden_engine::Phase::Game) {
+        for state in [ButtonState::Pressed, ButtonState::Released] {
+            engine.input(InputEvent::PointerButton {
+                button: PointerButton::Right,
+                state,
+                click_count: 1,
+            });
+        }
+    } else {
+        key(engine, InputKey::Escape, ButtonState::Pressed);
+        key(engine, InputKey::Escape, ButtonState::Released);
+    }
+}
 impl ApplicationHandler for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         let result = (|| -> anyhow::Result<()> {
@@ -109,6 +123,7 @@ impl ApplicationHandler for App {
                     size.width.max(1),
                     size.height.max(1),
                 )?);
+
             }
             self.window = Some(window);
             self.active = true;
@@ -136,6 +151,15 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::KeyboardInput { event, .. } => {
                 use winit::keyboard::{Key, NamedKey};
+                if matches!(
+                    event.logical_key,
+                    Key::Named(NamedKey::BrowserBack | NamedKey::Escape)
+                ) {
+                    if event.state.is_pressed() {
+                        back(e);
+                    }
+                    return;
+                }
                 let mapped = match event.logical_key {
                     Key::Named(NamedKey::BrowserBack | NamedKey::Escape) => Some(InputKey::Escape),
                     Key::Named(NamedKey::Enter) => Some(InputKey::Enter),
@@ -183,11 +207,17 @@ impl ApplicationHandler for App {
                                 && (x - sx).abs() < 30.0
                                 && (y - sy).abs() < 30.0
                             {
+                                let click_count =
+                                    if matches!(e.phase, eden_engine::Phase::SaveLoad(_)) {
+                                        2
+                                    } else {
+                                        1
+                                    };
                                 for state in [ButtonState::Pressed, ButtonState::Released] {
                                     e.input(InputEvent::PointerButton {
                                         button: PointerButton::Left,
                                         state,
-                                        click_count: 1,
+                                        click_count,
                                     });
                                 }
                             }
@@ -220,8 +250,7 @@ impl ApplicationHandler for App {
                     }
                 }
                 if self.java.int("consumeBack") == 1 {
-                    key(e, InputKey::Escape, ButtonState::Pressed);
-                    key(e, InputKey::Escape, ButtonState::Released);
+                    back(e);
                 }
                 if let Some(id) = self.menu {
                     let result = self.java.int("consumeMenu");
@@ -327,6 +356,7 @@ pub fn android_main(android: AndroidApp) {
         let root = java.field("gameDir")?;
         std::env::set_var("MINORI_SAVE_DIR", java.field("saveDir")?);
         std::env::set_var("MINORI_LANGUAGE", java.field("language")?);
+        std::env::set_var("MINORI_FONT_FILE", java.field("fontPath")?);
         std::env::set_var("HOME", java.field("saveDir")?);
         std::env::set_var("VLC_DATA_PATH", "/system/usr/share");
         let mut builder = EventLoop::builder();

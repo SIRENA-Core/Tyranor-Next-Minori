@@ -14,6 +14,21 @@ pub struct GlyphSlot {
 }
 const ATLAS_W: u32 = 2048;
 const ATLAS_H: u32 = 1024;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bundled_font_rasterizes_latin_and_cjk_without_solid_blocks() {
+        let path=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../android/app/src/main/assets/fonts/NotoSansSC-Regular.ttf");
+        let font=fontdue::Font::from_bytes(std::fs::read(path).unwrap(),fontdue::FontSettings::default()).unwrap();
+        for c in ['f','风','优','亮','あ'] {
+            assert_ne!(font.lookup_glyph_index(c),0,"missing {c}");
+            let (_,bitmap)=font.rasterize(c,28.0);
+            let ink=bitmap.iter().filter(|pixel|**pixel>16).count();
+            assert!(ink>10 && ink*100 < bitmap.len()*80,"corrupt glyph {c}");
+        }
+    }
+}
 pub const DEFAULT_FACE: &str = "ＭＳ Ｐゴシック";
 fn has_glyph(font: &Font, c: char) -> bool {
     let m = font.metrics(c, 33.0);
@@ -34,6 +49,12 @@ impl GlyphAtlas {
         Self::from_system_named("")
     }
     pub fn from_system_named(preferred: &str) -> anyhow::Result<Self> {
+        if let Some(path)=std::env::var_os("MINORI_FONT_FILE") {
+            let bytes=std::fs::read(path)?;
+            let font=Font::from_bytes(bytes,fontdue::FontSettings::default()).map_err(|error|anyhow::anyhow!("内置字体：{error}"))?;
+            let face="Noto Sans SC".to_string();
+            return Ok(Self::new(font,vec![face.clone()],face));
+        }
         #[cfg(not(windows))]
         let _ = preferred;
         #[cfg(windows)]
