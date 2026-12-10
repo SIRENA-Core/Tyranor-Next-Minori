@@ -1,4 +1,4 @@
-# 验收记录（0.1.0-dev）
+# 验收记录（0.2.0-dev）
 
 本记录覆盖核心可玩流程，**不代表完整通关或全部硬件兼容**。未发布 Release，未生成正式签名密钥。主 App 接入另行进行，本仓库不包含主 App 改动。
 
@@ -36,12 +36,26 @@ MuMu 模拟器，Android 15，x86_64。最终使用实例 0；最初曾在实例
 
 建议后续先做主 App 的协议接入与回归，再补结尾视频、完整通关和 ARM64 图形/音频驱动覆盖。禁止以开发 APK 替代正式签名发布流程。
 
-## 通用 PAZ 第二阶段检查点
+## 第三阶段：通用运行时、双模式汉化与双作必要界面验收
 
-- 本地 workspace 单测 35 项通过，纯 Java PROFILE 合成检查 39 项通过；Windows、WASM、双 ABI 原生库和 debug / 未签名 release APK 构建通过。
-- MuMu Android 15 / x86_64：versionCode 2 省略 PROFILE 拉起 eden，解析为 eden / A001.sc；原 GAME_KEY 和原存档目录保持不变，可读取既有测试槽位。此项只验证新契约回归，不重复声称其余旧流程已重新验收。
-- 同一实例以 PROFILE 缺省、LANGUAGE=auto 拉起夏空：识别 perseus / test.sc，进入宿主通用标题、新游戏与日文开场文字。遇 K01.sc 第 23 行 playSE3 时显示未实现指令对话框、停止推进，点击返回按钮正常退出。此为缺口定位与错误处理通过，**不是夏空可玩验收通过**。
-- 夏空原版全 CG system.dat 静态解码成功，沿用 minori Blowfish + zlib TSV，包含 REN_CLEAR / SUI_CLEAR / AYAME_CLEAR / TOHKA_CLEAR / OP_CLEAR 等键；没有据此宣称存档槽位格式互通或鉴赏已可用。
-- 尚未完成：多图层和角色动画、第三路音效、选项、鉴赏、尺寸/坐标适配、中文版及两作剩余必要 UI 测试。当前故事视口仍需摆脱固定 1024×640，已观察到夏空背景位置偏移/裁切。
+- 环境：MuMu 模拟器实例 0（Android 15 / `x86_64`）；源游戏目录全程只读，所有存档、解锁 `system.dat` 与设置均写在宿主 `filesDir/games/<GAME_KEY>/userdata/`。
+- 自动验证：Rust workspace 单测 64 项全部通过（含混合编码 `.message` 角色名 / GBK `.select`、多路 `playSE`、`.select` 分支、MoleBox/STELPACK `.mys` 校验、PAZ 分卷、SQZ）；Java `MinoriProfileTest` 通过；Windows、WASM、`arm64-v8a` / `x86_64` 原生库与 debug / 未签名 release APK 全部构建通过。
+- `eden*` 补完必要界面与视频（`LANGUAGE=auto`→`zh-CN` PAZ 与 `LANGUAGE=ja` 原版对等通过）：
+  - Memories 解锁（宿主 `userdata/system.dat` 写入 `eden_D001=1`）、CG 鉴赏网格与全屏大图、音乐鉴赏与播放、`op.avi` 手动点击跳过（`skip=true`）并按 `exitFromEvent=999` 返回 Memories。
+  - `ed.avi` 实画帧验证：汉化模式自动走 `mov_cn.paz` 显示中文字幕，原版模式走 `mov.paz` 显示日文字幕。
+  - 回看记录（`Back`→「回看记录」）翻页与点击语音重放、自动播放、快进、存读档翻页保存/删除槽位/覆盖槽位、设置界面、返回标题。
+- 《夏空的英仙座》完整必要功能与界面（`PROFILE=auto`，`LANGUAGE=auto`→`perseus_chs.mys` 汉化与 `LANGUAGE=ja` 原版对等通过）：
+  - 标题（1280×720 动态分辨率）、设置界面（汉化与日文底图及控件均正常；日文版设置页字体预览框长文本略与下方 Play Mode 标签重叠，属轻微排版瑕疵）。
+  - 剧情推进：多图层 `.stage`、`.char`、立绘 `tEXt` 偏移对齐、中文正文与 CP932 角色名混合解码无乱码、语音/BGM/`playSE3`/`.effect2` 正常运行、无未实现指令报错。
+  - 视频：`op.avi` 播放与手动点击跳过，按非零 `exitFromEvent=1` 返回 Memories。
+  - 存读档（翻页保存、删档、覆盖、读档恢复）、回看记录与语音重放、自动播放、快进。
+  - 选项分支：读入宿主 `userdata` 中指向 `K06_01.sc` 第 94 行的测试槽位，中文显示「花田 / 溪流 / 图书馆 / 望楼」、日文显示「花畑 / 沢 / 図書室 / 望楼」；分别选择第 1 项与第 2 项确认进入对应路线（`K06_02.sc` 与 `B01.sc`）。
+  - 鉴赏：宿主 `userdata/system.dat` 解锁后，Memories / CG 鉴赏（5×3 网格与全屏查看）/ 音乐鉴赏（曲目列表与 OGG 播放）/ Movie 均正常。
+  - 生命周期与退出：HOME 切后台后从最近任务恢复至 `MinoriActivity` 正常，返回标题与「退出到 TYN」正常退出。
+- 仍待验证 / 已知限制：
+  - `arm64-v8a` 真机运行未测（仅交叉编译通过）。
+  - 两作完整通关未跑（本阶段只验收必要功能与界面）。
+  - 夏空外挂 `.ass` 影片字幕渲染与 Memories 场景回想（Flashbacks）未实现。
+  - 其它未实测 Minori 作品及 v0 档案格式未验证。
 
-新契约见 tyn-integration.md；已收录密钥与未实测范围见 paz-compatibility.md。日志、截图和原进度备份保存在工作区外的本地证据目录，未提交游戏数据。
+新契约见 tyn-integration.md；已收录密钥与未实测范围见 paz-compatibility.md。日志与截图保存在仓库外的本地证据目录，未提交任何游戏数据。
