@@ -707,8 +707,8 @@ impl Engine {
                             .cloned()
                     })
                     .unwrap_or_default();
-                if efe == "999" {
-                    log::info!("脚本终止 → Memories（exitFromEvent=999）");
+                if !efe.is_empty() && efe != "0" {
+                    log::info!("脚本终止 → Memories（exitFromEvent={efe}）");
                     self.progress.remove("exitFromEvent");
                     self.persist_progress();
                     self.audio.borrow_mut().stop_all();

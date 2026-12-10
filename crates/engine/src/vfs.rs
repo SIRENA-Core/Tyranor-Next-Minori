@@ -556,11 +556,13 @@ impl Vfs {
             }
         } else if let Some(mount) = self.localization.as_ref().filter(|m| m.contains(&key)) {
             match mount.read(&key) {
-                Ok(Some(bytes)) => {
-                    let (text, errors) = encoding_rs::GBK.decode_without_bom_handling(&bytes);
-                    if errors { self.localization_failure(&key, "GBK 编码无效"); return None; }
-                    Some(ScriptIr::parse(&text.replace('\t', " ")))
-                }
+                Ok(Some(bytes)) => match ScriptIr::try_parse_chinese_bytes(&bytes) {
+                    Ok(ir) => Some(ir),
+                    Err(error) => {
+                        self.localization_failure(&key, error);
+                        None
+                    }
+                },
                 Ok(None) => { self.localization_failure(&key, "已匹配成员消失"); None }
                 Err(error) => { self.localization_failure(&key, error); None }
             }

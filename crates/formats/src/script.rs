@@ -61,6 +61,31 @@ mod translation_tests {
         assert!(matches!(ir.nodes[0].kind, NodeKind::Wait(_)));
         assert!(ir.serialize().contains("姓名 合成测试文本"));
     }
+    #[test]
+    fn decodes_gbk_select_and_mixed_speaker_encodings() {
+        let mut script = b".message 10 v01 @".to_vec();
+        script.extend(crate::encoding::string_to_cp932("　翠　"));
+        script.push(b' ');
+        script.extend(encoding_rs::GBK.encode("明天见").0.iter());
+        script.extend_from_slice(b"\r\n.message 20 v02 @");
+        script.extend(encoding_rs::GBK.encode("诗音").0.iter());
+        script.push(b' ');
+        script.extend(encoding_rs::GBK.encode("简体名测试").0.iter());
+        script.extend_from_slice(b"\r\n.select ");
+        script.extend(encoding_rs::GBK.encode("花田:label1 图书馆:label2").0.iter());
+        let ir = ScriptIr::try_parse_chinese_bytes(&script).expect("valid mixed-encoding chinese script");
+        let NodeKind::Message(m0) = &ir.nodes[0].kind else { panic!("m0 missing"); };
+        assert_eq!(m0.speaker.as_ref().unwrap().text, "　翠　");
+        assert!(m0.body_text().contains("明天见"));
+        let NodeKind::Message(m1) = &ir.nodes[1].kind else { panic!("m1 missing"); };
+        assert_eq!(m1.speaker.as_ref().unwrap().text, "诗音");
+        let NodeKind::Select(sel) = &ir.nodes[2].kind else { panic!("select missing"); };
+        assert_eq!(sel.choices.len(), 2);
+        assert_eq!(sel.choices[0].text, "花田");
+        assert_eq!(sel.choices[0].target, "label1");
+        assert_eq!(sel.choices[1].text, "图书馆");
+        assert_eq!(sel.choices[1].target, "label2");
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Node {
@@ -482,32 +507,95 @@ pub struct Movie {
     pub x: Option<Arg>,
     pub y: Option<Arg>,
 }
+fn is_pure_gb2312_or_ascii(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    let mut has_non_ascii = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            i += 1;
+        } else if (0xa1..=0xfe).contains(&b) {
+            let Some(&trail) = bytes.get(i + 1) else {
+                return false;
+            };
+            if !(0xa1..=0xfe).contains(&trail) {
+                return false;
+            }
+            has_non_ascii = true;
+            i += 2;
+        } else {
+            return false;
+        }
+    }
+    has_non_ascii
+}
+fn decode_localized_speaker(bytes: &[u8]) -> String {
+    if bytes.is_ascii() {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    if is_pure_gb2312_or_ascii(bytes) {
+        let (gbk, errors) = encoding_rs::GBK.decode_without_bom_handling(bytes);
+        if !errors {
+            return gbk.into_owned();
+        }
+    }
+    crate::encoding::cp932_to_string(bytes)
+}
 impl ScriptIr {
     /// Translation archives can retain CP932 command metadata/speakers while
-    /// replacing message bodies with GBK and separators with tabs.
+    /// replacing message bodies and `.select` choices with GBK and separators
+    /// with tabs.
+    pub fn try_parse_chinese_bytes(bytes: &[u8]) -> Result<ScriptIr, &'static str> {
+        Self::parse_chinese_bytes_inner(bytes, true)
+    }
     pub fn parse_chinese_bytes(bytes: &[u8]) -> ScriptIr {
+        Self::parse_chinese_bytes_inner(bytes, false).expect("non-strict parse cannot fail")
+    }
+    fn parse_chinese_bytes_inner(bytes: &[u8], strict: bool) -> Result<ScriptIr, &'static str> {
         if let Ok(text) = std::str::from_utf8(bytes) {
-            return Self::parse(&text.trim_start_matches('\u{feff}').replace('\t', " "));
+            return Ok(Self::parse(
+                &text.trim_start_matches('\u{feff}').replace('\t', " "),
+            ));
         }
         let mut text = String::new();
         for line in bytes.split(|byte| *byte == b'\n') {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
-            let delimiter = if line.starts_with(b".message\t") { b'\t' } else { b' ' };
+            let delimiter = if line.starts_with(b".message\t") {
+                b'\t'
+            } else {
+                b' '
+            };
             let fields: Vec<_> = line.splitn(5, |byte| *byte == delimiter).collect();
             if fields.len() == 5 && fields[0] == b".message" {
-                for field in &fields[..4] {
+                for field in &fields[..3] {
                     text.push_str(&crate::encoding::cp932_to_string(field));
                     text.push(' ');
                 }
+                text.push_str(&decode_localized_speaker(fields[3]));
+                text.push(' ');
                 let (body, errors) = encoding_rs::GBK.decode_without_bom_handling(fields[4]);
-                if errors { log::warn!("GBK message contains invalid bytes"); }
-                text.push_str(&body);
+                if errors {
+                    if strict {
+                        return Err("GBK 编码无效");
+                    }
+                    log::warn!("GBK message contains invalid bytes");
+                }
+                text.push_str(&body.replace('\t', " "));
+            } else if line.starts_with(b".select ") || line.starts_with(b".select\t") {
+                let (decoded, errors) = encoding_rs::GBK.decode_without_bom_handling(line);
+                if errors {
+                    if strict {
+                        return Err("GBK 编码无效");
+                    }
+                    log::warn!("GBK select contains invalid bytes");
+                }
+                text.push_str(&decoded.replace('\t', " "));
             } else {
                 text.push_str(&crate::encoding::cp932_to_string(line).replace('\t', " "));
             }
             text.push('\n');
         }
-        Self::parse(&text)
+        Ok(Self::parse(&text))
     }
     pub fn parse_bytes(bytes: &[u8]) -> ScriptIr {
         Self::parse(&crate::encoding::cp932_to_string(bytes))
