@@ -36,9 +36,10 @@ public final class MinoriLaunchActivity extends Activity {
             System.loadLibrary("c++_shared");
             System.loadLibrary("vlc");
             System.loadLibrary("minori");
-            String profile=getIntent().getStringExtra(PREFIX+"PROFILE");
-            if (profile==null) profile="eden";
-            if (!profile.equals("eden")) throw new IllegalArgumentException("不支持的游戏 profile："+profile);
+            // An absent, empty, or "auto" PROFILE is derived from scr.paz, so an eden game keeps the
+            // same GAME_KEY it had when eden was assumed. An explicit profile is only checked for its
+            // shape: an unknown game is allowed to try, and the native layer decides what it can read.
+            String profile=MinoriProfile.resolve(getIntent().getStringExtra(PREFIX+"PROFILE"),root);
             byte[] digest=MessageDigest.getInstance("SHA-256").digest((profile+"\0"+path).getBytes(StandardCharsets.UTF_8));
             StringBuilder key=new StringBuilder(); for(int i=0;i<12;i++) key.append(String.format(java.util.Locale.ROOT,"%02x",digest[i]&255));
             String suppliedKey=getIntent().getStringExtra(PREFIX+"GAME_KEY");
@@ -55,10 +56,12 @@ public final class MinoriLaunchActivity extends Activity {
             }
             Intent game=new Intent(this,MinoriActivity.class);
             game.putExtra("gameDir",path); game.putExtra("saveDir",save.getPath());
+            game.putExtra("gameProfile",profile);
             game.putExtra("language",getIntent().getStringExtra(PREFIX+"LANGUAGE"));
             game.putExtra("fontPath",font.getPath());
             startActivity(game); finish();
         } catch(Exception | LinkageError e) {
+            android.util.Log.e("TYN-Minori", "启动请求失败", e);
             new AlertDialog.Builder(this).setTitle("Minori 启动失败").setMessage(e.getMessage()).setPositiveButton("返回",(d,w)->finish()).setOnCancelListener(d->finish()).show();
         }
     }

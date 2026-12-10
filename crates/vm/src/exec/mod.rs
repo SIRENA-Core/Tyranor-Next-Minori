@@ -1,5 +1,5 @@
 use crate::host::Host;
-use eden_formats::script::{If, NodeKind, ScriptIr};
+use eden_formats::script::{If, NodeKind, ScriptIr, SelectChoice};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub mod handlers;
@@ -8,6 +8,7 @@ pub enum Step {
     Continue,
     Wait { frames: u32 },
     AwaitInput,
+    AwaitSelect,
     WaitShake,
     Chain { next: String },
     Ended,
@@ -18,6 +19,7 @@ pub enum RunState {
     Running,
     WaitFrames(u32),
     AwaitInput,
+    AwaitSelect { choices: Vec<SelectChoice> },
     AwaitAutoMessage { wait_voice: bool },
     WaitShake,
     WaitScroll,
@@ -309,6 +311,7 @@ impl<H: Host> Vm<H> {
             RunState::Running => {}
             RunState::WaitFrames(f) => return Step::Wait { frames: f },
             RunState::AwaitInput => return Step::AwaitInput,
+            RunState::AwaitSelect { .. } => return Step::AwaitSelect,
             RunState::AwaitAutoMessage { .. } => return Step::AwaitInput,
             RunState::WaitShake => return Step::WaitShake,
             RunState::WaitScroll => return Step::AwaitInput,
@@ -383,6 +386,25 @@ impl<H: Host> Vm<H> {
             }
         }
     }
+    pub fn choose_select(&mut self, index: usize) -> bool {
+        let target = match &self.state {
+            RunState::AwaitSelect { choices } => choices.get(index).map(|c| c.target.clone()),
+            _ => None,
+        };
+        let Some(target) = target else { return false; };
+        if self.jump_to_label(&target) {
+            self.state = RunState::Running;
+            true
+        } else {
+            self.pc += 1;
+            self.state = if self.pc as usize > self.ir.nodes.len() {
+                RunState::Ended
+            } else {
+                RunState::Running
+            };
+            false
+        }
+    }
     pub fn set_auto(&mut self, delay_ticks: Option<u32>) {
         self.auto_delay = delay_ticks;
         self.auto_ticks = 0;
@@ -414,18 +436,21 @@ impl<H: Host> Vm<H> {
             NoOp(_) | Label(_) => Step::Continue,
             Message(_) => handlers::text::exec(self),
             Stage(_)
+            | Char(_)
             | Transition(_)
             | Vscroll(_)
             | Hscroll(_)
             | Scroll(_)
+            | ScrollXf(_)
             | EndScroll(_)
             | ShakeScreen(_)
-            | Effect(_) => handlers::scene::exec(self),
+            | Effect(_)
+            | Effect2(_) => handlers::scene::exec(self),
             PlayBgm(_) | PlaySe(_) | PlayVoice(_) | Movie(_) => handlers::av::exec(self),
             SetGlobal(_) | Set(_) | Pragma(_) | Panel(_) | Wait(_) | Raw(_) => {
                 handlers::system::exec(self)
             }
-            Goto(_) | If(_) | Chain(_) | End => handlers::flow::exec(self),
+            Goto(_) | If(_) | Select(_) | Chain(_) | End => handlers::flow::exec(self),
         }
     }
     pub(super) fn jump_to_label(&mut self, name: &str) -> bool {
@@ -550,4 +575,29 @@ fn label_map(ir: &ScriptIr) -> HashMap<String, u32> {
             _ => None,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod select_tests {
+    use super::*;
+    use crate::TraceHost;
+    #[test]
+    fn select_pauses_vm_and_jumps_to_chosen_label() {
+        let ir = ScriptIr::parse("\
+.select A:l1 B:l2\n\
+.label l1\n\
+.set chosen = 1\n\
+.end\n\
+.label l2\n\
+.set chosen = 2\n\
+.end\n");
+        let mut vm = Vm::new(TraceHost::new(), "synthetic.sc", ir);
+        assert_eq!(vm.step(), Step::AwaitSelect);
+        assert!(matches!(vm.state(), RunState::AwaitSelect { choices } if choices.len() == 2));
+        assert!(vm.choose_select(1));
+        while matches!(vm.state(), RunState::Running) {
+            vm.step();
+        }
+        assert_eq!(vm.locals().get("chosen").map(String::as_str), Some("2"));
+    }
 }

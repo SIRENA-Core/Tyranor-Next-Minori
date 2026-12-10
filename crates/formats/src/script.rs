@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+pub const MAX_SE_CHANNELS: usize = 16;
+pub const SE_CHANNEL_NAMES: [&str; MAX_SE_CHANNELS] = ["se1","se2","se3","se4","se5","se6","se7","se8","se9","se10","se11","se12","se13","se14","se15","se16"];
+const SE_COMMAND_TAGS: [&str; MAX_SE_CHANNELS] = ["playSE","playSE2","playSE3","playSE4","playSE5","playSE6","playSE7","playSE8","playSE9","playSE10","playSE11","playSE12","playSE13","playSE14","playSE15","playSE16"];
 pub const KNOWN_TAGS: &[&str] = &[
     "setGlobal",
     "set",
@@ -9,12 +12,15 @@ pub const KNOWN_TAGS: &[&str] = &[
     "chain",
     "end",
     "stage",
+    "char",
+    "select",
     "transition",
     "wait",
     "message",
     "playBGM",
     "playSE",
     "playSE2",
+    "playSE3",
     "panel",
     "pragma",
     "goto",
@@ -22,9 +28,11 @@ pub const KNOWN_TAGS: &[&str] = &[
     "vscroll",
     "hscroll",
     "scroll",
+    "scrollXF",
     "playVoice",
     "shakeScreen",
     "effect",
+    "effect2",
     "movie",
 ];
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -53,6 +61,31 @@ mod translation_tests {
         assert!(matches!(ir.nodes[0].kind, NodeKind::Wait(_)));
         assert!(ir.serialize().contains("姓名 合成测试文本"));
     }
+    #[test]
+    fn decodes_gbk_select_and_mixed_speaker_encodings() {
+        let mut script = b".message 10 v01 @".to_vec();
+        script.extend(crate::encoding::string_to_cp932("　翠　"));
+        script.push(b' ');
+        script.extend(encoding_rs::GBK.encode("明天见").0.iter());
+        script.extend_from_slice(b"\r\n.message 20 v02 @");
+        script.extend(encoding_rs::GBK.encode("诗音").0.iter());
+        script.push(b' ');
+        script.extend(encoding_rs::GBK.encode("简体名测试").0.iter());
+        script.extend_from_slice(b"\r\n.select ");
+        script.extend(encoding_rs::GBK.encode("花田:label1 图书馆:label2").0.iter());
+        let ir = ScriptIr::try_parse_chinese_bytes(&script).expect("valid mixed-encoding chinese script");
+        let NodeKind::Message(m0) = &ir.nodes[0].kind else { panic!("m0 missing"); };
+        assert_eq!(m0.speaker.as_ref().unwrap().text, "　翠　");
+        assert!(m0.body_text().contains("明天见"));
+        let NodeKind::Message(m1) = &ir.nodes[1].kind else { panic!("m1 missing"); };
+        assert_eq!(m1.speaker.as_ref().unwrap().text, "诗音");
+        let NodeKind::Select(sel) = &ir.nodes[2].kind else { panic!("select missing"); };
+        assert_eq!(sel.choices.len(), 2);
+        assert_eq!(sel.choices[0].text, "花田");
+        assert_eq!(sel.choices[0].target, "label1");
+        assert_eq!(sel.choices[1].text, "图书馆");
+        assert_eq!(sel.choices[1].target, "label2");
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Node {
@@ -70,6 +103,8 @@ pub enum NodeKind {
     Chain(Chain),
     End,
     Stage(Stage),
+    Char(CharCmd),
+    Select(Select),
     Transition(Transition),
     Wait(Wait),
     PlayBgm(PlayBgm),
@@ -81,9 +116,11 @@ pub enum NodeKind {
     Vscroll(Scroll2),
     Hscroll(Scroll2),
     Scroll(Scroll3),
+    ScrollXf(ScrollXf),
     PlayVoice(PlayVoice),
     ShakeScreen(ShakeScreen),
     Effect(Effect),
+    Effect2(Effect),
     Movie(Movie),
     Raw(Raw),
 }
@@ -325,6 +362,39 @@ pub struct Stage {
     pub file: Arg,
     pub x: Arg,
     pub y: Arg,
+    #[serde(default)]
+    pub raw_args: Vec<Arg>,
+    #[serde(default)]
+    pub native: Option<crate::native_stage::NativeStage>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum CharCmd {
+    Load { id: i64, file: String },
+    Pos { id: i64, x: i64, y: i64 },
+    Keep { id: i64 },
+    Other { subcmd: String, args: Vec<Arg> },
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectChoice {
+    pub text: String,
+    pub target: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Select {
+    pub choices: Vec<SelectChoice>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScrollXf {
+    pub bg_x0: i64,
+    pub bg_y0: i64,
+    pub bg_x1: i64,
+    pub bg_y1: i64,
+    pub fg_x0: i64,
+    pub fg_y0: i64,
+    pub fg_x1: i64,
+    pub fg_y1: i64,
+    pub duration: i64,
+    pub mode: i64,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Transition {
@@ -355,11 +425,16 @@ impl PlayBgm {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlaySe {
     pub se2: bool,
+    #[serde(default)]
+    pub channel: usize,
     pub file: Arg,
     pub volume: Option<i64>,
     pub rest: Vec<Arg>,
 }
 impl PlaySe {
+    pub fn channel_index(&self) -> usize { if self.channel == 0 && self.se2 { 1 } else { self.channel } }
+    pub fn command_tag(&self) -> &'static str { SE_COMMAND_TAGS.get(self.channel_index()).copied().unwrap_or("playSE?") }
+
     pub fn looping(&self) -> bool {
         matches!(
             self.rest.first(), Some(Arg::Word(s)) if s.as_bytes().first() == Some(& b't')
@@ -432,32 +507,95 @@ pub struct Movie {
     pub x: Option<Arg>,
     pub y: Option<Arg>,
 }
+fn is_pure_gb2312_or_ascii(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    let mut has_non_ascii = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            i += 1;
+        } else if (0xa1..=0xfe).contains(&b) {
+            let Some(&trail) = bytes.get(i + 1) else {
+                return false;
+            };
+            if !(0xa1..=0xfe).contains(&trail) {
+                return false;
+            }
+            has_non_ascii = true;
+            i += 2;
+        } else {
+            return false;
+        }
+    }
+    has_non_ascii
+}
+fn decode_localized_speaker(bytes: &[u8]) -> String {
+    if bytes.is_ascii() {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    if is_pure_gb2312_or_ascii(bytes) {
+        let (gbk, errors) = encoding_rs::GBK.decode_without_bom_handling(bytes);
+        if !errors {
+            return gbk.into_owned();
+        }
+    }
+    crate::encoding::cp932_to_string(bytes)
+}
 impl ScriptIr {
     /// Translation archives can retain CP932 command metadata/speakers while
-    /// replacing message bodies with GBK and separators with tabs.
+    /// replacing message bodies and `.select` choices with GBK and separators
+    /// with tabs.
+    pub fn try_parse_chinese_bytes(bytes: &[u8]) -> Result<ScriptIr, &'static str> {
+        Self::parse_chinese_bytes_inner(bytes, true)
+    }
     pub fn parse_chinese_bytes(bytes: &[u8]) -> ScriptIr {
+        Self::parse_chinese_bytes_inner(bytes, false).expect("non-strict parse cannot fail")
+    }
+    fn parse_chinese_bytes_inner(bytes: &[u8], strict: bool) -> Result<ScriptIr, &'static str> {
         if let Ok(text) = std::str::from_utf8(bytes) {
-            return Self::parse(&text.trim_start_matches('\u{feff}').replace('\t', " "));
+            return Ok(Self::parse(
+                &text.trim_start_matches('\u{feff}').replace('\t', " "),
+            ));
         }
         let mut text = String::new();
         for line in bytes.split(|byte| *byte == b'\n') {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
-            let delimiter = if line.starts_with(b".message\t") { b'\t' } else { b' ' };
+            let delimiter = if line.starts_with(b".message\t") {
+                b'\t'
+            } else {
+                b' '
+            };
             let fields: Vec<_> = line.splitn(5, |byte| *byte == delimiter).collect();
             if fields.len() == 5 && fields[0] == b".message" {
-                for field in &fields[..4] {
+                for field in &fields[..3] {
                     text.push_str(&crate::encoding::cp932_to_string(field));
                     text.push(' ');
                 }
+                text.push_str(&decode_localized_speaker(fields[3]));
+                text.push(' ');
                 let (body, errors) = encoding_rs::GBK.decode_without_bom_handling(fields[4]);
-                if errors { log::warn!("GBK message contains invalid bytes"); }
-                text.push_str(&body);
+                if errors {
+                    if strict {
+                        return Err("GBK 编码无效");
+                    }
+                    log::warn!("GBK message contains invalid bytes");
+                }
+                text.push_str(&body.replace('\t', " "));
+            } else if line.starts_with(b".select ") || line.starts_with(b".select\t") {
+                let (decoded, errors) = encoding_rs::GBK.decode_without_bom_handling(line);
+                if errors {
+                    if strict {
+                        return Err("GBK 编码无效");
+                    }
+                    log::warn!("GBK select contains invalid bytes");
+                }
+                text.push_str(&decoded.replace('\t', " "));
             } else {
                 text.push_str(&crate::encoding::cp932_to_string(line).replace('\t', " "));
             }
             text.push('\n');
         }
-        Self::parse(&text)
+        Ok(Self::parse(&text))
     }
     pub fn parse_bytes(bytes: &[u8]) -> ScriptIr {
         Self::parse(&crate::encoding::cp932_to_string(bytes))
@@ -550,10 +688,12 @@ impl NodeKind {
             NodeKind::Chain(_) => "chain",
             NodeKind::End => "end",
             NodeKind::Stage(_) => "stage",
+            NodeKind::Char(_) => "char",
+            NodeKind::Select(_) => "select",
             NodeKind::Transition(_) => "transition",
             NodeKind::Wait(_) => "wait",
             NodeKind::PlayBgm(_) => "playBGM",
-            NodeKind::PlaySe(se) => if se.se2 { "playSE2" } else { "playSE" }
+            NodeKind::PlaySe(se) => se.command_tag(),
             NodeKind::Panel(_) => "panel",
             NodeKind::Pragma(_) => "pragma",
             NodeKind::Goto(_) => "goto",
@@ -561,9 +701,11 @@ impl NodeKind {
             NodeKind::Vscroll(_) => "vscroll",
             NodeKind::Hscroll(_) => "hscroll",
             NodeKind::Scroll(_) => "scroll",
+            NodeKind::ScrollXf(_) => "scrollXF",
             NodeKind::PlayVoice(_) => "playVoice",
             NodeKind::ShakeScreen(_) => "shakeScreen",
             NodeKind::Effect(_) => "effect",
+            NodeKind::Effect2(_) => "effect2",
             NodeKind::Movie(_) => "movie",
             NodeKind::Raw(r) => r.tag.as_str(),
         }
@@ -629,15 +771,38 @@ impl NodeKind {
             NodeKind::Chain(c) => join(".chain", std::slice::from_ref(&c.script)),
             NodeKind::End => ".end".into(),
             NodeKind::Stage(t) => {
-                join(
-                    ".stage",
-                    &[
-                        t.layer.to_string(),
-                        t.file.to_string(),
-                        t.x.to_string(),
-                        t.y.to_string(),
-                    ],
-                )
+                if !t.raw_args.is_empty() {
+                    let parts: Vec<String> = t.raw_args.iter().map(|a| a.to_string()).collect();
+                    join(".stage", &parts)
+                } else {
+                    join(
+                        ".stage",
+                        &[
+                            t.layer.to_string(),
+                            t.file.to_string(),
+                            t.x.to_string(),
+                            t.y.to_string(),
+                        ],
+                    )
+                }
+            }
+            NodeKind::Char(c) => match c {
+                CharCmd::Load { id, file } => join(".char", &["load".into(), id.to_string(), file.clone()]),
+                CharCmd::Pos { id, x, y } => join(".char", &["pos".into(), id.to_string(), x.to_string(), y.to_string()]),
+                CharCmd::Keep { id } => join(".char", &["keep".into(), id.to_string()]),
+                CharCmd::Other { subcmd, args } => {
+                    let mut parts = vec![subcmd.clone()];
+                    parts.extend(args.iter().map(|a| a.to_string()));
+                    join(".char", &parts)
+                }
+            },
+            NodeKind::Select(s) => {
+                let parts: Vec<String> = s
+                    .choices
+                    .iter()
+                    .map(|c| format!("{}:{}", c.text, c.target))
+                    .collect();
+                join(".select", &parts)
             }
             NodeKind::Transition(t) => {
                 join(
@@ -654,7 +819,7 @@ impl NodeKind {
             NodeKind::PlaySe(p) => {
                 let mut parts = vec![p.file.to_string()];
                 parts.extend(p.rest.iter().map(|a| a.to_string()));
-                join(if p.se2 { ".playSE2" } else { ".playSE" }, &parts)
+                join(&format!(".{}", p.command_tag()), &parts)
             }
             NodeKind::Panel(p) => {
                 let parts: Vec<String> = p.args.iter().map(|a| a.to_string()).collect();
@@ -683,6 +848,23 @@ impl NodeKind {
                 parts.extend(s.n.iter().map(|a| a.to_string()));
                 join(".scroll", &parts)
             }
+            NodeKind::ScrollXf(s) => {
+                join(
+                    ".scrollXF",
+                    &[
+                        s.bg_x0.to_string(),
+                        s.bg_y0.to_string(),
+                        s.bg_x1.to_string(),
+                        s.bg_y1.to_string(),
+                        s.fg_x0.to_string(),
+                        s.fg_y0.to_string(),
+                        s.fg_x1.to_string(),
+                        s.fg_y1.to_string(),
+                        s.duration.to_string(),
+                        s.mode.to_string(),
+                    ],
+                )
+            }
             NodeKind::PlayVoice(p) => {
                 let mut parts = vec![p.name.to_string()];
                 parts.extend(p.rest.iter().map(|a| a.to_string()));
@@ -699,6 +881,12 @@ impl NodeKind {
                 parts.extend(e.name2.iter().map(|a| a.to_string()));
                 parts.extend(e.ints.iter().map(|a| a.to_string()));
                 join(".effect", &parts)
+            }
+            NodeKind::Effect2(e) => {
+                let mut parts = vec![e.name.to_string()];
+                parts.extend(e.name2.iter().map(|a| a.to_string()));
+                parts.extend(e.ints.iter().map(|a| a.to_string()));
+                join(".effect2", &parts)
             }
             NodeKind::Movie(m) => {
                 let mut parts = vec![m.id.to_string(), m.file.to_string()];
@@ -748,7 +936,7 @@ fn parse_command(tag: &str, args_str: &str) -> Option<NodeKind> {
     let args: Vec<Arg> = if args_str.is_empty() {
         Vec::new()
     } else {
-        args_str.split(' ').map(Arg::parse).collect()
+        args_str.trim_end_matches([' ', '\t']).split(' ').map(Arg::parse).collect()
     };
     let word = |a: &Arg| match a {
         Arg::Word(w) => w.clone(),
@@ -805,15 +993,74 @@ fn parse_command(tag: &str, args_str: &str) -> Option<NodeKind> {
         }
         "end" => (args.is_empty()).then_some(NodeKind::End),
         "stage" => {
-            (args.len() == 4)
-                .then(|| {
-                    NodeKind::Stage(Stage {
-                        layer: args[0].clone(),
-                        file: args[1].clone(),
-                        x: args[2].clone(),
-                        y: args[3].clone(),
-                    })
-                })
+            let tokens: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            if let Ok(native) = crate::native_stage::parse(&tokens) {
+                let (file, x, y) = match &native.background {
+                    Some(bg) => (Arg::Word(bg.resource.clone()), Arg::Int(bg.x as i64), Arg::Int(bg.y as i64)),
+                    None => (Arg::Star, Arg::Int(0), Arg::Int(0)),
+                };
+                Some(NodeKind::Stage(Stage {
+                    layer: args[0].clone(),
+                    file,
+                    x,
+                    y,
+                    raw_args: args,
+                    native: Some(native),
+                }))
+            } else if args.len() == 4 {
+                Some(NodeKind::Stage(Stage {
+                    layer: args[0].clone(),
+                    file: args[1].clone(),
+                    x: args[2].clone(),
+                    y: args[3].clone(),
+                    raw_args: args,
+                    native: None,
+                }))
+            } else {
+                None
+            }
+        }
+        "char" => {
+            if args.is_empty() {
+                return None;
+            }
+            let subcmd = word(&args[0]);
+            match subcmd.as_str() {
+                "load" if args.len() == 3 => Some(NodeKind::Char(CharCmd::Load {
+                    id: args[1].script_int(0),
+                    file: word(&args[2]),
+                })),
+                "pos" if args.len() == 4 => Some(NodeKind::Char(CharCmd::Pos {
+                    id: args[1].script_int(0),
+                    x: args[2].script_int(0),
+                    y: args[3].script_int(0),
+                })),
+                "keep" if args.len() == 2 => Some(NodeKind::Char(CharCmd::Keep {
+                    id: args[1].script_int(0),
+                })),
+                _ => Some(NodeKind::Char(CharCmd::Other {
+                    subcmd,
+                    args: args[1..].to_vec(),
+                })),
+            }
+        }
+        "select" => {
+            if args.is_empty() {
+                return None;
+            }
+            let mut choices = Vec::with_capacity(args.len());
+            for a in &args {
+                let raw = a.to_string();
+                let (text, target) = raw.rsplit_once(':')?;
+                if text.is_empty() || target.is_empty() {
+                    return None;
+                }
+                choices.push(SelectChoice {
+                    text: text.to_string(),
+                    target: target.to_string(),
+                });
+            }
+            Some(NodeKind::Select(Select { choices }))
         }
         "transition" => {
             (args.len() == 3)
@@ -840,8 +1087,11 @@ fn parse_command(tag: &str, args_str: &str) -> Option<NodeKind> {
                     })
                 })
         }
-        "playSE" | "playSE2" => {
-            parse_playse(tag == "playSE2", args).map(NodeKind::PlaySe)
+        tag if tag.starts_with("playSE") => {
+            let suffix = &tag[6..];
+            let channel = if suffix.is_empty() { 0 } else { suffix.parse::<usize>().ok()?.checked_sub(1)? };
+            if channel >= MAX_SE_CHANNELS { return None; }
+            parse_playse(channel, args).map(NodeKind::PlaySe)
         }
         "panel" => (!args.is_empty()).then_some(NodeKind::Panel(Panel { args })),
         "pragma" => {
@@ -887,6 +1137,22 @@ fn parse_command(tag: &str, args_str: &str) -> Option<NodeKind> {
                     })
                 })
         }
+        "scrollXF" => {
+            (args.len() == 10).then(|| {
+                NodeKind::ScrollXf(ScrollXf {
+                    bg_x0: args[0].script_int(0),
+                    bg_y0: args[1].script_int(0),
+                    bg_x1: args[2].script_int(0),
+                    bg_y1: args[3].script_int(0),
+                    fg_x0: args[4].script_int(0),
+                    fg_y0: args[5].script_int(0),
+                    fg_x1: args[6].script_int(0),
+                    fg_y1: args[7].script_int(0),
+                    duration: args[8].script_int(0),
+                    mode: args[9].script_int(0),
+                })
+            })
+        }
         "playVoice" => {
             (!args.is_empty())
                 .then(|| {
@@ -908,7 +1174,7 @@ fn parse_command(tag: &str, args_str: &str) -> Option<NodeKind> {
                     })
                 })
         }
-        "effect" => {
+        "effect" | "effect2" => {
             ((1..=5).contains(&args.len()))
                 .then(|| {
                     let name2 = args.get(1).cloned();
@@ -917,11 +1183,16 @@ fn parse_command(tag: &str, args_str: &str) -> Option<NodeKind> {
                     } else {
                         Vec::new()
                     };
-                    NodeKind::Effect(Effect {
+                    let eff = Effect {
                         name: args[0].clone(),
                         name2,
                         ints,
-                    })
+                    };
+                    if tag == "effect2" {
+                        NodeKind::Effect2(eff)
+                    } else {
+                        NodeKind::Effect(eff)
+                    }
                 })
         }
         "movie" => {
@@ -1030,17 +1301,83 @@ fn split_body(s: &str) -> Vec<BodyToken> {
     }
     out
 }
-fn parse_playse(se2: bool, args: Vec<Arg>) -> Option<PlaySe> {
+fn parse_playse(channel: usize, args: Vec<Arg>) -> Option<PlaySe> {
     if args.is_empty() {
         return None;
     }
     let mut it = args.into_iter();
     let file = it.next().unwrap();
     Some(PlaySe {
-        se2,
+        se2: channel == 1,
+        channel,
         file,
         volume: None,
         rest: it.collect(),
     })
 }
 
+#[cfg(test)]
+mod optional_argument_tests {
+    use super::*;
+    #[test]
+    fn trailing_command_space_keeps_stage_and_wait_semantics() {
+        let ir = ScriptIr::parse(".stage * synthetic.png 7 0  \n.wait 50  ");
+        let NodeKind::Stage(stage) = &ir.nodes[0].kind else { panic!("stage"); };
+        assert_eq!(stage.x, Arg::Int(7)); assert_eq!(stage.y, Arg::Int(0));
+        assert!(matches!(ir.nodes[1].kind, NodeKind::Wait(_)));
+    }
+}
+
+#[cfg(test)]
+mod sound_channel_tests {
+    use super::*;
+    #[test]
+    fn numbered_sound_commands_roundtrip_without_aliasing_legacy_channels() {
+        for channel in 0..MAX_SE_CHANNELS {
+            let tag = SE_COMMAND_TAGS[channel];
+            let text = format!(".{tag} synthetic.ogg true");
+            let ir = ScriptIr::parse(&text);
+            let NodeKind::PlaySe(se) = &ir.nodes[0].kind else { panic!("{tag}"); };
+            assert_eq!(se.channel_index(), channel);
+            assert_eq!(ir.serialize().trim(), text);
+        }
+        assert!(matches!(ScriptIr::parse(".playSE0 synthetic.ogg").nodes[0].kind, NodeKind::Raw(_)));
+        assert!(matches!(ScriptIr::parse(".playSE17 synthetic.ogg").nodes[0].kind, NodeKind::Raw(_)));
+    }
+}
+
+#[cfg(test)]
+mod generic_command_tests {
+    use super::*;
+    #[test]
+    fn parses_multilayer_stage_char_select_scrollxf_and_effect2() {
+        let src = "\
+.stage fg_sc.png:* bg01.png 0 0 st_a.png 727,1685\n\
+.char load -100 st_b.png\n\
+.char pos -100 271 -817\n\
+.char keep 200\n\
+.select 路线一:label1 路线二:label2\n\
+.scrollXF 0 720 1280 720 0 0 1280 0 1200 0\n\
+.effect2 SnowH\n\
+.effect2 fadeout\n";
+        let ir = ScriptIr::parse(src);
+        assert_eq!(ir.stats().raw, 0);
+        let NodeKind::Stage(st) = &ir.nodes[0].kind else { panic!("stage") };
+        assert_eq!(st.file, Arg::Word("bg01.png".into()));
+        let native = st.native.as_ref().expect("native stage");
+        assert_eq!(native.foreground.prefix.as_deref(), Some("fg_sc.png"));
+        assert_eq!(native.stands.len(), 1);
+        assert_eq!(native.stands[0].position, 727);
+        assert_eq!(native.stands[0].resource_parameter, 1685);
+        assert!(matches!(&ir.nodes[1].kind, NodeKind::Char(CharCmd::Load { id: -100, file }) if file == "st_b.png"));
+        assert!(matches!(&ir.nodes[2].kind, NodeKind::Char(CharCmd::Pos { id: -100, x: 271, y: -817 })));
+        assert!(matches!(&ir.nodes[3].kind, NodeKind::Char(CharCmd::Keep { id: 200 })));
+        let NodeKind::Select(sel) = &ir.nodes[4].kind else { panic!("select") };
+        assert_eq!(sel.choices.len(), 2);
+        assert_eq!(sel.choices[1].text, "路线二");
+        assert_eq!(sel.choices[1].target, "label2");
+        assert!(matches!(&ir.nodes[5].kind, NodeKind::ScrollXf(xf) if xf.bg_x1 == 1280 && xf.duration == 1200));
+        assert!(matches!(&ir.nodes[6].kind, NodeKind::Effect2(e) if e.name == Arg::Word("SnowH".into())));
+        assert!(matches!(&ir.nodes[7].kind, NodeKind::Effect2(e) if e.name == Arg::Word("fadeout".into())));
+    }
+}

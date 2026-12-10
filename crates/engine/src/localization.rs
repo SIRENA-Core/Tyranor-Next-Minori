@@ -1,0 +1,146 @@
+//! Read-only discovery of localization data, independent of game/profile names.
+use eden_formats::{molebox::recover_package_key, mys::MysArchive};
+use std::{fs, io::Read, path::{Path, PathBuf}};
+use anyhow::{Context, Result, ensure};
+const MAX_CONTAINER: u64 = 16 * 1024 * 1024;
+
+/// A MYS is data; a PE wrapper, if needed, supplies static catalog metadata only.
+/// No executable, DLL or script from a patch is loaded into the process.
+pub struct LocalizationMount { archive: MysArchive }
+impl LocalizationMount {
+    pub fn discover(root: &Path, scripts: &[String]) -> Result<Option<Self>> {
+        let mut packages = Vec::new();
+        let mut containers = Vec::new();
+        let mut zips = Vec::new();
+        let mut dirs = vec![(root.to_owned(), 0)];
+        let mut seen = 0;
+        while let Some((dir, depth)) = dirs.pop() {
+            for item in fs::read_dir(dir)? {
+                let item = item?;
+                seen += 1;
+                ensure!(seen <= 4096, "汉化元数据目录搜索超过 4096 项");
+                let ty = item.file_type()?;
+                if ty.is_symlink() { continue; }
+                if ty.is_dir() && depth < 1 { dirs.push((item.path(), depth + 1)); }
+                if !ty.is_file() { continue; }
+                let path = item.path();
+                let ext = path.extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase();
+                match ext.as_str() {
+                    "mys" if depth == 0 => packages.push(path),
+                    "exe" if item.metadata()?.len() <= MAX_CONTAINER => containers.push(path),
+                    "zip" => zips.push(path),
+                    _ => {}
+                }
+            }
+        }
+        if packages.is_empty() { return Ok(None); }
+        ensure!(packages.len() == 1, "发现多个 MYS 汉化包，无法自动选择");
+        let package = &packages[0];
+        let name = package.file_name().and_then(|s| s.to_str()).context("MYS 文件名无法表示为 UTF-8")?;
+        let try_open = |bytes: &[u8]| -> Result<Self> {
+            let key = recover_package_key(bytes, name)?;
+            let archive = MysArchive::open(package, key.seed, key.substitution)?;
+            ensure!(scripts.iter().any(|s| archive.contains(s)), "MYS 不包含当前 PAZ 中的脚本");
+            // Validate localized scripts now, so auto/zh-CN cannot silently fall
+            // back to Japanese after a corrupt patch block is encountered.
+            for script in scripts { archive.read(script)?; }
+            log::info!("汉化 MYS 已验证：{}，{} 个成员；仅静态读取元数据", name, archive.len());
+            Ok(Self { archive })
+        };
+        let mut last_error = "未发现对应的静态补丁元数据容器".to_owned();
+        for path in containers {
+            match fs::read(path).map_err(anyhow::Error::from).and_then(|b| try_open(&b)) {
+                Ok(mount) => return Ok(Some(mount)),
+                Err(error) => last_error = error.to_string(),
+            }
+        }
+        // Read bounded PE members directly from supplied ZIP backups. Nothing is
+        // extracted to the game directory, and archive member paths are not used.
+        for path in zips {
+            let result = Self::from_zip(&path, &try_open);
+            match result {
+                Ok(Some(mount)) => return Ok(Some(mount)),
+                Ok(None) => {},
+                Err(error) => last_error = error.to_string(),
+            }
+        }
+        anyhow::bail!("发现 MYS 汉化包但无法验证，已停止而未回退日文：{last_error}")
+    }
+    fn from_zip(path: &PathBuf, open: &impl Fn(&[u8]) -> Result<Self>) -> Result<Option<Self>> {
+        let mut zip = zip::ZipArchive::new(fs::File::open(path)?)?;
+        ensure!(zip.len() <= 4096, "汉化 ZIP 项目数超过边界");
+        let mut last_error = None;
+        for i in 0..zip.len() {
+            let mut member = zip.by_index(i)?;
+            if !member.name().to_ascii_lowercase().ends_with(".exe") || member.size() > MAX_CONTAINER { continue; }
+            let mut bytes = Vec::new();
+            member.by_ref().take(MAX_CONTAINER + 1).read_to_end(&mut bytes)?;
+            ensure!(bytes.len() as u64 <= MAX_CONTAINER, "汉化 ZIP 元数据超过边界");
+            match open(&bytes) {
+                Ok(mount) => return Ok(Some(mount)),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        if let Some(error) = last_error { return Err(error); }
+        Ok(None)
+    }
+    pub fn contains(&self, name: &str) -> bool { self.archive.contains(name) }
+    pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>> { self.archive.read(name) }
+}
+
+/// Raw BI_RGB localization bitmaps retain their reserved alpha. A zero bfSize
+/// identifies a bytewise XOR delta against the original PAZ texture.
+/// Reference: ShinkiEMU common/molebox.luau and common/perseus.luau (MIT).
+pub(crate) fn bitmap(bytes: &[u8], original: Option<crate::vfs::Image>) -> Result<crate::vfs::Image> {
+    ensure!(bytes.len() >= 54 && bytes.starts_with(b"BM"), "汉化图像不是 BMP");
+    let u16_at = |at| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+    let u32_at = |at| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    ensure!(u32_at(10) == 54 && u32_at(14) == 40 && u16_at(26) == 1 && u16_at(28) == 32 && u32_at(30) == 0, "不支持的汉化 BMP 布局");
+    let width = u32_at(18) as i32;
+    let signed_height = u32_at(22) as i32;
+    let height = signed_height.checked_abs().context("BMP 高度溢出")?;
+    ensure!(width > 0 && height > 0 && i64::from(width) * i64::from(height) <= 16 * 1024 * 1024, "BMP 尺寸超过边界");
+    let (w, h) = (width as usize, height as usize);
+    let pixels = w * h * 4;
+    let tail = bytes.len().checked_sub(54 + pixels).context("BMP 像素数据截断")?;
+    let delta = u32_at(2) == 0;
+    ensure!((tail == 0 || !delta && tail == 2 && bytes[bytes.len() - 2..] == [0, 0]) && (delta || u32_at(2) as usize == bytes.len()), "BMP 数据长度不匹配");
+    ensure!(u32_at(34) == 0 || u32_at(34) as usize == pixels + tail, "BMP 像素长度字段不匹配");
+    let offsets = original.as_ref().map_or([0; 4], |o| o.offsets);
+    let mut rgba = if delta {
+        let original = original.context("汉化 XOR 图像缺少原始 PAZ 图像")?;
+        ensure!(original.w as usize == w && original.h as usize == h && original.rgba.len() == pixels, "汉化 XOR 与原始图像尺寸不符");
+        original.rgba
+    } else { vec![0; pixels] };
+    for y in 0..h {
+        let row = if signed_height > 0 { h - 1 - y } else { y };
+        for x in 0..w {
+            let src = 54 + (row * w + x) * 4;
+            let dst = (y * w + x) * 4;
+            for (channel, source) in [2, 1, 0, 3].into_iter().enumerate() {
+                let value = bytes[src + source];
+                if delta { rgba[dst + channel] ^= value; } else { rgba[dst + channel] = value; }
+            }
+        }
+    }
+    Ok(crate::vfs::Image { w: w as u32, h: h as u32, logical_w: w as f32, logical_h: h as f32, offsets, rgba })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn bmp(size: u32) -> Vec<u8> {
+        let mut b = vec![0; 58];
+        b[..2].copy_from_slice(b"BM");
+        for (at, value) in [(2, size), (10, 54), (14, 40), (18, 1), (22, 1)] { b[at..at+4].copy_from_slice(&value.to_le_bytes()); }
+        b[26] = 1; b[28] = 32; b[54..].copy_from_slice(&[3, 2, 1, 0]); b
+    }
+    #[test]
+    fn full_and_xor_keep_reserved_alpha() {
+        let full = bitmap(&bmp(58), None).unwrap();
+        assert_eq!(full.rgba, [1, 2, 3, 0]);
+        let base = crate::vfs::Image { w: 1, h: 1, logical_w: 1., logical_h: 1., offsets: [0; 4], rgba: vec![4, 5, 6, 91] };
+        assert_eq!(bitmap(&bmp(0), Some(base)).unwrap().rgba, [5, 7, 5, 91]);
+        assert!(bitmap(&bmp(0), None).is_err());
+        assert!(bitmap(&bmp(58)[..55], None).is_err());
+    }
+}

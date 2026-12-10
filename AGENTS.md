@@ -16,11 +16,12 @@
 | 入口组件 | `.MinoriLaunchActivity`（唯一 exported 组件，无 LAUNCHER 入口） |
 | action | `com.tyranor.next.minori.action.RUN` |
 | extras | `com.tyranor.next.minori.extra.GAME_DIR` / `GAME_KEY` / `TITLE` / `PROFILE` / `LANGUAGE` |
-| PROFILE | 仅 `eden` |
+| PROFILE | `auto`（默认）或具体配置标识；不以作品白名单拒绝未知标识 |
 | LANGUAGE | `auto` / `ja` / `zh-CN` |
-| minSdk / versionCode / versionName | 30 / 1 / `0.1.0-dev` |
+| minSdk / versionCode / versionName | 30 / 2 / `0.2.0-dev` |
 
-- `GAME_KEY = SHA-256(profile + "\0" + canonicalPath)` 取前 12 字节，小写 hex（24 字符）。宿主必须用自己解析出的规范化路径重算并比对，不符即拒绝启动。
+- `GAME_KEY = SHA-256(resolvedProfile + "\0" + canonicalPath)` 取前 12 字节，小写 hex（24 字符）。宿主必须用自己解析出的规范化路径重算并比对，不符即拒绝启动。
+- `auto` 先按 PAZ 头解析 `resolvedProfile`；`eden_main` / `eden_PlusMosaic` 归一为 `eden`，故 eden 旧 GAME_KEY 和目录保持不变。未知显式标识接受尝试，缺密钥/缺入口/未实现指令须明确报错；接受启动不等于实测兼容。
 - 存档与用户数据只写 `filesDir/games/<GAME_KEY>/userdata`；**不得写游戏目录**，游戏目录一律只读。
 - 详细协议见 `docs/tyn-integration.md`。改动协议时同步本文档；主 App 本任务只读，接入改动由后续任务负责。
 

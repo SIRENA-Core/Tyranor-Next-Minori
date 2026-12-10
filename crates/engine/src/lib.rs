@@ -8,8 +8,10 @@ pub mod font;
 pub mod gamemenu;
 pub mod host;
 pub mod input;
+mod localization;
 pub mod music;
 pub mod platform;
+pub mod profile;
 pub mod read_history;
 pub mod render;
 pub mod resource;
@@ -24,7 +26,7 @@ mod android_video;
 pub use audio::{AudioBackend, NullAudio};
 pub use cgmode::{CgGallery, CgSeen, CgViewer};
 pub use config::ConfigState;
-pub use engine::{Engine, EngineServices, FontSource, Phase};
+pub use engine::{Engine, EngineServices, FontSource, Phase, QuickStatus};
 pub use font::{GlyphAtlas, GlyphSlot};
 pub use host::EngineHost;
 pub use input::{ButtonState, InputEvent, InputKey, PointerButton};
@@ -33,6 +35,7 @@ pub use platform::api::{
     ContextMenuCommand, ContextMenuState, PlatformRequest, PlatformResponse, RequestId,
     ScreenMode, WindowGeometry,
 };
+pub use render::gpu::{OverlayBitmap, OverlayLayer};
 pub use render::Viewport;
 pub use resource::{
     NativeResourceStore, ResourceGroup, ResourceRequestCache, ResourceState,

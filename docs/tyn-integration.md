@@ -1,124 +1,89 @@
-# Tyranor Next 集成说明（Minori 外置 APK 宿主）
+# Tyranor Next 集成说明：Minori PAZ 外置宿主
 
-状态：**宿主及契约已实现，已在 MuMu Android 15 / x86_64 完成核心流程验证；完整通关及 ARM64 真机尚未验证。** 各项范围见 [验收记录](validation.md)。
+本仓库是独立 APK 引擎，TYN 主 App 负责扫描及发起启动。两者只通过 Intent 和共享存储路径通信。本仓库不修改主 App。
 
-角色划分：
+**能力边界**：接受通用 Minori PAZ 启动请求，不按作品白名单拒绝未知 profile；接受请求、解开索引和实际可玩是三个不同层次。当前已在 MuMu Android 15 / `x86_64` 完成 `eden*` 与《夏空的英仙座》（夏空のペルセウス）两作在原版（`ja`）与汉化（`auto`/`zh-CN`）双模式下的必要功能与界面实测；其余未测试作品的状态见 [PAZ 兼容检查点](paz-compatibility.md)，尚不能承诺未测试作品全部可玩。
 
-- Tyranor Next（主 App）＝启动方，负责扫描游戏、解析目录、检查宿主是否安装及版本、下发启动请求。
-- 本仓库（ReMinori + Android 宿主层）＝被拉起的独立 APK，负责读取游戏数据、渲染与存档。
+## 组件与版本
 
-主 App 不内置 Minori 引擎；两者只通过 Intent 协议与共享存储上的路径通信。
+| 项目 | 固定值 |
+| --- | --- |
+| package | `com.tyranor.next.minori` |
+| 唯一 exported 入口 | `com.tyranor.next.minori.MinoriLaunchActivity` |
+| action | `com.tyranor.next.minori.action.RUN` |
+| minSdk | 30 |
+| versionCode / versionName | 2 / `0.2.0-dev` |
+| ABI | `arm64-v8a` / `x86_64` |
 
-## 1. 清单与组件约定
+不声明 MAIN、LAUNCHER 或其它桌面入口。TYN 必须显式指定组件/action；安装或启动失败后不可退回隐式 MAIN。运行 Activity 不导出，独立进程，固定横屏，保留 NativeActivity 生命周期处理。需要读取共享目录的所有文件访问权限；未授权时提示用户授权。
 
-| 项 | 值 | 说明 |
+版本 2 新增默认 `auto` 语义及未知 profile 接受路径。TYN 若依赖此契约，应要求宿主 versionCode ≥2；仅使用旧 eden 显式契约的调用方保持可用。将来每次可分发更新递增 versionCode；正式签名和发布本阶段不在授权内。
+
+## 启动 extras
+
+全部为 String，前缀 `com.tyranor.next.minori.extra.`：
+
+| 名称 | 必填 | 语义 |
 | --- | --- | --- |
-| 包名 | `com.tyranor.next.minori` | 固定，主 App 侧以包名做安装/版本检查 |
-| 入口组件 | `com.tyranor.next.minori.MinoriLaunchActivity` | 唯一 `exported="true"` 组件 |
-| action | `com.tyranor.next.minori.action.RUN` | 入口组件唯一的 action |
-| minSdk | 30 | 需要按路径读取共享存储上的游戏目录 |
-| versionCode / versionName | 1 / `0.1.0-dev` | 每次可分发更新须递增 versionCode |
-| ABI | `arm64-v8a` / `x86_64` | 同时支持常见手机与模拟器 |
+| GAME_DIR | 是 | 共享存储游戏数据目录 |
+| PROFILE | 否 | 缺省/空串/`auto` 自动解析；具体标识按其配置运行，未知合法标识也接受尝试 |
+| GAME_KEY | 否 | 推荐 auto 时省略；传入则必须匹配宿主派生结果 |
+| LANGUAGE | 否 | `auto`（默认）、`ja`、`zh-CN` |
+| TITLE | 否 | 可选展示信息，不参与识别或密钥计算；当前未使用 |
 
-参照主 App 对既有外置宿主的强制约束（同一套规则适用于本宿主）：
+显式 PROFILE 格式 `[a-z0-9][a-z0-9_-]{0,63}`。格式限制只检查输入，不构成作品白名单。未定义字段忽略。
 
-- 清单里只能有一个 exported 组件，即入口 Activity；不得出现 `android.intent.action.MAIN`
-  或 `LAUNCHER` / `LEANBACK_LAUNCHER` / `INFO` / `HOME` 类 category，即**不能有桌面图标**，
-  宿主只由主 App 拉起。
-- 入口 Activity 成功时直接跳转；失败或缺权限时显示明确提示，校验请求后再启动真正的游戏 Activity；游戏 Activity 不导出，
-  单独进程（游戏进程崩溃不牵连入口），固定横屏，`configChanges` 覆盖运行期可能发生的
-  所有变化（recreate 会终止游戏进程）。
-- 权限最小化：读取游戏目录需要「所有文件访问」（`MANAGE_EXTERNAL_STORAGE`）；
-  未授权时提示用户去系统设置授权，不要静默失败。
-- 签名必须长期使用同一把发布 key（换 key 后无法覆盖安装）；开发期只用 debug 签名。
+### PROFILE 自动解析与存档身份
 
-## 2. 启动请求（Intent）
+先读取 `scr.paz` 前 36 字节。对当前 v1/v2 格式，XOR 为第 35 字节（从 0 开始计数）；前 32 字节 XOR 后取首个 NUL 前的前缀。
 
-action：`com.tyranor.next.minori.action.RUN`，`setPackage("com.tyranor.next.minori")`，
-extras 全部为 `String`：
+1. `eden_main` / `eden_PlusMosaic` → `eden`；`perseus` → `perseus`。
+2. 其它非空可打印 ASCII 前缀小写化，保留 `[a-z0-9_-]`，去除开头不合标识规则的字符。此归一化是身份推导，不代表该作品已具备运行能力。
+3. 无可用前缀（包括尚未适配的 v0 头）：`paz-` + 原始前 32 字节 SHA-256 前 6 字节的小写 hex。此值仅用于未知档案的稳定身份；v0 解析能力仍待实现。变动原始头会改变此兜底身份，不能据此承诺 v0 存档迁移。
+4. 无法读取/读不满头部时明确报错，不把 IO 错误转换为一个空档案身份。
 
-| extra | 必填 | 取值 |
-| --- | --- | --- |
-| `com.tyranor.next.minori.extra.GAME_DIR` | 是 | 游戏数据目录的绝对路径（共享存储） |
-| `com.tyranor.next.minori.extra.GAME_KEY` | 否 | 建议传入；省略则宿主计算，传入必须匹配，24 位小写 hex |
-| `com.tyranor.next.minori.extra.TITLE` | 否 | 展示标题，超长截断（建议 ≤200 字符） |
-| `com.tyranor.next.minori.extra.PROFILE` | 否 | 默认 `eden`，当前只有此 profile |
-| `com.tyranor.next.minori.extra.LANGUAGE` | 否 | `auto`（默认）/ `ja` / `zh-CN` |
+传入具体 PROFILE 时保留其值。已知配置用于无法从数据推断的差异；未知配置仍尝试从包内 `test.sc` / `start.sc` / `main.sc` / `a001.sc` 或唯一脚本寻找入口。入口不明确则提示需要入口配置，不猜一个脚本继续运行。配置兜底表在 `crates/engine/src/profile.rs`，与 PAZ 密钥方案表分离。画面逻辑尺寸优先由 `topMenu0.png` 实际像素尺寸动态推断（如 1024×640、1280×720），配置表中的尺寸仅作兜底。
 
-未知 extra 忽略；LANGUAGE=auto 时有效 scr_cn.paz 存在则启用汉化叠加，否则日文；ja 强制原版；zh-CN 要求中文脚本存在，否则明确报错。TITLE 当前未使用。
+### GAME_KEY
 
-### GAME_DIR 校验（宿主侧，必做）
-
-入口组件是导出的，所有字段按不可信输入处理。校验顺序建议：
-
-1. 必须非空；使用平台 File.getCanonicalFile 解析，非法路径拒绝。
-2. 规范化结果须以 `/storage/` 开头；`/sdcard/` 会解析到实际共享存储路径。
-3. 规范化后拒绝 `Android/data/`、`Android/obb/` 下的目录。
-4. 目录存在，且其中的 scr.paz 可读。
-5. 任一项不通过 → 拒绝启动并提示，不要尝试「尽力打开」。
-
-### GAME_KEY 派生（两端必须逐字节一致）
-
-```
-GAME_KEY = lowercase_hex( SHA-256( profile + "\0" + canonicalPath )[0..12] )
+```text
+GAME_KEY = lowercase_hex(SHA-256(resolvedProfile + NUL + canonicalPath)[0..12])
 ```
 
-- `profile` 为 `PROFILE` 的值（`eden`），`"\0"` 为一个 NUL 字节，`canonicalPath` 为**规范化后**
-  的游戏目录绝对路径（同上：去尾斜杠、无 `.`/`..`、已解析真实路径）。
-- 取摘要前 12 字节，格式化成 24 位小写十六进制。
-- 宿主必须用自己解析出的路径**重算**；调用方传了 `GAME_KEY` 时必须比对，不符即拒绝——这样调用方无法
-  把一个游戏的数据根指向另一个目录。
+UTF-8 编码，NUL 是一个零字节，取摘要前 12 字节形成 24 字符。**不得把字符串 auto 直接代入**。宿主使用自己的规范化路径重算，调用方传入不匹配则拒绝。
 
-## 3. 数据根与存档
+eden 的自动前缀归一为既有的 `eden`，公式、包名与目录均不变，因此同一规范化路径保持原 GAME_KEY 与已有存档。不要因升级重新导入或清空数据。
 
-```
-filesDir/games/<GAME_KEY>/userdata/
-```
+### 目录与语言校验
 
-- 槽位文件 `edenNNNN.sav` / 同名 `.png` 缩略图、`system.dat`、`settings.tsv` 与阅读/CG记录直接落在这里；目录按需创建。
-- `filesDir` 指应用内部存储（`Context.getFilesDir()`），不要用外部存储：Android 的共享存储
-  与 app-specific 外部存储是 FUSE 挂载，不支持符号链接。
-- **不写游戏目录**：游戏目录当作只读资源树，只读取 `.paz`；不生成缓存、不改名、不删除文件。
-  需要解包或覆盖资源时写到内部的 `userdata` 或缓存目录。
-- 同一 `GAME_DIR` + 不同 `PROFILE` 会得到不同 `GAME_KEY`，存档天然隔离。
-- 存档格式与上游 ReMinori 的 `.sav` 兼容目标保持不变；迁移/改写存档前先备份。
+- 用 File.getCanonicalFile 规范化路径，要求以 `/storage/` 开头；`/sdcard/` 会解析到真实共享路径。
+- 拒绝 `Android/data/` 和 `Android/obb/` 内目录；要求目录存在且 `scr.paz` 可读。
+- 游戏目录严格只读。存档、系统进度、设置和缩略图都写 `filesDir/games/<GAME_KEY>/userdata/`。
+- eden 的 `edenNNNN.sav`、system.dat、settings.tsv 和读档方式保持不变；内部存档序列化目前仍以现有宿主实现为基础，新作原版存档互通尚未验证。
+- `auto` 按数据检测汉化：优先验证 `scr_cn.paz` 及已存在的中文 PAZ；否则查找根目录唯一 `.mys`，从根目录/一级子目录中的 PE 元数据容器或 ZIP 内有界 PE 成员静态恢复其目录密钥，验证 STELPACK 索引、脚本块 CRC 后启用。没有汉化数据时正常运行原版。
+- `ja` 完全绕过中文叠加；`zh-CN` 缺中文脚本明确报错。发现汉化数据但格式、元数据或校验失败时，`auto` 与 `zh-CN` 均明确失败，不静默回退日文。
+- 中文 PAZ/MYS 按条目覆盖，未包含的共享资源仍读原档。PAZ 与 MYS 汉化脚本统一按通用混合编码规则解析：`.message` 正文与 `.select` 选项按 GBK（或 UTF-8）解码，角色名字段自动区分 CP932 与纯 GB2312/GBK；MYS 原始 BGRA 图像和 XOR 图像分别处理并保留透明度。
+- PE 仅作为只读数据容器解析，不执行 exe、加载 DLL 或注入 hook。原始目录只有 MYS 而静态元数据在 ZIP 备份时，可直接只读扫描 ZIP；Android 的精简复制可保留对应元数据容器到游戏复制目录的一级子目录。不需要复制整个备份目录。
+- 夏空与 `eden*` 的原版/汉化必要功能与界面已在 MuMu `x86_64` 完成实测，详见 [验收状态](development-status.md) 与 [验收记录](validation.md)；夏空外挂 `.ass` 影片字幕、场景回想（Flashbacks）、完整通关与 ARM64 真机仍待验证。
 
-## 4. 版本与失败语义
+## TYN 扫描与识别建议
 
-- 宿主未安装 → 主 App 提示安装（`installUrl`）。
-- 已安装但 versionCode 低于主 App 要求 → 提示更新，不启动。
-- 宿主侧解析失败（目录不可读、GAME_KEY 不符、PROFILE 未知、缺入口脚本）→ 拒绝启动并给出
-  可读原因；不得 crash、不得把异常抛回主 App 进程。
-- 启动成功后主 App 即认为「已发起」，不会轮询宿主状态；宿主需自己管理退出与存档落盘。
+按数据结构识别 Minori 候选，不看目录名或 exe 名：
 
-## 5. 扫描建议（主 App 侧）
+1. 联合检查 `scr/bg/bgm/mov/se/sys/voice.paz`，`st.paz` 存在时记录；早期或特殊版本的缺档情况需解析器进一步判断，不能仅凭单个 PAZ 判定可运行。
+2. v1/v2 按上述头部规则读取前缀和 little-endian index_size，检查长度非零、8 字节对齐且在档案虚拟总长度内。v0 没有 32 字节前缀，不能套用同一规则；其完整识别和运行支持仍待实现。
+3. 同名主包后连续存在的 `.pazA` 至 `.pazZ` 按顺序续接；首个缺卷处停止，偏移按总虚拟长度校验，不能只用首卷长度。
+4. 宿主使用已收录密钥族探测并验证完整索引和条目边界；头部前缀不是运行白名单。仅解开索引不等于该游戏可玩。
+5. eden 特征是 `eden_main`（常见 XOR 0xAA）、入口 `a001.sc`；夏空样本是 `perseus`（XOR 0x87），包内 `test.sc` 链到 `K01.sc`。特征从文件读取，不使用路径字符串。
+6. 保存证据字段：档案列表、分卷情况、前缀/XOR、解析出的有效 profile、密钥方案、入口和能力缺口。遇其它引擎特征冲突时报告歧义，不强行识别。
 
-eden* 的数据目录有多个 `.paz`，且 Minori 引擎的其它作品也用 `.paz`。为避免误判：
+TYN 可以识别为通用 Minori 候选并使用 PROFILE=auto，省略 GAME_KEY，由宿主确认有效身份与实际能力。以后收录密钥不需要在 TYN 另加作品名白名单。主 App 的扫描与 versionCode 下限变更由另一个任务处理。
 
-**联合命中（全部满足才算候选）**
+## 错误与实测边界
 
-- 数据根下同时存在 `scr.paz`、`bg.paz`、`sys.paz`、`bgm.paz`、`voice.paz`、`se.paz`、`mov.paz`；
-  `st.paz` 存在时一并计入（eden* 有，部分版本/其它作品可能没有）。
-- 主档案头部校验：取 `scr.paz` 前 36 字节，按存档所用的 XOR key 解出 32 字节前缀与 4 字节
-  `index_size`；前缀应为 eden* 的标识（`eden_main`），且 `index_size` 非 0 且不越界。
-- 档案内可读到入口脚本 `a001.sc`（`scr.paz` 的索引里必须命中），确认是可运行的 eden* 数据。
-- 目录内不得同时命中其它已识别引擎的特征（有歧义时宁可不识别，交给用户手动指定）。
+- 缺密钥/损坏索引：记录 PAZ 前缀与解析失败，显示启动失败。
+- 缺入口/无法展开 include：明确报错，不使用空 VM 制造成功启动。
+- 未实现指令：记录指令、脚本位置，停止继续推进并显示错误；不能静默略过后声称兼容。
+- Android 视频错误仍通过既有错误通道显示。不会退回隐式 MAIN，也不把异常抛给 TYN。
 
-**禁止的判定方式**
-
-- 只凭单个 `.paz`（尤其是只有 `scr.paz` 或 `bg.paz`）就判定为 eden*。
-- 只凭目录名、exe 名或文件数量猜测。
-- 只凭「能解出档案索引」判定——XOR/加密层面能打开不等于本引擎能跑。
-
-扫描结果里建议带上证据字段（命中的档案列表、头部前缀、入口脚本名），便于用户与开发者
-判断误识别。识别规则改动后要回归：已识别的目录不得由「识别」变成「不识别」。
-
-## 6. 当前进度与待办
-
-- 宿主 APK 的清单、入口 Activity、Intent 校验与数据根创建：已实现，已在 MuMu 模拟器（Android 15.0 / `x86_64`）验证权限提示、非法 `GAME_DIR` / 错误 `GAME_KEY` 拒绝与目录只读。
-- Rust 侧 Android 目标（`crates/game` 的 `cfg(target_os = "android")` 分支）与 JNI 桥：已实现并在上述模拟器完成中/日文启动、存读档、设置保留、`op.avi` 播放、返回键退出与息屏/前后台切换验证。
-- Gradle 打包、双 ABI（`arm64-v8a` / `x86_64`）原生库与 debug / 未签名 release APK 构建：已通过。
-- `arm64-v8a` 真机实测、`ed.avi` 与视频跳过、完整通关验证：待验证。
-- 主 App 侧的模块常量、`<queries>` 包名与版本下限：需在主 App 仓库另行提交，不在本仓库。
-
-以上未验证项不得在文档、提交说明或对外描述中写成已完成。
+实测、仅数据层验证、密钥已收录但未实测和已知不支持的项目，分别维护在 [验收状态](development-status.md) 与 [PAZ 兼容检查点](paz-compatibility.md)。ARM64 真机、完整通关和正式发布没有进行。

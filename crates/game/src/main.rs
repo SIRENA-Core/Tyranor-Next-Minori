@@ -127,6 +127,8 @@ impl ApplicationHandler for App {
                 size.height,
             )
             .expect("引擎初始化失败");
+        let (lw, lh) = engine.logical_size();
+        self.input.set_logical_size(lw, lh);
         if let Ok(v) = std::env::var("EDEN_SHOT") {
             for part in v.split(';') {
                 if let Some((ms, p)) = part.split_once(':') {

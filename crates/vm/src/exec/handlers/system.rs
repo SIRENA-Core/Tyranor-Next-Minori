@@ -58,7 +58,10 @@ pub fn exec<H: Host>(vm: &mut Vm<H>) -> crate::Step {
                 _ => {}
             }
         }
-        NodeKind::Raw(r) => vm.host.unknown(r),
+        NodeKind::Raw(r) => {
+            log::error!("Minori unsupported instruction {} at {}:{}", r.tag, vm.script_name, vm.pc);
+            vm.host.unknown(r);
+        },
         _ => {}
     }
     crate::Step::Continue

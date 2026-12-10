@@ -29,3 +29,60 @@ Android 内置 Noto Sans SC Regular（SIL OFL 1.1），授权全文随字体位�
 输出 SHA-256 为 `416a2984419619790a969c9572f6b12f081f40797f7eceb66a143f5a4fc3ae9a`。
 重建命令：`uv run --with fonttools==4.61.1 python tools/build-font.py --source <下载的源字体>`。
 字体版权归 Adobe 及 Noto 项目原作者；没有安装或替换系统字体。
+
+## GARbro PAZ / SQZ 格式参考
+
+来源：https://github.com/morkt/GARbro ，PAZ 密钥数据库来源版本与算法范围见 `paz-compatibility.md`。SQZ 参考 `ArcFormats/Musica/ArcSQZ.cs`。以下 MIT 声明适用于相关参考算法及数据表；本宿主本身保持 AGPL-3.0。
+
+Copyright (C) 2016 by morkt
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to
+deal in the Software without restriction, including without limitation the
+rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+sell copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+IN THE SOFTWARE.
+
+
+## ShinkiEMU MoleBox / STELPACK 格式参考
+
+来源：https://github.com/Project-Shinkirou/ShinkiEMU ，固定提交 `94f5a10e7faa76f6373071b662107c7a8f26e5bd`，参考 `Metadata/patches/common/molebox.luau` 和 `common/perseus.luau` 的通用解码算法。选择上游双授权中的 MIT；不包含其作品素材、汉化数据或实际包密钥。元数据只做静态解析，不运行补丁中的程序。
+
+MIT License
+
+Copyright (c) 2026 Project-Shinkirou contributors (formerly AstraEngine contributors)
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.

@@ -43,6 +43,12 @@ pub fn exec<H: Host>(vm: &mut Vm<H>) -> crate::Step {
                 }
             }
         }
+        NodeKind::Select(s) => {
+            let s = s.clone();
+            vm.host.select(&s);
+            vm.state = crate::RunState::AwaitSelect { choices: s.choices };
+            return crate::Step::AwaitSelect;
+        }
         NodeKind::End => {
             vm.host.end();
             vm.state = crate::RunState::Ended;

@@ -1,0 +1,130 @@
+//! 快捷栏的全部文字。汉化数据用简体中文，原版用日文。
+
+pub struct Strings {
+    pub labels: [&'static str; 10],
+    pub hints: [&'static str; 10],
+    pub close_backlog: &'static str,
+    pub title_ask: &'static str,
+    pub title_body: &'static str,
+    pub load_ask: &'static str,
+    pub load_body: &'static str,
+    pub cancel: &'static str,
+    pub confirm: &'static str,
+    pub saved: &'static str,
+    pub save_failed: &'static str,
+    pub loaded: &'static str,
+    pub load_failed: &'static str,
+    pub no_quick_save: &'static str,
+    pub save_forbidden: &'static str,
+    pub no_backlog: &'static str,
+    pub unread_stop: &'static str,
+    pub bar_on: &'static str,
+    pub bar_off: &'static str,
+}
+
+pub const ZH: Strings = Strings {
+    labels: [
+        "快进", "自动", "隐藏", "回看", "快存", "快读", "存档", "读档", "设置", "标题",
+    ],
+    hints: [
+        "按住快进，松手停止",
+        "自动播放",
+        "隐藏文本框，点画面恢复",
+        "回看记录",
+        "快速存档",
+        "快速读档",
+        "存档",
+        "读档",
+        "游戏设置",
+        "返回标题",
+    ],
+    close_backlog: "关闭",
+    title_ask: "返回标题画面？",
+    title_body: "未保存的进度将会丢失",
+    load_ask: "读取快速存档？",
+    load_body: "当前进度将被覆盖",
+    cancel: "取消",
+    confirm: "确定",
+    saved: "已快速存档",
+    save_failed: "快速存档失败",
+    loaded: "已读取快速存档",
+    load_failed: "快速读档失败",
+    no_quick_save: "还没有快速存档",
+    save_forbidden: "当前场景不能存档和读档",
+    no_backlog: "还没有可回看的内容",
+    unread_stop: "遇到未读文本已停止，长按可强制快进",
+    bar_on: "快捷栏已显示",
+    bar_off: "快捷栏已隐藏，可在返回菜单中打开",
+};
+
+pub const JA: Strings = Strings {
+    labels: [
+        "スキップ",
+        "オート",
+        "消去",
+        "履歴",
+        "Qセーブ",
+        "Qロード",
+        "セーブ",
+        "ロード",
+        "設定",
+        "タイトル",
+    ],
+    hints: [
+        "長押しの間だけスキップ",
+        "オートモード",
+        "テキストを消去、タップで戻る",
+        "バックログ",
+        "クイックセーブ",
+        "クイックロード",
+        "セーブ",
+        "ロード",
+        "環境設定",
+        "タイトルに戻る",
+    ],
+    close_backlog: "閉じる",
+    title_ask: "タイトルに戻りますか？",
+    title_body: "セーブしていない進行は失われます",
+    load_ask: "クイックロードしますか？",
+    load_body: "現在の進行は上書きされます",
+    cancel: "いいえ",
+    confirm: "はい",
+    saved: "クイックセーブしました",
+    save_failed: "クイックセーブに失敗しました",
+    loaded: "クイックロードしました",
+    load_failed: "クイックロードに失敗しました",
+    no_quick_save: "クイックセーブがありません",
+    save_forbidden: "この場面ではセーブ・ロードできません",
+    no_backlog: "履歴はまだありません",
+    unread_stop: "未読で停止しました。長押しで強制スキップ",
+    bar_on: "クイックバーを表示します",
+    bar_off: "クイックバーを隠しました。戻るメニューで再表示できます",
+};
+
+impl Strings {
+    #[cfg(test)]
+    pub fn all(&self) -> Vec<&'static str> {
+        let mut all = vec![
+            self.close_backlog,
+            self.title_ask,
+            self.title_body,
+            self.load_ask,
+            self.load_body,
+            self.cancel,
+            self.confirm,
+            self.saved,
+            self.save_failed,
+            self.loaded,
+            self.load_failed,
+            self.no_quick_save,
+            self.save_forbidden,
+            self.no_backlog,
+            self.unread_stop,
+            self.bar_on,
+            self.bar_off,
+        ];
+        all.extend(self.labels);
+        all.extend(self.hints);
+        all
+    }
+}

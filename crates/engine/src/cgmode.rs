@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 pub const GRID_XS: [f32; 5] = [96.0, 272.0, 448.0, 624.0, 800.0];
 pub const GRID_YS: [f32; 5] = [32.0, 144.0, 256.0, 368.0, 480.0];
+pub const GRID_XS_HD: [f32; 5] = [64.0, 214.0, 364.0, 514.0, 664.0];
+pub const GRID_YS_HD: [f32; 3] = [110.0, 260.0, 410.0];
 pub const CELL_W: f32 = 140.0;
 pub const CELL_H: f32 = 90.0;
 pub const THUMB_W: f32 = 128.0;
@@ -13,6 +15,9 @@ pub const BTN_MODE: [f32; 4] = [96.0, 570.0, 448.0, 612.0];
 pub const BTN_BACK: [f32; 4] = [600.0, 570.0, 720.0, 612.0];
 pub const BTN_NEXT: [f32; 4] = [720.0, 570.0, 844.0, 612.0];
 pub const BTN_RETURN: [f32; 4] = [844.0, 570.0, 946.0, 612.0];
+pub const BTN_BACK_HD: [f32; 4] = [896.0, 650.0, 1024.0, 718.0];
+pub const BTN_NEXT_HD: [f32; 4] = [1024.0, 650.0, 1152.0, 718.0];
+pub const BTN_RETURN_HD: [f32; 4] = [1152.0, 650.0, 1280.0, 718.0];
 pub fn cg_list(mode: usize) -> &'static [&'static str] {
     if mode == 0 { CG_LIST_MODE0 } else { CG_LIST_MODE1 }
 }
@@ -75,6 +80,9 @@ pub struct CgGallery {
     pub page: usize,
     pub pages: usize,
     pub display: Vec<usize>,
+    pub dynamic_entries: Option<Vec<String>>,
+    pub unlock_all: bool,
+    pub hd: bool,
     pub viewer: Option<CgViewer>,
     pub fade: u8,
     closing: bool,
@@ -92,6 +100,9 @@ impl CgGallery {
             page: 0,
             pages: 0,
             display: Vec::new(),
+            dynamic_entries: None,
+            unlock_all: false,
+            hd: false,
             viewer: None,
             fade: 0,
             closing: false,
@@ -100,21 +111,56 @@ impl CgGallery {
         g.rebuild();
         g
     }
+    pub fn open_dynamic(entries: Vec<String>, unlock_all: bool, hd: bool) -> Self {
+        let mut g = CgGallery {
+            mode: 0,
+            page: 0,
+            pages: 0,
+            display: Vec::new(),
+            dynamic_entries: Some(entries),
+            unlock_all,
+            hd,
+            viewer: None,
+            fade: 0,
+            closing: false,
+            dead: false,
+        };
+        g.rebuild();
+        g
+    }
+    pub fn per_page(&self) -> usize {
+        if self.hd { 15 } else { 25 }
+    }
+    pub fn cell_xy(&self, cell: usize) -> (f32, f32) {
+        if self.hd {
+            (GRID_XS_HD[cell % 5], GRID_YS_HD[cell / 5])
+        } else {
+            (GRID_XS[cell % 5], GRID_YS[cell / 5])
+        }
+    }
     pub fn rebuild(&mut self) {
-        let list = cg_list(self.mode);
-        self.display = list
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| n.starts_with('*'))
-            .map(|(i, _)| i)
-            .collect();
-        self.pages = self.display.len().div_ceil(25);
+        if let Some(entries) = &self.dynamic_entries {
+            self.display = (0..entries.len()).collect();
+        } else {
+            let list = cg_list(self.mode);
+            self.display = list
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| n.starts_with('*'))
+                .map(|(i, _)| i)
+                .collect();
+        }
+        self.pages = self.display.len().div_ceil(self.per_page()).max(1);
         self.page = self.page.min(self.pages.saturating_sub(1));
     }
-    pub fn cell_entry(&self, cell: usize) -> Option<&'static str> {
-        let abs = cell + 25 * self.page;
+    pub fn cell_entry(&self, cell: usize) -> Option<&str> {
+        let abs = cell + self.per_page() * self.page;
         let &idx = self.display.get(abs)?;
-        cg_list(self.mode).get(idx).copied()
+        if let Some(entries) = &self.dynamic_entries {
+            entries.get(idx).map(|s| s.as_str())
+        } else {
+            cg_list(self.mode).get(idx).copied()
+        }
     }
     pub fn display_name(entry: &str) -> &str {
         entry.strip_prefix('*').unwrap_or(entry)
@@ -123,8 +169,11 @@ impl CgGallery {
         let Some(entry) = self.cell_entry(cell) else {
             return Vec::new();
         };
+        if self.dynamic_entries.is_some() {
+            return vec![Self::display_name(entry).to_string()];
+        }
         let list = cg_list(self.mode);
-        let start = 25 * self.page + cell;
+        let start = self.per_page() * self.page + cell;
         let Some(&idx) = self.display.get(start) else {
             return Vec::new();
         };

@@ -51,6 +51,26 @@ pub const MSG_BOX_FULL2: TextBox = TextBox {
     oy: 0.0,
     rect: [138.0, 32.0, 886.0, 608.0],
 };
+pub const MSG_BOX_HD: TextBox = TextBox {
+    ox: 0.0,
+    oy: 478.0,
+    rect: [116.0, 72.0, 1164.0, 232.0],
+};
+pub const NAME_BOX_HD: TextBox = TextBox {
+    ox: 0.0,
+    oy: 478.0,
+    rect: [116.0, 24.0, 1164.0, 68.0],
+};
+pub const MSG_BOX_HD_FULL: TextBox = TextBox {
+    ox: 0.0,
+    oy: 0.0,
+    rect: [160.0, 48.0, 1120.0, 672.0],
+};
+pub const NAME_BOX_HD_FULL: TextBox = TextBox {
+    ox: 0.0,
+    oy: 0.0,
+    rect: [60.0, 48.0, 160.0, 672.0],
+};
 #[derive(Debug, Clone, PartialEq)]
 struct BaseTok {
     c: char,

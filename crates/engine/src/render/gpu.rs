@@ -113,6 +113,8 @@ struct TextureEntry {
 struct EffectTexture {
     texture: wgpu::Texture,
     bind: wgpu::BindGroup,
+    width: u32,
+    height: u32,
 }
 enum MovieTextureKind {
     Nv12 { luma: wgpu::Texture, chroma: wgpu::Texture, bind: wgpu::BindGroup },
@@ -143,13 +145,16 @@ pub struct SpriteDraw {
     pub color: [f32; 4],
 }
 impl SpriteDraw {
-    pub fn full(image: impl Into<String>) -> Self {
+    pub fn full_sized(image: impl Into<String>, w: f32, h: f32) -> Self {
         SpriteDraw {
             image: image.into(),
-            rect: [0.0, 0.0, 1024.0, 640.0],
+            rect: [0.0, 0.0, w, h],
             uv: [0.0, 0.0, 1.0, 1.0],
             color: [1.0; 4],
         }
+    }
+    pub fn full(image: impl Into<String>) -> Self {
+        Self::full_sized(image, 1024.0, 640.0)
     }
 }
 #[derive(Clone)]
@@ -192,7 +197,24 @@ pub struct MaskTransitionDraw {
     pub rect: [f32; 4],
     pub progress: f32,
 }
+/// 宿主控件位图（预乘 alpha 的 RGBA8）。`id` 相同视为内容相同。
+pub struct OverlayBitmap {
+    pub id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+/// 画在游戏画面之上的一层，`rect` 是物理像素 x/y/w/h，可落在黑边里。
+#[derive(Clone)]
+pub struct OverlayLayer {
+    pub bitmap: Arc<OverlayBitmap>,
+    pub rect: [f32; 4],
+    pub alpha: f32,
+}
 pub struct Renderer {
+    overlay: Vec<OverlayLayer>,
+    overlay_textures: HashMap<u64, wgpu::BindGroup>,
+    overlay_vertex_buffer: Option<wgpu::Buffer>,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     surface: Option<wgpu::Surface<'static>>,
@@ -552,6 +574,9 @@ impl Renderer {
             );
         let progress_view = progress_tex.create_view(&Default::default());
         Ok(Renderer {
+            overlay: Vec::new(),
+            overlay_textures: HashMap::new(),
+            overlay_vertex_buffer: None,
             device,
             queue,
             surface: Some(surface),
@@ -732,20 +757,25 @@ impl Renderer {
     }
     fn update_effect_texture(
         &mut self,
+        vp: &Viewport,
         draws: &[EffectSpriteDraw],
         resources: &dyn ResourceStore,
     ) {
-        const W: usize = 1024;
-        const H: usize = 640;
-        if self.effect_texture.is_none() {
+        let w = (vp.logical_w.round() as usize).clamp(1, 3840);
+        let h = (vp.logical_h.round() as usize).clamp(1, 2160);
+        let recreate = self
+            .effect_texture
+            .as_ref()
+            .is_none_or(|e| e.width != w as u32 || e.height != h as u32);
+        if recreate {
             let texture = self
                 .device
                 .create_texture(
                     &wgpu::TextureDescriptor {
                         label: Some("effect-layer"),
                         size: wgpu::Extent3d {
-                            width: W as u32,
-                            height: H as u32,
+                            width: w as u32,
+                            height: h as u32,
                             depth_or_array_layers: 1,
                         },
                         mip_level_count: 1,
@@ -776,10 +806,15 @@ impl Renderer {
                         ],
                     },
                 );
-            self.effect_texture = Some(EffectTexture { texture, bind });
+            self.effect_texture = Some(EffectTexture {
+                texture,
+                bind,
+                width: w as u32,
+                height: h as u32,
+            });
         }
-        let mut packed = vec![0u32; W * H];
-        let mut rgba = vec![0u8; W * H * 4];
+        let mut packed = vec![0u32; w * h];
+        let mut rgba = vec![0u8; w * h * 4];
         for draw in draws {
             let Some(image) = resources.request_image(&draw.image).ready() else {
                 continue;
@@ -789,7 +824,7 @@ impl Renderer {
             let logical_h = image.logical_h.max(1.0).round() as i32;
             for ly in 0..logical_h {
                 let dy = draw.y + ly;
-                if !(0..H as i32).contains(&dy) {
+                if !(0..h as i32).contains(&dy) {
                     continue;
                 }
                 let sy = ((ly as f32 + 0.5) * image.h as f32 / logical_h as f32)
@@ -797,14 +832,14 @@ impl Renderer {
                     .clamp(0.0, image.h.saturating_sub(1) as f32) as usize;
                 for lx in 0..logical_w {
                     let dx = draw.x + lx;
-                    if !(0..W as i32).contains(&dx) {
+                    if !(0..w as i32).contains(&dx) {
                         continue;
                     }
                     let sx = ((lx as f32 + 0.5) * image.w as f32 / logical_w as f32)
                         .floor()
                         .clamp(0.0, image.w.saturating_sub(1) as f32) as usize;
                     let src = (sy * image.w as usize + sx) * 4;
-                    let dst = dy as usize * W + dx as usize;
+                    let dst = dy as usize * w + dx as usize;
                     let out = dst * 4;
                     max_effect_pixel(
                         &mut packed[dst],
@@ -826,12 +861,12 @@ impl Renderer {
                 &rgba,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some((W * 4) as u32),
-                    rows_per_image: Some(H as u32),
+                    bytes_per_row: Some((w * 4) as u32),
+                    rows_per_image: Some(h as u32),
                 },
                 wgpu::Extent3d {
-                    width: W as u32,
-                    height: H as u32,
+                    width: w as u32,
+                    height: h as u32,
                     depth_or_array_layers: 1,
                 },
             );
@@ -1253,8 +1288,125 @@ impl Renderer {
         };
         let view = frame.texture.create_view(&Default::default());
         self.submit_to(vp, draw, mask_tr, atlas, resources, &view);
+        self.submit_overlay(&view);
         frame.present();
         Ok(())
+    }
+    pub fn set_overlay(&mut self, layers: Vec<OverlayLayer>) {
+        self.overlay = layers;
+    }
+    /// 只画到屏幕表面：缩略图和离屏截图不带控件。
+    fn submit_overlay(&mut self, view: &wgpu::TextureView) {
+        self.overlay_textures
+            .retain(|id, _| self.overlay.iter().any(|layer| layer.bitmap.id == *id));
+        if self.overlay.is_empty() {
+            return;
+        }
+        let (w, h) = (self.config.width, self.config.height);
+        let surface = Viewport::with_logical(w, h, w as f32, h as f32);
+        let mut verts: Vec<Vertex> = Vec::with_capacity(self.overlay.len() * 6);
+        for layer in &self.overlay {
+            let a = layer.alpha.clamp(0.0, 1.0);
+            verts.extend_from_slice(&Self::quad_verts(
+                &surface,
+                layer.rect,
+                [0.0, 0.0, 1.0, 1.0],
+                [a; 4],
+            ));
+            let bitmap = &layer.bitmap;
+            if self.overlay_textures.contains_key(&bitmap.id) {
+                continue;
+            }
+            let size = wgpu::Extent3d {
+                width: bitmap.width,
+                height: bitmap.height,
+                depth_or_array_layers: 1,
+            };
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("overlay"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &bitmap.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bitmap.width * 4),
+                    rows_per_image: Some(bitmap.height),
+                },
+                size,
+            );
+            let view = texture.create_view(&Default::default());
+            let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("overlay-bind"),
+                layout: &self.tex_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                ],
+            });
+            self.overlay_textures.insert(bitmap.id, bind);
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(&verts);
+        let buffer = self
+            .overlay_vertex_buffer
+            .take()
+            .filter(|b| b.size() >= bytes.len() as u64)
+            .unwrap_or_else(|| {
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("overlay-verts"),
+                    size: bytes.len() as u64 * 2,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            });
+        self.queue.write_buffer(&buffer, 0, bytes);
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("overlay"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.sprite_pipe);
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            for (index, layer) in self.overlay.iter().enumerate() {
+                if let Some(bind) = self.overlay_textures.get(&layer.bitmap.id) {
+                    pass.set_bind_group(0, bind, &[]);
+                    let start = index as u32 * 6;
+                    pass.draw(start..start + 6, 0..1);
+                }
+            }
+        }
+        self.queue.submit([encoder.finish()]);
+        self.overlay_vertex_buffer = Some(buffer);
     }
     pub fn render_clear(&mut self, rgba: [f64; 4]) -> anyhow::Result<()> {
         let Some(surface) = self.surface.as_ref() else { return Ok(()); };
@@ -1408,14 +1560,25 @@ impl Renderer {
         atlas: &mut GlyphAtlas,
         resources: &dyn ResourceStore,
     ) -> anyhow::Result<Vec<u8>> {
-        const SW: u32 = 1024;
-        const SH: u32 = 640;
+        self.render_thumbnail_png_sized(draw, mask_tr, atlas, resources, 1024, 640)
+    }
+    pub fn render_thumbnail_png_sized(
+        &mut self,
+        draw: &FrameDraw,
+        mask_tr: Option<&MaskTransitionDraw>,
+        atlas: &mut GlyphAtlas,
+        resources: &dyn ResourceStore,
+        logical_w: u32,
+        logical_h: u32,
+    ) -> anyhow::Result<Vec<u8>> {
+        let sw = logical_w.clamp(128, 3840);
+        let sh = logical_h.clamp(80, 2160);
         const TW: u32 = 128;
         const TH: u32 = 80;
-        let vp = Viewport::new(SW, SH);
+        let vp = Viewport::with_logical(sw, sh, sw as f32, sh as f32);
         let size = wgpu::Extent3d {
-            width: SW,
-            height: SH,
+            width: sw,
+            height: sh,
             depth_or_array_layers: 1,
         };
         let texture = self
@@ -1435,12 +1598,13 @@ impl Renderer {
             );
         let view = texture.create_view(&Default::default());
         self.submit_to(&vp, draw, mask_tr, atlas, resources, &view);
+        let padded_bpr = (sw * 4).div_ceil(256) * 256;
         let buf = self
             .device
             .create_buffer(
                 &wgpu::BufferDescriptor {
                     label: Some("thumb-buf"),
-                    size: (SW * SH * 4) as u64,
+                    size: (padded_bpr * sh) as u64,
                     usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
                     mapped_at_creation: false,
                 },
@@ -1457,8 +1621,8 @@ impl Renderer {
                 buffer: &buf,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(SW * 4),
-                    rows_per_image: Some(SH),
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(sh),
                 },
             },
             size,
@@ -1477,14 +1641,17 @@ impl Renderer {
         rx.recv()??;
         let raw = slice.get_mapped_range().to_vec();
         let is_bgra = self.config.format == wgpu::TextureFormat::Bgra8Unorm;
-        let (fx, fy) = (SW / TW, SH / TH);
         let mut rgba = vec![0u8; (TW * TH * 4) as usize];
         for ty in 0..TH {
+            let sy0 = ty * sh / TH;
+            let sy1 = ((ty + 1) * sh / TH).max(sy0 + 1).min(sh);
             for tx in 0..TW {
-                let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
-                for y in 0..fy {
-                    let row_base = ((ty * fy + y) * SW + tx * fx) as usize * 4;
-                    for x in 0..fx {
+                let sx0 = tx * sw / TW;
+                let sx1 = ((tx + 1) * sw / TW).max(sx0 + 1).min(sw);
+                let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
+                for y in sy0..sy1 {
+                    let row_base = (y * padded_bpr) as usize;
+                    for x in sx0..sx1 {
                         let p = row_base + (x as usize) * 4;
                         if is_bgra {
                             b += raw[p] as u32;
@@ -1495,9 +1662,10 @@ impl Renderer {
                             g += raw[p + 1] as u32;
                             b += raw[p + 2] as u32;
                         }
+                        n += 1;
                     }
                 }
-                let n = (fx * fy) as u32;
+                let n = n.max(1);
                 let o = ((ty * TW + tx) as usize) * 4;
                 rgba[o] = (r / n) as u8;
                 rgba[o + 1] = (g / n) as u8;
@@ -1561,13 +1729,13 @@ impl Renderer {
         let effect_range = if draw.effects.is_empty() {
             None
         } else {
-            self.update_effect_texture(&draw.effects, resources);
+            self.update_effect_texture(vp, &draw.effects, resources);
             let start = verts.len();
             verts
                 .extend_from_slice(
                     &Self::quad_verts(
                         vp,
-                        [0.0, 0.0, 1024.0, 640.0],
+                        [0.0, 0.0, vp.logical_w, vp.logical_h],
                         [0.0, 0.0, 1.0, 1.0],
                         [1.0; 4],
                     ),

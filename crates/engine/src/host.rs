@@ -6,7 +6,8 @@ use crate::scene::{MessageState, Scene};
 use crate::settings::Settings;
 use crate::storage::StorageBackend;
 use eden_formats::script::{
-    Arg, Effect, Message, Movie, Panel, PlayBgm, PlaySe, Raw, Stage, Transition,
+    Arg, CharCmd, Effect, Message, Movie, Panel, PlayBgm, PlaySe, Raw, ScrollXf, Stage,
+    Transition,
 };
 use eden_vm::Host;
 use std::cell::RefCell;
@@ -141,15 +142,51 @@ impl Host for EngineHost {
         self.audio.borrow().voice_playing()
     }
     fn stage(&mut self, s: &Stage) {
-        let name = s.file.to_string();
+        let mut seen_changed = false;
         {
             let mut seen = self.cg_seen.borrow_mut();
-            seen.insert(&name);
-            if let Err(error) = self.storage.write("cgseen.tsv", &seen.to_bytes()) {
-                log::warn!("CG 解锁集持久化失败: {error}");
+            let bg_name = s.file.to_string();
+            if !bg_name.is_empty() && bg_name != "*" {
+                seen.insert(&bg_name);
+                seen_changed = true;
+            }
+            if let Some(native) = &s.native {
+                for layer in [
+                    &native.foreground.main,
+                    &native.foreground.second,
+                    &native.foreground.third,
+                    &native.foreground.plus,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    seen.insert(layer);
+                    seen_changed = true;
+                }
+            }
+            if seen_changed {
+                if let Err(error) = self.storage.write("cgseen.tsv", &seen.to_bytes()) {
+                    log::warn!("CG 解锁集持久化失败: {error}");
+                }
             }
         }
-        self.scene.borrow_mut().stage(&name, arg_i(&s.x), arg_i(&s.y));
+        if let Some(native) = &s.native {
+            self.scene.borrow_mut().stage_native(native);
+        } else {
+            let name = s.file.to_string();
+            self.scene.borrow_mut().stage(&name, arg_i(&s.x), arg_i(&s.y));
+        }
+    }
+    fn char_cmd(&mut self, c: &CharCmd) {
+        let mut scene = self.scene.borrow_mut();
+        match c {
+            CharCmd::Load { id, file } => scene.char_load(*id, file),
+            CharCmd::Pos { id, x, y } => scene.char_pos(*id, *x, *y),
+            CharCmd::Keep { id } => scene.char_keep(*id),
+            CharCmd::Other { subcmd, .. } => {
+                log::debug!("忽略未使用的 .char 子命令: {subcmd}");
+            }
+        }
     }
     fn transition(&mut self, t: &Transition) {
         let mask = match &t.mask {
@@ -166,6 +203,9 @@ impl Host for EngineHost {
     fn scroll(&mut self, x: i64, y: i64, n: i64) {
         self.scene.borrow_mut().scroll_xy(x, y, n);
     }
+    fn scroll_xf(&mut self, s: &ScrollXf) {
+        self.scene.borrow_mut().scroll_xf(s);
+    }
     fn end_scroll(&mut self, flag: bool) -> bool {
         self.scene.borrow_mut().end_scroll(flag)
     }
@@ -174,16 +214,32 @@ impl Host for EngineHost {
     }
     fn effect(&mut self, e: &Effect) {
         match e.name.to_string().as_str() {
-            "Firefly" if e
-                .name2
-                .as_ref()
-                .is_some_and(|name| name.to_string() == "Firefly") => {
-                let count = e.ints.first().map(arg_i).unwrap_or(-1);
-                let life = e.ints.get(1).map(arg_i).unwrap_or(-1);
-                self.scene.borrow_mut().start_firefly(count, life);
+            "Firefly" => {
+                let prefix = e
+                    .name2
+                    .as_ref()
+                    .map(|name| name.to_string())
+                    .filter(|s| !s.is_empty() && s != "*")
+                    .unwrap_or_else(|| "Firefly".into());
+                let count = e.ints.first().map(arg_i).unwrap_or(45);
+                let life = e.ints.get(1).map(arg_i).unwrap_or(6000);
+                self.scene.borrow_mut().start_firefly_prefix(&prefix, count, life);
             }
-            "end" => self.scene.borrow_mut().end_effect(),
-            _ => {}
+            "fadeout" => self.scene.borrow_mut().fadeout_effect(),
+            "end" | "*" => self.scene.borrow_mut().end_effect(),
+            other => {
+                log::debug!("effect({other}) 暂无粒子覆盖，继续执行");
+            }
+        }
+    }
+    fn effect2(&mut self, e: &Effect) {
+        match e.name.to_string().as_str() {
+            "SnowH" | "Snow" => self.scene.borrow_mut().start_snow(),
+            "fadeout" => self.scene.borrow_mut().fadeout_snow(),
+            "end" | "*" => self.scene.borrow_mut().end_effect2(),
+            other => {
+                log::debug!("effect2({other}) 暂无特效实现，继续执行");
+            }
         }
     }
     fn play_bgm(&mut self, p: &PlayBgm) {
@@ -207,7 +263,7 @@ impl Host for EngineHost {
         let fade_in = positive_ticks(p.fade_in());
         let fade_out = positive_ticks(p.fade_out());
         if p.file == Arg::Star {
-            self.audio.borrow_mut().stop_se(p.se2, fade_out);
+            self.audio.borrow_mut().stop_se(p.channel_index(), fade_out);
             return;
         }
         let s = self.settings.borrow();
@@ -216,7 +272,7 @@ impl Host for EngineHost {
         drop(s);
         self.audio
             .borrow_mut()
-            .play_se(&name, vol, pan, p.se2, looping, fade_in, fade_out, mute);
+            .play_se(&name, vol, pan, p.channel_index(), looping, fade_in, fade_out, mute);
     }
     fn play_voice(&mut self, name: &str, _rest: &[Arg]) {
         if name != "*" {
@@ -245,7 +301,14 @@ impl Host for EngineHost {
             return false;
         };
         let speed = p.args.get(1).map_or(-1, |a| a.script_int(-1));
-        self.scene.borrow_mut().set_panel(arg_i(mode), speed)
+        let override_img = p
+            .args
+            .get(2)
+            .map(|a| a.to_string())
+            .filter(|s| !s.is_empty() && s != "*");
+        self.scene
+            .borrow_mut()
+            .set_panel_with_override(arg_i(mode), speed, override_img)
     }
     fn pragma(&mut self, name: &str) {
         log::debug!("pragma: {name}");
@@ -265,14 +328,20 @@ impl Host for EngineHost {
     }
     fn load_script(&mut self, name: &str) -> Option<eden_formats::ScriptIr> {
         let key = name.to_ascii_lowercase();
-        self.resources
-            .script(&key)
-            .map(|ir| eden_formats::ScriptIr {
-                nodes: ir.nodes.clone(),
-            })
+        let script = self.resources.script(&key).map(|ir| eden_formats::ScriptIr {
+            nodes: ir.nodes.clone(),
+        });
+        if script.is_none() {
+            let error = format!("Minori 无法加载脚本 {name}：缺少资源、解码失败或 include 不完整。");
+            log::error!("{error}");
+            self.scene.borrow_mut().runtime_error.get_or_insert(error);
+        }
+        script
     }
     fn unknown(&mut self, raw: &Raw) {
-        log::warn!("未知命令跳过: {}", raw.text);
+        let message = format!("Minori 未实现脚本指令：{}。已暂停推进，请提供日志以补充该指令支持。", raw.tag);
+        log::error!("{message}");
+        self.scene.borrow_mut().runtime_error.get_or_insert(message);
     }
 }
 fn arg_i(a: &Arg) -> i64 {
@@ -280,4 +349,38 @@ fn arg_i(a: &Arg) -> i64 {
 }
 fn positive_ticks(n: i64) -> FadeTicks {
     (n >= 1).then_some(n)
+}
+#[cfg(test)]
+mod unsupported_script_tests {
+    use super::*;
+    use crate::resource::{ResourceGroup, ResourceState};
+    struct EmptyResources;
+    impl ResourceStore for EmptyResources {
+        fn request_bytes(&self, _: ResourceGroup, _: &str) -> ResourceState<Rc<[u8]>> { ResourceState::Missing }
+        fn request_image(&self, _: &str) -> ResourceState<Rc<crate::vfs::Image>> { ResourceState::Missing }
+        fn script(&self, _: &str) -> Option<Rc<eden_formats::ScriptIr>> { None }
+        fn pump(&self) {}
+    }
+    fn host(scene: Rc<RefCell<Scene>>) -> EngineHost {
+        EngineHost::new(Rc::new(EmptyResources), scene,
+            Rc::new(RefCell::new(crate::audio::NullAudio::default())),
+            Rc::new(RefCell::new(CgSeen::default())),
+            Rc::new(RefCell::new(Settings::default())))
+    }
+    #[test]
+    fn an_unknown_game_instruction_reports_a_fault_without_panicking() {
+        let scene = Rc::new(RefCell::new(Scene::default()));
+        let mut vm = eden_vm::Vm::new(host(scene.clone()), "synthetic.sc",
+            eden_formats::ScriptIr::parse(".future_command 1\n.end"));
+        vm.step();
+        assert!(scene.borrow().runtime_error.as_deref().unwrap().contains("future_command"));
+    }
+    #[test]
+    fn missing_chain_target_is_a_visible_fault() {
+        let scene = Rc::new(RefCell::new(Scene::default()));
+        let mut vm = eden_vm::Vm::new(host(scene.clone()), "synthetic.sc",
+            eden_formats::ScriptIr::parse(".chain absent.sc"));
+        vm.step();
+        assert!(scene.borrow().runtime_error.as_deref().unwrap().contains("absent.sc"));
+    }
 }

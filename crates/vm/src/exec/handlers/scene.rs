@@ -9,8 +9,14 @@ pub fn exec<H: Host>(vm: &mut Vm<H>) -> crate::Step {
             vm.system.insert("stage_BGY".into(), s.y.to_string());
             vm.system.insert("stage_FGX".into(), "0".into());
             vm.system.insert("stage_FGY".into(), "0".into());
+            vm.system.insert("stage_Layer".into(), s.layer.to_string());
+            let tokens: Vec<String> = s.raw_args.iter().map(|a| a.to_string()).collect();
+            if !tokens.is_empty() {
+                vm.system.insert("stage_Tokens".into(), tokens.join(" "));
+            }
             vm.host.stage(s)
         }
+        NodeKind::Char(c) => vm.host.char_cmd(c),
         NodeKind::Transition(t) => {
             vm.system.insert("tr_Method".into(), t.kind.to_string());
             vm.system.insert("tr_Param".into(), t.frames.to_string());
@@ -30,6 +36,7 @@ pub fn exec<H: Host>(vm: &mut Vm<H>) -> crate::Step {
                     opt_i(s.n.clone(), 10),
                 )
         }
+        NodeKind::ScrollXf(s) => vm.host.scroll_xf(s),
         NodeKind::EndScroll(e) => {
             let flag = e.flag.as_flag().unwrap_or(false);
             let active = vm.host.end_scroll(flag);
@@ -47,6 +54,7 @@ pub fn exec<H: Host>(vm: &mut Vm<H>) -> crate::Step {
             return crate::Step::WaitShake;
         }
         NodeKind::Effect(e) => vm.host.effect(e),
+        NodeKind::Effect2(e) => vm.host.effect2(e),
         _ => {}
     }
     crate::Step::Continue

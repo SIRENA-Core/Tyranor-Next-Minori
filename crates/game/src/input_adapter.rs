@@ -19,10 +19,17 @@ pub struct InputAdapter {
     last_press: Option<LastPress>,
     wheel_x: f32,
     wheel_y: f32,
+    logical_size: (f32, f32),
 }
 impl InputAdapter {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            logical_size: (1024.0, 640.0),
+            ..Self::default()
+        }
+    }
+    pub fn set_logical_size(&mut self, w: f32, h: f32) {
+        self.logical_size = (w.max(1.0), h.max(1.0));
     }
     pub fn pointer_moved(
         &mut self,
@@ -103,7 +110,12 @@ impl InputAdapter {
         position: PhysicalPosition<f64>,
     ) -> (f32, f32) {
         let size = window.inner_size();
-        Viewport::new(size.width, size.height)
+        let (lw, lh) = if self.logical_size.0 > 0.0 && self.logical_size.1 > 0.0 {
+            self.logical_size
+        } else {
+            (1024.0, 640.0)
+        };
+        Viewport::with_logical(size.width, size.height, lw, lh)
             .to_logical(position.x as f32, position.y as f32)
     }
 }

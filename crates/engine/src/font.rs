@@ -138,6 +138,13 @@ impl GlyphAtlas {
             dirty: true,
         }
     }
+    /// 不进图集的单字光栅化，供宿主自绘控件复用同一字体。
+    pub fn rasterize(&self, c: char, px: f32) -> (fontdue::Metrics, Vec<u8>) {
+        self.font.rasterize(c, px)
+    }
+    pub fn covers(&self, c: char) -> bool {
+        self.font.lookup_glyph_index(c) != 0
+    }
     pub fn face_name(&self) -> &str {
         &self.face
     }

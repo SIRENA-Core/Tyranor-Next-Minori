@@ -2,6 +2,8 @@
 pub mod cpal_backend;
 pub mod mixer;
 pub use mixer::MovieAudioStream;
+/// SE channels are addressed by a zero based index; channel `n` is `SE_CHANNEL_NAMES[n]`.
+pub use eden_formats::script::{MAX_SE_CHANNELS, SE_CHANNEL_NAMES};
 pub type FadeTicks = Option<i64>;
 #[derive(Clone, Copy, Debug)]
 pub enum AuxChannel {
@@ -63,13 +65,13 @@ pub trait AudioBackend {
         name: &str,
         volume: i64,
         pan: i32,
-        se2: bool,
+        channel: usize,
         looping: bool,
         fade_in: FadeTicks,
         fade_out: FadeTicks,
         muted: bool,
     );
-    fn stop_se(&mut self, se2: bool, fade: FadeTicks);
+    fn stop_se(&mut self, channel: usize, fade: FadeTicks);
     fn play_voice(&mut self, name: &str, volume: i64, pan: i32);
     fn stop_voice(&mut self);
     fn play_aux(&mut self, name: &str, volume: i64, channel: AuxChannel);
@@ -85,7 +87,7 @@ pub trait AudioBackend {
 #[derive(Default)]
 pub struct NullAudio {
     pub last_bgm: Option<String>,
-    pub last_se: [Option<String>; 2],
+    pub last_se: [Option<String>; MAX_SE_CHANNELS],
     pub last_voice: Option<String>,
 }
 impl AudioBackend for NullAudio {
@@ -110,17 +112,25 @@ impl AudioBackend for NullAudio {
         name: &str,
         _volume: i64,
         _pan: i32,
-        se2: bool,
+        channel: usize,
         _looping: bool,
         _fade_in: FadeTicks,
         _fade_out: FadeTicks,
         _muted: bool,
     ) {
-        log::debug!("se{}(muted): {name}", if se2 { 2 } else { 1 });
-        self.last_se[usize::from(se2)] = Some(name.to_string());
+        let Some(slot) = self.last_se.get_mut(channel) else {
+            log::warn!("SE 通道越界: {channel}（上限 {MAX_SE_CHANNELS}）");
+            return;
+        };
+        log::debug!("se{}(muted): {name}", channel + 1);
+        *slot = Some(name.to_string());
     }
-    fn stop_se(&mut self, se2: bool, _fade: FadeTicks) {
-        self.last_se[usize::from(se2)] = None;
+    fn stop_se(&mut self, channel: usize, _fade: FadeTicks) {
+        let Some(slot) = self.last_se.get_mut(channel) else {
+            log::warn!("SE 通道越界: {channel}（上限 {MAX_SE_CHANNELS}）");
+            return;
+        };
+        *slot = None;
     }
     fn play_voice(&mut self, name: &str, _volume: i64, _pan: i32) {
         log::debug!("voice(muted): {name}");
@@ -134,7 +144,7 @@ impl AudioBackend for NullAudio {
     }
     fn stop_all(&mut self) {
         self.last_bgm = None;
-        self.last_se = [None, None];
+        self.last_se = Default::default();
         self.last_voice = None;
     }
     fn start_movie_audio(&mut self, stream: MovieAudioStream, _volume: i64) -> bool {
@@ -156,6 +166,49 @@ impl AudioBackend for NullAudio {
     }
     fn spectrum(&self, out: &mut [f32]) {
         out.fill(0.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn play(audio: &mut NullAudio, channel: usize, name: &str) {
+        audio.play_se(name, 100, 0, channel, false, None, None, false);
+    }
+    #[test]
+    fn null_audio_keeps_se_channels_independent() {
+        let mut audio = NullAudio::default();
+        play(&mut audio, 0, "synthetic_se_a.ogg");
+        play(&mut audio, 1, "synthetic_se_b.ogg");
+        play(&mut audio, 2, "synthetic_se_c.ogg");
+        assert_eq!(audio.last_se[0].as_deref(), Some("synthetic_se_a.ogg"));
+        assert_eq!(audio.last_se[1].as_deref(), Some("synthetic_se_b.ogg"));
+        assert_eq!(audio.last_se[2].as_deref(), Some("synthetic_se_c.ogg"));
+        assert!(audio.last_se[3..].iter().all(Option::is_none));
+        audio.stop_se(1, None);
+        assert!(audio.last_se[1].is_none());
+        assert_eq!(audio.last_se[0].as_deref(), Some("synthetic_se_a.ogg"));
+        assert_eq!(audio.last_se[2].as_deref(), Some("synthetic_se_c.ogg"));
+        audio.stop_se(0, None);
+        audio.stop_se(2, None);
+        assert!(audio.last_se.iter().all(Option::is_none));
+    }
+    #[test]
+    fn null_audio_ignores_channels_past_the_table() {
+        let mut audio = NullAudio::default();
+        play(&mut audio, 0, "synthetic_kept.ogg");
+        play(&mut audio, MAX_SE_CHANNELS, "synthetic_out_of_range.ogg");
+        play(&mut audio, usize::MAX, "synthetic_out_of_range.ogg");
+        assert_eq!(audio.last_se[0].as_deref(), Some("synthetic_kept.ogg"));
+        assert!(!audio
+            .last_se
+            .iter()
+            .any(|slot| slot.as_deref() == Some("synthetic_out_of_range.ogg")));
+        audio.stop_se(MAX_SE_CHANNELS, None);
+        audio.stop_se(usize::MAX, None);
+        assert_eq!(audio.last_se[0].as_deref(), Some("synthetic_kept.ogg"));
+        audio.stop_all();
+        assert!(audio.last_se.iter().all(Option::is_none));
     }
 }
 

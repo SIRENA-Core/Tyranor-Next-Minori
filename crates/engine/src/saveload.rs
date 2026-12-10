@@ -14,12 +14,35 @@ pub const SLOT_RECTS: [[f32; 4]; 10] = [
     [538.0, 366.0, 882.0, 464.0],
     [538.0, 472.0, 882.0, 570.0],
 ];
+pub const SLOT_RECTS_HD: [[f32; 4]; 10] = [
+    [65.0, 81.0, 409.0, 176.0],
+    [65.0, 189.0, 409.0, 284.0],
+    [65.0, 297.0, 409.0, 392.0],
+    [65.0, 405.0, 409.0, 500.0],
+    [65.0, 513.0, 409.0, 608.0],
+    [457.0, 81.0, 801.0, 176.0],
+    [457.0, 189.0, 801.0, 284.0],
+    [457.0, 297.0, 801.0, 392.0],
+    [457.0, 405.0, 801.0, 500.0],
+    [457.0, 513.0, 801.0, 608.0],
+];
+pub const DELETE_BTN_RECT: [f32; 4] = [20.0, 584.0, 140.0, 626.0];
+pub const DELETE_BTN_RECT_HD: [f32; 4] = [290.0, 638.0, 420.0, 682.0];
+pub fn slot_rects(hd: bool) -> &'static [[f32; 4]; 10] {
+    if hd { &SLOT_RECTS_HD } else { &SLOT_RECTS }
+}
+pub fn delete_btn_rect(hd: bool) -> [f32; 4] {
+    if hd { DELETE_BTN_RECT_HD } else { DELETE_BTN_RECT }
+}
 const NAV_RIGHT: [i32; 10] = [5, 6, 7, 8, 9, 1, 2, 3, 4, 0];
 const NAV_LEFT: [i32; 10] = [9, 5, 6, 7, 8, 0, 1, 2, 3, 4];
 pub fn tab_x(mode: u8) -> f32 {
     if mode == 0 { 422.0 } else { 380.0 }
 }
 fn nav_hit(x: f32, y: f32) -> u8 {
+    if x >= DELETE_BTN_RECT[0] && x < DELETE_BTN_RECT[2] && y >= DELETE_BTN_RECT[1] && y < DELETE_BTN_RECT[3] {
+        return 5;
+    }
     if y >= 580.0 && y < 612.0 && x >= 532.0 {
         if x < 662.0 { 2 } else if x < 800.0 { 3 } else if x < 894.0 { 4 } else { 0 }
     } else if (112.0..342.0).contains(&x) && (555.0..600.0).contains(&y) {
@@ -29,6 +52,27 @@ fn nav_hit(x: f32, y: f32) -> u8 {
     }
 }
 pub fn hit_cmd(x: f32, y: f32) -> u8 {
+    hit_cmd_for(false, x, y)
+}
+pub fn hit_cmd_for(hd: bool, x: f32, y: f32) -> u8 {
+    if hd {
+        for (i, r) in SLOT_RECTS_HD.iter().enumerate() {
+            if x >= r[0] && x < r[2] && y >= r[1] && y < r[3] {
+                return 100 + i as u8;
+            }
+        }
+        if x >= DELETE_BTN_RECT_HD[0] && x < DELETE_BTN_RECT_HD[2]
+            && y >= DELETE_BTN_RECT_HD[1] && y < DELETE_BTN_RECT_HD[3]
+        {
+            return 5;
+        }
+        if (628.0..692.0).contains(&y) {
+            if (440.0..562.0).contains(&x) { return 2; }
+            if (562.0..682.0).contains(&x) { return 3; }
+            if (682.0..810.0).contains(&x) { return 4; }
+        }
+        return 0;
+    }
     let col = if (143.0..487.0).contains(&x) {
         0
     } else if (537.0..881.0).contains(&x) {
@@ -115,6 +159,8 @@ pub struct SaveLoadMenu {
     state: u8,
     fade: u8,
     pub pending: Option<usize>,
+    pub pending_delete: Option<usize>,
+    pub hd: bool,
     save_comment_request: Option<usize>,
     awaiting_save_comment: bool,
     pub pending_comment: Option<String>,
@@ -182,6 +228,8 @@ impl SaveLoadMenu {
             state: 0,
             fade: 0,
             pending: None,
+            pending_delete: None,
+            hd: false,
             save_comment_request: None,
             awaiting_save_comment: false,
             pending_comment: None,
@@ -260,6 +308,14 @@ impl SaveLoadMenu {
             2 => self.turn_page(-1),
             3 => self.turn_page(1),
             4 => self.state = 2,
+            5 => {
+                if self.selection >= 0 {
+                    let i = self.selection as usize;
+                    if self.slots.get(i).is_some_and(|s| s.exists) {
+                        self.pending_delete = Some(self.page * 10 + i);
+                    }
+                }
+            }
             c if (100..110).contains(&c) => {
                 let i = (c - 100) as usize;
                 let activate = self.selection == i as i32 && self.double_cmd == cmd;
@@ -310,6 +366,37 @@ impl SaveLoadMenu {
     }
     pub fn is_active(&self) -> bool {
         self.state == 1 && !self.awaiting_save_comment
+    }
+    pub fn take_delete_request(&mut self) -> Option<usize> {
+        self.pending_delete.take()
+    }
+    pub fn refresh_summary(&mut self) {
+        let mut oldest = -1i32;
+        let mut newest = -1i32;
+        let (mut t_old, mut t_new) = (None, None);
+        for abs in 0..100usize {
+            let s = probe(abs, self.storage.as_deref());
+            if !s.exists {
+                continue;
+            }
+            let mt = s.mtime;
+            if self.storage.is_some() && mt.is_none() {
+                if oldest < 0 { oldest = abs as i32; }
+                newest = abs as i32;
+                continue;
+            }
+            if t_old.map_or(true, |t| mt.map_or(false, |m| m < t)) && mt.is_some() {
+                t_old = mt;
+                oldest = abs as i32;
+            }
+            if t_new.map_or(true, |t| mt.map_or(false, |m| m >= t)) && mt.is_some() {
+                t_new = mt;
+                newest = abs as i32;
+            }
+        }
+        self.oldest = oldest;
+        self.newest = newest;
+        self.rebuild();
     }
     pub fn take_save_comment_request(&mut self) -> Option<usize> {
         self.save_comment_request.take()

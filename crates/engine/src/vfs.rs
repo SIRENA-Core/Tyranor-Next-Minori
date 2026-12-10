@@ -1,5 +1,5 @@
 use eden_formats::script::ScriptIr;
-use eden_formats::{decode, Ani, PazArchive, ResourceKind};
+use eden_formats::{Ani, PazArchive, ResourceKind};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
@@ -12,6 +12,8 @@ pub struct Image {
     pub h: u32,
     pub logical_w: f32,
     pub logical_h: f32,
+    /// Optional PNG `tEXt` crop margins `[ol, or, ot, ob]` used by Musica stand images.
+    pub offsets: [i32; 4],
     pub rgba: Vec<u8>,
 }
 impl Image {
@@ -312,11 +314,14 @@ fn ani_cost(key: &str, ani: &Ani) -> usize {
 
 pub struct Vfs {
     root: PathBuf,
+    profile: crate::profile::GameProfile,
     override_mount: Option<OverrideMount>,
     xor_key: u8,
     archives: RefCell<HashMap<&'static str, Option<Rc<PazArchive>>>>,
     translations: RefCell<HashMap<&'static str, Option<Rc<PazArchive>>>>,
     chinese: bool,
+    localization: Option<crate::localization::LocalizationMount>,
+    localization_error: RefCell<Option<String>>,
     scripts: RefCell<HashMap<String, Option<Rc<ScriptIr>>>>,
     images: RefCell<ByteLru<Rc<Image>>>,
     anis: RefCell<ByteLru<Rc<Ani>>>,
@@ -333,13 +338,30 @@ impl Vfs {
         if !root.is_dir() {
             anyhow::bail!("游戏目录不存在: {}", root.display());
         }
+        let script_archive = PazArchive::open_auto(&root.join("scr.paz"), 0, false)?;
+        log::info!("Minori PAZ prefix={:?}, scheme={}", script_archive.prefix, script_archive.scheme_title());
+        let scripts: Vec<String> = script_archive.entries.iter().filter(|e| e.name.to_ascii_lowercase().ends_with(".sc")).map(|e| e.name.clone()).collect();
+        let requested = std::env::var("MINORI_PROFILE").unwrap_or_else(|_| "auto".into());
+        let profile = crate::profile::GameProfile::infer(&script_archive.prefix, &requested, &scripts)?;
+        log::info!("Minori profile={}, entry={}, canvas={:?}", profile.id, profile.entry_script, profile.canvas);
         let language = std::env::var("MINORI_LANGUAGE").unwrap_or_else(|_| "auto".into());
         anyhow::ensure!(matches!(language.as_str(), "auto" | "ja" | "zh-CN"), "不支持的语言：{language}");
-        let chinese = language != "ja" && root.join("scr_cn.paz").is_file();
-        anyhow::ensure!(language != "zh-CN" || chinese, "游戏目录没有中文脚本归档 scr_cn.paz");
-        if chinese {
-            PazArchive::open_auto(&root.join("scr_cn.paz"), 0, false)?;
+        let paz_chinese = language != "ja" && root.join("scr_cn.paz").is_file();
+        let localization = if language != "ja" && !paz_chinese {
+            crate::localization::LocalizationMount::discover(&root, &scripts)?
+        } else { None };
+        let chinese = paz_chinese || localization.is_some();
+        anyhow::ensure!(language != "zh-CN" || chinese, "未发现可验证的中文脚本数据（PAZ 或 MYS）");
+        if paz_chinese {
+            // Validate every present translated archive before choosing Chinese.
+            for (group, slot) in SLOT_NAMES {
+                let path = root.join(format!("{group}_cn.paz"));
+                if path.is_file() { PazArchive::open_auto(&path, *slot, false)?; }
+            }
+            let movie = root.join("mov_cn.paz");
+            if movie.is_file() { PazArchive::open_auto(&movie, 9, true)?; }
         }
+        log::info!("Minori language={} source={}", if chinese { "zh-CN" } else { "ja" }, if localization.is_some() { "MYS" } else if paz_chinese { "PAZ" } else { "original" });
         let explicit_override = override_root.is_some();
         let override_root = override_root.unwrap_or_else(|| root.join("override"));
         let override_mount = if override_root.is_dir() {
@@ -349,22 +371,46 @@ impl Vfs {
         } else {
             None
         };
-        Ok(Vfs {
+        let mut vfs = Vfs {
             root,
+            profile,
             override_mount,
             xor_key: 0xAA,
-            archives: RefCell::new(HashMap::new()),
+            archives: RefCell::new(HashMap::from([("scr", Some(Rc::new(script_archive)))])),
             translations: RefCell::new(HashMap::new()),
             chinese,
+            localization,
+            localization_error: RefCell::new(None),
             scripts: RefCell::new(HashMap::new()),
             images: RefCell::new(ByteLru::new(IMAGE_CACHE_BUDGET)),
             anis: RefCell::new(ByteLru::new(ANI_CACHE_BUDGET)),
-        })
+        };
+        if let Some(title) = vfs.image("topMenu0.png") {
+            if (640..=3840).contains(&title.w) && (480..=2160).contains(&title.h) {
+                vfs.profile.canvas = [title.w, title.h];
+            }
+        }
+        Ok(vfs)
     }
+    pub fn entry_names(&self, group: &'static str) -> Vec<String> {
+        self.archive(group)
+            .map(|arc| arc.entries.iter().map(|e| e.name.clone()).collect())
+            .unwrap_or_default()
+    }
+    pub fn script_names(&self) -> Vec<String> {
+        self.archive("scr").map(|arc| arc.entries.iter().filter(|e| e.name.to_ascii_lowercase().ends_with(".sc")).map(|e| e.name.clone()).collect()).unwrap_or_default()
+    }
+    pub fn profile(&self) -> &crate::profile::GameProfile { &self.profile }
     pub fn has_override(&self) -> bool {
         self.override_mount.is_some()
     }
     pub fn is_chinese(&self) -> bool { self.chinese }
+    pub fn localization_error(&self) -> Option<String> { self.localization_error.borrow().clone() }
+    fn localization_failure(&self, name: &str, error: impl std::fmt::Display) {
+        let message = format!("汉化资源读取失败 {name}：{error}");
+        log::error!("{message}");
+        *self.localization_error.borrow_mut() = Some(message);
+    }
     pub fn has_script_overrides(&self) -> bool {
         self.chinese || self.override_mount
             .as_ref()
@@ -422,7 +468,7 @@ impl Vfs {
             })
             .ok()?;
         if let Some(kind) = ResourceKind::from_name(&entry_name) {
-            decode(&entry_name, entry.size, kind, &mut data);
+            arc.decode_resource(&entry_name, entry.size, kind, &mut data);
         }
         Some(data)
     }
@@ -487,27 +533,56 @@ impl Vfs {
         if let Some(Some(hit)) = self.scripts.borrow().get(&key) {
             return Some(Rc::clone(hit));
         }
-        let ir = if let Some(bytes) = self.read_override("scr", &key) {
+        let ir = self.script_raw(&key).and_then(|ir| {
+            eden_formats::script_include::expand_includes(&key, ir, |target| {
+                self.script_raw(target).ok_or_else(|| anyhow::anyhow!("Minori #include target missing or unreadable: {target}"))
+            }).map(Rc::new).map_err(|error| log::error!("Minori script {key}: {error}")).ok()
+        });
+        self.scripts.borrow_mut().insert(key, ir.clone());
+        ir
+    }
+    fn script_raw(&self, name: &str) -> Option<ScriptIr> {
+        let key = canonical_resource_name(name)?;
+        if let Some(bytes) = self.read_override("scr", &key) {
             match String::from_utf8(bytes) {
                 Ok(text) => {
                     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-                    Some(Rc::new(ScriptIr::parse(text)))
+                    Some(ScriptIr::parse(text))
                 }
                 Err(error) => {
                     log::error!("override 脚本不是 UTF-8 {key}: {error}");
                     None
                 }
             }
+        } else if let Some(mount) = self.localization.as_ref().filter(|m| m.contains(&key)) {
+            match mount.read(&key) {
+                Ok(Some(bytes)) => match ScriptIr::try_parse_chinese_bytes(&bytes) {
+                    Ok(ir) => Some(ir),
+                    Err(error) => {
+                        self.localization_failure(&key, error);
+                        None
+                    }
+                },
+                Ok(None) => { self.localization_failure(&key, "已匹配成员消失"); None }
+                Err(error) => { self.localization_failure(&key, error); None }
+            }
         } else {
             self.read_entry("scr", &key)
-                .map(|bytes| Rc::new(if self.translation_archive("scr").is_some_and(|archive| archive.find(&key).is_some()) {
+                .map(|bytes| if self.translation_archive("scr").is_some_and(|archive| archive.find(&key).is_some()) {
                     ScriptIr::parse_chinese_bytes(&bytes)
-                } else { ScriptIr::parse_bytes(&bytes) }))
-        };
-        self.scripts.borrow_mut().insert(key, ir.clone());
-        ir
+                } else { ScriptIr::parse_bytes(&bytes) })
+        }
     }
     pub fn image(&self, name: &str) -> Option<Rc<Image>> {
+        if name.eq_ignore_ascii_case("~host-panel") {
+            return Some(Rc::new(Image { w: 1, h: 1, logical_w: 1.0, logical_h: 1.0, offsets: [0; 4], rgba: vec![16, 20, 30, 220] }));
+        }
+        if name.eq_ignore_ascii_case("~select-bg") {
+            return Some(Rc::new(Image { w: 1, h: 1, logical_w: 1.0, logical_h: 1.0, offsets: [0; 4], rgba: vec![20, 32, 56, 210] }));
+        }
+        if name.eq_ignore_ascii_case("~select-hover") {
+            return Some(Rc::new(Image { w: 1, h: 1, logical_w: 1.0, logical_h: 1.0, offsets: [0; 4], rgba: vec![56, 108, 180, 235] }));
+        }
         let direct_path = Path::new(name);
         let direct_file = direct_path.is_file();
         let canonical = if name.starts_with("~anif:") {
@@ -556,11 +631,49 @@ impl Vfs {
                     break;
                 }
                 if let Some(bytes) = self.read_entry(group, resource_key) {
-                    img = decode_png(&bytes)
-                        .map_err(|e| log::warn!("PNG 解码失败 {resource_key}: {e}"))
-                        .ok()
-                        .map(Rc::new);
+                    if let Some(mount) = self.localization.as_ref().filter(|m| m.contains(resource_key)) {
+                        let localized = (|| -> anyhow::Result<Image> {
+                            let patch = mount.read(resource_key)?.ok_or_else(|| anyhow::anyhow!("MYS 成员消失"))?;
+                            if patch.starts_with(b"BM") {
+                                let base = if patch.get(2..6) == Some(&[0, 0, 0, 0]) { Some(decode_png(&bytes)?) } else { None };
+                                crate::localization::bitmap(&patch, base)
+                            } else { decode_png(&patch) }
+                        })();
+                        match localized {
+                            Ok(image) => img = Some(Rc::new(image)),
+                            Err(error) => { self.localization_failure(resource_key, error); return None; }
+                        }
+                    } else {
+                        img = decode_png(&bytes)
+                            .map_err(|e| log::warn!("PNG 解码失败 {resource_key}: {e}"))
+                            .ok().map(Rc::new);
+                    }
                     break;
+                }
+            }
+            if img.is_none() {
+                let sqz_key = resource_key
+                    .strip_suffix(".png")
+                    .map(|stem| format!("{stem}.sqz"))
+                    .unwrap_or_else(|| resource_key.to_string());
+                if sqz_key.ends_with(".sqz") {
+                    for group in ["st", "bg", "sys"] {
+                        if let Some(bytes) = self.read_entry(group, &sqz_key) {
+                            if let Ok(sqz) = eden_formats::sqz::Sqz::parse(bytes) {
+                                if let Ok(rgba) = sqz.decode_frame(0) {
+                                    img = Some(Rc::new(Image {
+                                        w: sqz.width,
+                                        h: sqz.height,
+                                        logical_w: sqz.width as f32,
+                                        logical_h: sqz.height as f32,
+                                        offsets: [0; 4],
+                                        rgba,
+                                    }));
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -596,6 +709,7 @@ impl Vfs {
         }
         let ani = self
             .read_resource("bg", &ani_key)
+            .or_else(|| self.read_resource("st", &ani_key))
             .and_then(|b| {
                 Ani::parse(&b)
                     .map_err(|e| {
@@ -657,6 +771,7 @@ impl Vfs {
                 h: f.h as u32,
                 logical_w: f.w as f32 / density_x.max(1e-6),
                 logical_h: f.h as f32 / density_y.max(1e-6),
+                offsets: [0; 4],
                 rgba: f.rgba.clone(),
             });
             let cost = image_cost(&key, &img);
@@ -691,6 +806,19 @@ pub fn decode_png(bytes: &[u8]) -> anyhow::Result<Image> {
     let mut decoder = png::Decoder::new(bytes);
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info()?;
+    let mut offsets = [0i32; 4];
+    for chunk in &reader.info().uncompressed_latin1_text {
+        let idx = match chunk.keyword.as_str() {
+            "ol" => 0,
+            "or" => 1,
+            "ot" => 2,
+            "ob" => 3,
+            _ => continue,
+        };
+        if let Ok(v) = chunk.text.trim().parse::<i32>() {
+            offsets[idx] = v;
+        }
+    }
     let mut buf = vec![0u8; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf)?;
     let (w, h) = (info.width, info.height);
@@ -727,6 +855,7 @@ pub fn decode_png(bytes: &[u8]) -> anyhow::Result<Image> {
         h,
         logical_w: w as f32,
         logical_h: h as f32,
+        offsets,
         rgba,
     })
 }
