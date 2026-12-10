@@ -28,7 +28,8 @@ impl ResourceKind {
 pub fn key_string(name: &str, size: u32, kind: ResourceKind) -> String {
     format!("{} {:08X} {}", name.to_ascii_lowercase(), size, kind.rc4_string())
 }
-pub fn rc4_xor(key: &[u8], data: &mut [u8]) {
+pub fn rc4_xor(key: &[u8], data: &mut [u8]) { rc4_xor_skip(key, 0, data); }
+pub fn rc4_xor_skip(key: &[u8], skip: usize, data: &mut [u8]) {
     let mut s: [u8; 256] = core::array::from_fn(|i| i as u8);
     let mut j: usize = 0;
     for i in 0..256 {
@@ -36,6 +37,9 @@ pub fn rc4_xor(key: &[u8], data: &mut [u8]) {
         s.swap(i, j);
     }
     let (mut i, mut j) = (0usize, 0usize);
+    for _ in 0..skip {
+        i = (i + 1) & 0xFF; j = (j + s[i] as usize) & 0xFF; s.swap(i, j);
+    }
     for b in data.iter_mut() {
         i = (i + 1) & 0xFF;
         j = (j + s[i] as usize) & 0xFF;

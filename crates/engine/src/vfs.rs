@@ -1,5 +1,5 @@
 use eden_formats::script::ScriptIr;
-use eden_formats::{decode, Ani, PazArchive, ResourceKind};
+use eden_formats::{Ani, PazArchive, ResourceKind};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
@@ -333,6 +333,8 @@ impl Vfs {
         if !root.is_dir() {
             anyhow::bail!("游戏目录不存在: {}", root.display());
         }
+        let script_archive = PazArchive::open_auto(&root.join("scr.paz"), 0, false)?;
+        log::info!("Minori PAZ prefix={:?}, scheme={}", script_archive.prefix, script_archive.scheme_title());
         let language = std::env::var("MINORI_LANGUAGE").unwrap_or_else(|_| "auto".into());
         anyhow::ensure!(matches!(language.as_str(), "auto" | "ja" | "zh-CN"), "不支持的语言：{language}");
         let chinese = language != "ja" && root.join("scr_cn.paz").is_file();
@@ -353,7 +355,7 @@ impl Vfs {
             root,
             override_mount,
             xor_key: 0xAA,
-            archives: RefCell::new(HashMap::new()),
+            archives: RefCell::new(HashMap::from([("scr", Some(Rc::new(script_archive)))])),
             translations: RefCell::new(HashMap::new()),
             chinese,
             scripts: RefCell::new(HashMap::new()),
@@ -422,7 +424,7 @@ impl Vfs {
             })
             .ok()?;
         if let Some(kind) = ResourceKind::from_name(&entry_name) {
-            decode(&entry_name, entry.size, kind, &mut data);
+            arc.decode_resource(&entry_name, entry.size, kind, &mut data);
         }
         Some(data)
     }

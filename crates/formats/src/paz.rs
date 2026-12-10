@@ -3,11 +3,18 @@ use crate::paz_keys::{key_index, ARCHIVE_ORDER, DATA_KEYS_SLOT0, DATA_KEYS_SLOTN
 use flate2::read::ZlibDecoder;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 pub const PAZ_HEADER_LEN: usize = 36;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PazKeySet { Primary, Alternate }
+pub enum PazKeySet { Primary, Alternate, Known(usize) }
+fn scheme_slot(slot: usize) -> usize { match slot { 0 => 0, 1|2 => 1, 3 => 2, 4 => 3, 5 => 4, 6 => 5, 7|8 => 6, _ => 7 } }
+fn archive_key(set: PazKeySet, slot: usize, data: bool) -> [u8;32] {
+ match set {
+ PazKeySet::Known(i) => { let keys = crate::paz_schemes::SCHEMES[i].keys[scheme_slot(slot)]; if data { keys.1 } else { keys.0 } },
+ _ => { let keys = match (set, data) { (PazKeySet::Primary, false) => &INDEX_KEYS_SLOT0, (PazKeySet::Primary, true) => &DATA_KEYS_SLOT0, (_, false) => &INDEX_KEYS_SLOTN, (_, true) => &DATA_KEYS_SLOTN }; negate_key(&keys[key_index(slot)]) }
+ }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PazEntry {
     pub name: String,
@@ -70,14 +77,14 @@ impl PazIndex {
         header: PazHeader, encrypted_index: &[u8], slot: usize, material: bool, key_set: PazKeySet,
     ) -> Result<Self, PazError> {
         let index_size = header.index_size as usize;
+        if matches!(key_set, PazKeySet::Known(i) if i >= crate::paz_schemes::SCHEMES.len()) { return Err(PazError::BadIndex); }
         if index_size < 4 || encrypted_index.len() != index_size {
             return Err(PazError::BadIndex);
         }
         let mut index = encrypted_index.to_vec();
         apply_file_xor(&mut index, header.xor_key);
         if slot >= ARCHIVE_ORDER.len() { return Err(PazError::BadIndex); }
-        let keys = match key_set { PazKeySet::Primary => &INDEX_KEYS_SLOT0, PazKeySet::Alternate => &INDEX_KEYS_SLOTN };
-        Blowfish::new(&negate_key(&keys[key_index(slot)]))
+        Blowfish::new(&archive_key(key_set, slot, false))
             .decrypt(&mut index);
         let count = u32::from_le_bytes(index[..4].try_into().unwrap()) as usize;
         let mut cursor = 4usize;
@@ -92,7 +99,7 @@ impl PazIndex {
         } else {
             None
         };
-        if count > index.len().saturating_sub(cursor) / 25 {
+        if count == 0 || count > index.len().saturating_sub(cursor) / 25 {
             return Err(PazError::BadIndex);
         }
         let mut entries = Vec::with_capacity(count);
@@ -131,6 +138,11 @@ impl PazIndex {
             rc4_material,
         })
     }
+    pub fn decode_resource(&self, name: &str, size: u32, kind: crate::resource::ResourceKind, data: &mut [u8]) {
+        if self.find(name).is_some_and(|entry| entry.method == 0) {
+            decode_resource_for(self.key_set, name, size, kind, data);
+        }
+    }
     pub fn xor_key(&self) -> u8 {
         self.xor_key
     }
@@ -163,6 +175,7 @@ impl PazIndex {
 pub enum PazError {
     Io(std::io::Error),
     BadIndex,
+    UnsupportedScheme { prefix: String },
     EntryNotFound(String),
     RangeOutOfBounds { offset: u64, length: usize, file_len: u64 },
     InvalidEntry { name: String, reason: String },
@@ -178,6 +191,7 @@ impl std::fmt::Display for PazError {
         match self {
             Self::Io(error) => write!(formatter, "io error: {error}"),
             Self::BadIndex => write!(formatter, "bad paz index"),
+            Self::UnsupportedScheme { prefix } => write!(formatter, "Minori PAZ: no matching archive key for prefix {prefix:?}; unsupported scheme or damaged index"),
             Self::EntryNotFound(name) => write!(formatter, "entry not found: {name}"),
             Self::RangeOutOfBounds { offset, length, file_len } => {
                 write!(
@@ -201,16 +215,56 @@ impl std::error::Error for PazError {
     }
 }
 #[derive(Debug)]
+struct PazVolume {
+    file: File,
+    start: u64,
+    len: u64,
+}
+impl PazVolume {
+    fn end(&self) -> u64 {
+        self.start.saturating_add(self.len)
+    }
+}
+/// Read-only view of a PAZ archive that may be split across volumes.
+///
+/// `base.paz` plus the contiguous `base.pazA`..`base.pazZ` files form one
+/// virtual file: offsets in the index are logical offsets into the concatenation
+/// and a range is read volume by volume, only for the bytes requested. Probing
+/// follows GARbro's rule and stops at the first missing suffix. Only `.paz` paths
+/// are probed; anything else keeps the single-file behaviour.
+#[derive(Debug)]
 pub struct FileRangeSource {
-    file: Mutex<File>,
+    volumes: Mutex<Vec<PazVolume>>,
     len: u64,
 }
 impl FileRangeSource {
     pub fn open(path: &Path) -> Result<Self, PazError> {
-        let file = File::open(path)?;
-        let len = file.metadata()?.len();
+        let mut volumes = Vec::new();
+        let base = File::open(path)?;
+        let base_len = base.metadata()?.len();
+        let mut len = append_volume_len(0, base_len)?;
+        volumes.push(PazVolume {
+            file: base,
+            start: 0,
+            len: base_len,
+        });
+        for volume_path in volume_paths(path) {
+            let file = match File::open(&volume_path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                Err(error) => return Err(PazError::Io(error)),
+            };
+            let volume_len = file.metadata()?.len();
+            let start = len;
+            len = append_volume_len(len, volume_len)?;
+            volumes.push(PazVolume {
+                file,
+                start,
+                len: volume_len,
+            });
+        }
         Ok(Self {
-            file: Mutex::new(file),
+            volumes: Mutex::new(volumes),
             len,
         })
     }
@@ -222,7 +276,7 @@ impl FileRangeSource {
     }
     pub fn read_range(&self, offset: u64, length: usize) -> Result<Vec<u8>, PazError> {
         let length64 = length as u64;
-        offset
+        let end = offset
             .checked_add(length64)
             .filter(|end| *end <= self.len)
             .ok_or(PazError::RangeOutOfBounds {
@@ -231,16 +285,64 @@ impl FileRangeSource {
                 file_len: self.len,
             })?;
         let mut bytes = vec![0; length];
-        let mut file = self
-            .file
+        if length == 0 {
+            return Ok(bytes);
+        }
+        let mut volumes = self
+            .volumes
             .lock()
             .map_err(|_| PazError::Io(
                 std::io::Error::other("PAZ file reader lock poisoned"),
             ))?;
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(&mut bytes)?;
+        let mut position = offset;
+        let mut written = 0usize;
+        for volume in volumes.iter_mut() {
+            if position >= end {
+                break;
+            }
+            if position >= volume.end() {
+                continue;
+            }
+            let skip = position - volume.start;
+            let take = (end - position).min(volume.len - skip) as usize;
+            volume.file.seek(SeekFrom::Start(skip))?;
+            volume
+                .file
+                .read_exact(&mut bytes[written..written + take])?;
+            written += take;
+            position += take as u64;
+        }
+        if written != length {
+            return Err(PazError::RangeOutOfBounds {
+                offset,
+                length,
+                file_len: self.len,
+            });
+        }
         Ok(bytes)
     }
+}
+fn append_volume_len(total: u64, volume_len: u64) -> Result<u64, PazError> {
+    total.checked_add(volume_len).ok_or_else(|| {
+        PazError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "PAZ volume total length overflows u64",
+        ))
+    })
+}
+/// Candidate volume paths `base.pazA`..`base.pazZ`, or none when `path` is not a
+/// `.paz` file. Non-PAZ files must never pick up a similarly named volume.
+fn volume_paths(path: &Path) -> Vec<PathBuf> {
+    let is_paz = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("paz"));
+    if !is_paz {
+        return Vec::new();
+    }
+    ('A'..='Z')
+        .map(|suffix| path.with_extension(format!("paz{suffix}")))
+        .collect()
 }
 #[derive(Debug)]
 pub struct PazArchive {
@@ -261,7 +363,7 @@ impl PazArchive {
         entry_read_len(true, &entry, self.source.len())?;
         let mut header = self.source.read_range(entry.offset64(), (entry.size as usize).min(12))?;
         apply_file_xor(&mut header, self.xor_key);
-        let stream = if is_plain_movie(&material, &header) { vec![0; 65536] } else { movie_key_stream(&material, &entry) };
+        let stream = if is_plain_movie(&material, &header) { vec![0; 65536] } else { movie_key_stream_for(self.key_set, &material, &entry) };
         Ok(PazMovieReader { source: self.source, offset: entry.offset64(), length: entry.size as u64, position: 0, xor_key: self.xor_key, stream })
     }
     /// Detect the archive's XOR byte and known key family by validating its index.
@@ -270,14 +372,15 @@ impl PazArchive {
         let source = FileRangeSource::open(path)?;
         let raw = source.read_range(0, PAZ_HEADER_LEN)?;
         let header = PazIndex::parse_header(&raw, raw[35])?;
-        if !matches!(header.prefix.as_str(), "eden_main" | "eden_PlusMosaic") { return Err(PazError::BadIndex); }
+        if header.prefix.is_empty() || !header.prefix.bytes().all(|b| b.is_ascii_graphic()) { return Err(PazError::BadIndex); }
+        if header.index_size > 64 * 1024 * 1024 { return Err(PazError::BadIndex); }
         let encrypted = source.read_range(PAZ_HEADER_LEN as u64, header.index_size as usize)?;
-        for key_set in [PazKeySet::Primary, PazKeySet::Alternate] {
+        for key_set in [PazKeySet::Primary, PazKeySet::Alternate].into_iter().chain((0..crate::paz_schemes::SCHEMES.len()).map(PazKeySet::Known)) {
             let Ok(index) = PazIndex::parse_index_with_keys(header.clone(), &encrypted, slot, material, key_set) else { continue; };
             if index.entries.iter().any(|entry| entry.name.is_empty() || index.entry_read_len(entry, source.len()).is_err()) { continue; }
             return Ok(Self { prefix: index.prefix, xor_key: index.xor_key, entries: index.entries, source, slot, rc4_material: index.rc4_material, key_set });
         }
-        Err(PazError::BadIndex)
+        Err(PazError::UnsupportedScheme { prefix: header.prefix })
     }
     pub fn open_main(path: &Path, slot: usize, xor_key: u8) -> Result<Self, PazError> {
         Self::open_inner(path, slot, xor_key, false)
@@ -334,6 +437,14 @@ impl PazArchive {
             &mut encrypted,
         )
     }
+    pub fn scheme_title(&self) -> &'static str {
+        match self.key_set { PazKeySet::Known(i) => crate::paz_schemes::SCHEMES[i].title, _ => "eden*" }
+    }
+    pub fn decode_resource(&self, name: &str, size: u32, kind: crate::resource::ResourceKind, data: &mut [u8]) {
+        if self.find(name).is_some_and(|entry| entry.method == 0) {
+            decode_resource_for(self.key_set, name, size, kind, data);
+        }
+    }
     pub fn group_name(slot: usize) -> &'static str {
         ARCHIVE_ORDER.get(slot).copied().unwrap_or("?")
     }
@@ -367,8 +478,9 @@ impl Seek for PazMovieReader {
         Ok(self.position)
     }
 }
-fn movie_key_stream(material: &[u8; 256], entry: &PazEntry) -> Vec<u8> {
-    let text = format!("{} {:08X} Uyiu4Ruy", entry.name.to_ascii_lowercase(), entry.size);
+fn movie_key_stream_for(set: PazKeySet, material: &[u8; 256], entry: &PazEntry) -> Vec<u8> {
+    let password = match set { PazKeySet::Known(i) => crate::paz_schemes::SCHEMES[i].passwords[3], _ => "Uyiu4Ruy" };
+    let text = format!("{} {:08X} {}", entry.name.to_ascii_lowercase(), entry.size, password);
     let text = text.as_bytes();
     let key: Vec<u8> = material.iter().enumerate().map(|(i, byte)| byte ^ text[i % text.len()]).collect();
     let mut stream = vec![0; 0x10000];
@@ -408,6 +520,149 @@ mod movie_reader_tests {
             assert!(reader.seek(SeekFrom::End(-(length as i64)-1)).is_err());
         }
         std::fs::remove_file(path).unwrap();
+    }
+}
+#[cfg(test)]
+mod volume_tests {
+    use super::*;
+    use std::path::PathBuf;
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "minori-paz-vol-{tag}-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    fn write(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+    fn out_of_bounds(result: Result<Vec<u8>, PazError>) -> bool {
+        matches!(result, Err(PazError::RangeOutOfBounds { .. }))
+    }
+    #[test]
+    fn reads_across_a_single_volume_boundary() {
+        let dir = temp_dir("single");
+        let base = write(&dir, "base.paz", b"abcd");
+        write(&dir, "base.pazA", b"efgh");
+        {
+            let source = FileRangeSource::open(&base).unwrap();
+            assert_eq!(source.len(), 8);
+            assert!(!source.is_empty());
+            assert_eq!(source.read_range(0, 8).unwrap(), b"abcdefgh");
+            assert_eq!(source.read_range(4, 4).unwrap(), b"efgh");
+            assert_eq!(source.read_range(3, 3).unwrap(), b"def");
+            assert_eq!(source.read_range(2, 2).unwrap(), b"cd");
+            assert_eq!(source.read_range(0, 0).unwrap(), Vec::<u8>::new());
+            assert_eq!(source.read_range(8, 0).unwrap(), Vec::<u8>::new());
+            assert_eq!(source.read_range(7, 1).unwrap(), b"h");
+            assert!(out_of_bounds(source.read_range(7, 2)));
+            assert!(out_of_bounds(source.read_range(8, 1)));
+            assert!(out_of_bounds(source.read_range(u64::MAX, 2)));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn reads_across_many_volumes_and_stops_at_last_present() {
+        let dir = temp_dir("many");
+        let base = write(&dir, "base.paz", b"abc");
+        write(&dir, "base.pazA", b"def");
+        write(&dir, "base.pazB", b"ghi");
+        write(&dir, "base.pazC", b"jkl");
+        {
+            let source = FileRangeSource::open(&base).unwrap();
+            assert_eq!(source.len(), 12);
+            assert_eq!(source.read_range(0, 12).unwrap(), b"abcdefghijkl");
+            assert_eq!(source.read_range(2, 8).unwrap(), b"cdefghij");
+            assert_eq!(source.read_range(5, 1).unwrap(), b"f");
+            assert_eq!(source.read_range(9, 3).unwrap(), b"jkl");
+            assert_eq!(source.read_range(11, 1).unwrap(), b"l");
+            assert!(out_of_bounds(source.read_range(11, 2)));
+            assert!(out_of_bounds(source.read_range(12, 1)));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn missing_middle_volume_truncates_the_virtual_file() {
+        let dir = temp_dir("gap");
+        let base = write(&dir, "base.paz", b"abcd");
+        write(&dir, "base.pazA", b"efgh");
+        write(&dir, "base.pazC", b"ijkl");
+        {
+            let source = FileRangeSource::open(&base).unwrap();
+            assert_eq!(source.len(), 8);
+            assert_eq!(source.read_range(0, 8).unwrap(), b"abcdefgh");
+            assert_eq!(source.read_range(6, 2).unwrap(), b"gh");
+            assert!(out_of_bounds(source.read_range(8, 1)));
+            assert!(out_of_bounds(source.read_range(6, 4)));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn empty_base_volume_still_concatenates_following_volumes() {
+        let dir = temp_dir("emptybase");
+        let base = write(&dir, "base.paz", b"");
+        write(&dir, "base.pazA", b"xy");
+        {
+            let source = FileRangeSource::open(&base).unwrap();
+            assert_eq!(source.len(), 2);
+            assert_eq!(source.read_range(0, 2).unwrap(), b"xy");
+            assert!(out_of_bounds(source.read_range(2, 1)));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn non_paz_file_does_not_probe_volumes() {
+        let dir = temp_dir("nonpaz");
+        let base = write(&dir, "data.bin", b"abcd");
+        write(&dir, "data.binA", b"efgh");
+        write(&dir, "data.pazA", b"ijkl");
+        {
+            let source = FileRangeSource::open(&base).unwrap();
+            assert_eq!(source.len(), 4);
+            assert_eq!(source.read_range(0, 4).unwrap(), b"abcd");
+            assert!(out_of_bounds(source.read_range(0, 5)));
+            assert!(out_of_bounds(source.read_range(4, 1)));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn movie_reader_reads_across_a_volume_boundary() {
+        let dir = temp_dir("movie");
+        let base = write(&dir, "base.paz", &[1, 2, 3, 4]);
+        write(&dir, "base.pazA", &[5, 6, 7, 8]);
+        {
+            let mut reader = PazMovieReader {
+                source: FileRangeSource::open(&base).unwrap(),
+                offset: 2,
+                length: 5,
+                position: 0,
+                xor_key: 0,
+                stream: vec![0; 65536],
+            };
+            assert_eq!(reader.len(), 5);
+            let mut head = [0u8; 5];
+            reader.read_exact(&mut head).unwrap();
+            assert_eq!(head, [3, 4, 5, 6, 7]);
+            let mut none = [0u8; 1];
+            assert_eq!(reader.read(&mut none).unwrap(), 0);
+            reader.seek(SeekFrom::Start(3)).unwrap();
+            let mut tail = [0u8; 2];
+            reader.read_exact(&mut tail).unwrap();
+            assert_eq!(tail, [6, 7]);
+            reader.seek(SeekFrom::End(-1)).unwrap();
+            let mut last = [0u8; 2];
+            assert_eq!(reader.read(&mut last).unwrap(), 1);
+            assert_eq!(last[0], 7);
+            assert!(reader.seek(SeekFrom::Start(6)).is_err());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 fn entry_name_eq(left: &str, right: &str) -> bool {
@@ -486,7 +741,7 @@ fn decode_entry_impl(
                 invalid_length(entry, "mov", encrypted.len(), entry.size as usize),
             );
         }
-        let key_stream = movie_key_stream(material, entry);
+        let key_stream = movie_key_stream_for(key_set, material, entry);
         for (index, byte) in encrypted.iter_mut().enumerate() {
             *byte ^= key_stream[index & 0xffff];
         }
@@ -497,8 +752,7 @@ fn decode_entry_impl(
             invalid_length(entry, "Blowfish", encrypted.len(), entry.aligned as usize),
         );
     }
-    let keys = match key_set { PazKeySet::Primary => &DATA_KEYS_SLOT0, PazKeySet::Alternate => &DATA_KEYS_SLOTN };
-    Blowfish::new(&negate_key(&keys[key_index(slot)])).decrypt(encrypted);
+    Blowfish::new(&archive_key(key_set, slot, true)).decrypt(encrypted);
     match entry.method {
         0 => take_logical_size(entry, encrypted),
         1 => {
@@ -550,3 +804,150 @@ fn take_logical_size(entry: &PazEntry, bytes: &[u8]) -> Result<Vec<u8>, PazError
         })
 }
 
+
+fn decode_resource_for(set: PazKeySet, name: &str, size: u32, kind: crate::resource::ResourceKind, data: &mut [u8]) {
+    let PazKeySet::Known(i) = set else { crate::resource::decode(name, size, kind, data); return; };
+    let scheme = &crate::paz_schemes::SCHEMES[i];
+    let password = scheme.passwords[match kind { crate::resource::ResourceKind::Script => 0, crate::resource::ResourceKind::Image => 1, crate::resource::ResourceKind::Audio => 2 }];
+    if password.is_empty() { return; }
+    let key = format!("{} {:08X} {}", name.to_ascii_lowercase(), size, password);
+    let skip = if scheme.version >= 2 { (crc32(key.as_bytes()) >> 12) as usize & 255 } else { 0 };
+    crate::resource::rc4_xor_skip(key.as_bytes(), skip, data);
+}
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for byte in bytes { crc ^= u32::from(*byte); for _ in 0..8 { crc = (crc >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(crc & 1)); } }
+    !crc
+}
+
+#[cfg(test)]
+mod scheme_tests {
+    // Every byte used here is synthesised by the test; no game resource is involved.
+    use super::*;
+    use crate::resource::{rc4_xor, rc4_xor_skip, ResourceKind};
+    const XOR_KEY: u8 = 0x87;
+    const PREFIX: &str = "future_minori";
+    const NAME: &str = "synthetic.sc";
+    fn scheme_index(title: &str) -> usize {
+        crate::paz_schemes::SCHEMES
+            .iter()
+            .position(|scheme| scheme.title == title)
+            .unwrap_or_else(|| panic!("{title} is missing from paz_schemes::SCHEMES"))
+    }
+    fn padded(body: &[u8]) -> Vec<u8> {
+        let mut bytes = body.to_vec();
+        while bytes.len() % 8 != 0 {
+            bytes.push(0);
+        }
+        bytes
+    }
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "minori-paz-scheme-{tag}-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    /// One-entry archive: XOR'd header, XOR(Blowfish(index)), XOR(Blowfish(RC4-skipped body)).
+    /// The file XOR byte is applied to every section exactly as the reader expects.
+    fn build_archive(
+        dir: &Path,
+        tag: &str,
+        index_key: &[u8; 32],
+        data_key: &[u8; 32],
+        body_plain: &[u8],
+        script_skip: usize,
+        script_password: &str,
+    ) -> PathBuf {
+        let body = padded(body_plain);
+        let size = body.len() as u32;
+        let mut stored = body.clone();
+        let key = format!("{} {:08X} {}", NAME, size, script_password);
+        rc4_xor_skip(key.as_bytes(), script_skip, &mut stored);
+        Blowfish::new(data_key).encrypt(&mut stored);
+        apply_file_xor(&mut stored, XOR_KEY);
+        let mut index_size = 4 + NAME.len() + 1 + 24;
+        index_size += (8 - index_size % 8) % 8;
+        let offset = (PAZ_HEADER_LEN + index_size) as u32;
+        let mut index = Vec::with_capacity(index_size);
+        index.extend_from_slice(&1u32.to_le_bytes());
+        index.extend_from_slice(NAME.as_bytes());
+        index.push(0);
+        for field in [offset, 0u32, size, size, size, 0] {
+            index.extend_from_slice(&field.to_le_bytes());
+        }
+        index.resize(index_size, 0);
+        Blowfish::new(index_key).encrypt(&mut index);
+        apply_file_xor(&mut index, XOR_KEY);
+        let mut header = [0u8; PAZ_HEADER_LEN];
+        header[..PREFIX.len()].copy_from_slice(PREFIX.as_bytes());
+        header[32..36].copy_from_slice(&(index_size as u32).to_le_bytes());
+        apply_file_xor(&mut header, XOR_KEY);
+        let mut file = header.to_vec();
+        file.extend_from_slice(&index);
+        file.extend_from_slice(&stored);
+        let path = dir.join(format!("{tag}.paz"));
+        std::fs::write(&path, &file).unwrap();
+        path
+    }
+    #[test]
+    fn recorded_scheme_opens_and_restores_a_synthetic_script() {
+        let scheme = &crate::paz_schemes::SCHEMES[scheme_index("Natsuzora no Perseus")];
+        let keys = scheme.keys[0];
+        let plain = b"ReMinori synthetic .sc payload";
+        let size = padded(plain).len() as u32;
+        let resource = format!("{} {:08X} {}", NAME, size, scheme.passwords[0]);
+        let skip = (crc32(resource.as_bytes()) >> 12) as usize & 255;
+        let dir = temp_dir("known");
+        let path = build_archive(&dir, "future_main", &keys.0, &keys.1, plain, skip, scheme.passwords[0]);
+        {
+            let archive = PazArchive::open_auto(&path, 0, false)
+                .expect("the scheme index key should open the synthetic archive");
+            assert_eq!(archive.scheme_title(), "Natsuzora no Perseus");
+            assert_eq!(archive.prefix, PREFIX);
+            assert_eq!(archive.xor_key, XOR_KEY);
+            let entry = archive.find(NAME).cloned().expect("synthetic.sc entry");
+            let mut data = archive.read(NAME).expect("synthetic script body");
+            assert_eq!(data.len(), entry.size as usize);
+            archive.decode_resource(NAME, entry.size, ResourceKind::Script, &mut data);
+            assert_eq!(data, padded(plain));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn archive_no_recorded_key_decrypts_is_rejected_without_panicking() {
+        let foreign = [0x5a; 32];
+        let dir = temp_dir("unknown");
+        let path = build_archive(&dir, "future_main", &foreign, &foreign, b"synthetic body", 0, "unrecorded");
+        let result = PazArchive::open_auto(&path, 0, false);
+        assert!(result.is_err(), "an index no recorded key decrypts must be rejected");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn crc32_matches_the_standard_check_value() {
+        assert_eq!(crc32(b"123456789"), 0xcbf43926);
+        assert_eq!(crc32(b""), 0);
+    }
+    #[test]
+    fn rc4_skip_advances_the_keystream_by_the_skipped_bytes() {
+        let mut cipher = b"Plaintext".to_vec();
+        rc4_xor(b"Key", &mut cipher);
+        assert_eq!(cipher, [0xbb, 0xf3, 0x16, 0xe8, 0xd9, 0x40, 0xaf, 0x0a, 0xd3]);
+        let mut recovered = cipher.clone();
+        rc4_xor(b"Key", &mut recovered);
+        assert_eq!(recovered, b"Plaintext");
+        // Encrypting zeros yields the raw keystream, which the skip is compared against.
+        let mut oracle = [0u8; 16];
+        rc4_xor(b"Key", &mut oracle);
+        for skip in [0usize, 1, 3, 5, 7] {
+            let mut data = [0u8; 9];
+            rc4_xor_skip(b"Key", skip, &mut data);
+            assert_eq!(data[..], oracle[skip..skip + 9], "skip {skip} did not shift the keystream");
+        }
+    }
+}

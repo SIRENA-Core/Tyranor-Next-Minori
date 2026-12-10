@@ -1,4 +1,4 @@
-use eden_formats::{decode, Ani, PazArchive, ResourceKind};
+use eden_formats::{Ani, PazArchive, ResourceKind};
 use std::path::PathBuf;
 struct Common {
     slot: usize,
@@ -94,7 +94,7 @@ fn entry_bytes(
     let mut data = pz.read(name)?;
     if !raw {
         if let Some(kind) = ResourceKind::from_name(name) {
-            decode(name, size, kind, &mut data);
+            pz.decode_resource(name, size, kind, &mut data);
         }
     }
     Ok(data)
@@ -219,7 +219,7 @@ fn cmd_dump_scripts(c: &Common, out: Option<String>) -> anyhow::Result<()> {
     let mut ok = 0usize;
     for e in &pz.entries {
         let mut data = pz.read(&e.name)?;
-        decode(&e.name, e.size, ResourceKind::Script, &mut data);
+        pz.decode_resource(&e.name, e.size, ResourceKind::Script, &mut data);
         if !data.starts_with(b".") {
             eprintln!(
                 "  ?? {} 非脚本文本: {}", e.name, data.iter().take(8).map(| b |
