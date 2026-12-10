@@ -287,6 +287,7 @@ impl ApplicationHandler for App {
                 self.last = now;
                 e.render();
                 if let Some(error) = e.take_runtime_error() {
+                    self.active = false;
                     self.java.error(&error);
                 }
                 for req in e.drain_platform_requests() {
@@ -356,6 +357,7 @@ pub fn android_main(android: AndroidApp) {
         let root = java.field("gameDir")?;
         std::env::set_var("MINORI_SAVE_DIR", java.field("saveDir")?);
         std::env::set_var("MINORI_LANGUAGE", java.field("language")?);
+        std::env::set_var("MINORI_PROFILE", java.field("gameProfile")?);
         std::env::set_var("MINORI_FONT_FILE", java.field("fontPath")?);
         std::env::set_var("HOME", java.field("saveDir")?);
         std::env::set_var("VLC_DATA_PATH", "/system/usr/share");

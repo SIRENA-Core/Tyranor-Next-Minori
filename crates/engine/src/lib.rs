@@ -10,6 +10,7 @@ pub mod host;
 pub mod input;
 pub mod music;
 pub mod platform;
+pub mod profile;
 pub mod read_history;
 pub mod render;
 pub mod resource;

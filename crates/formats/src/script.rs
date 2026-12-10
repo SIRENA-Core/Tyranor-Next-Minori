@@ -748,7 +748,7 @@ fn parse_command(tag: &str, args_str: &str) -> Option<NodeKind> {
     let args: Vec<Arg> = if args_str.is_empty() {
         Vec::new()
     } else {
-        args_str.split(' ').map(Arg::parse).collect()
+        args_str.trim_end_matches([' ', '\t']).split(' ').map(Arg::parse).collect()
     };
     let word = |a: &Arg| match a {
         Arg::Word(w) => w.clone(),
@@ -1044,3 +1044,14 @@ fn parse_playse(se2: bool, args: Vec<Arg>) -> Option<PlaySe> {
     })
 }
 
+#[cfg(test)]
+mod optional_argument_tests {
+    use super::*;
+    #[test]
+    fn trailing_command_space_keeps_stage_and_wait_semantics() {
+        let ir = ScriptIr::parse(".stage * synthetic.png 7 0  \n.wait 50  ");
+        let NodeKind::Stage(stage) = &ir.nodes[0].kind else { panic!("stage"); };
+        assert_eq!(stage.x, Arg::Int(7)); assert_eq!(stage.y, Arg::Int(0));
+        assert!(matches!(ir.nodes[1].kind, NodeKind::Wait(_)));
+    }
+}

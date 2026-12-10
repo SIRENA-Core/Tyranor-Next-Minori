@@ -454,6 +454,7 @@ impl Firefly {
 pub const FIREFLY_IMAGES: [&str; 3] = ["FireflyS.png", "FireflyM.png", "FireflyL.png"];
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scene {
+    pub runtime_error: Option<String>,
     pub bg: Option<BgSlot>,
     pub prev_bg: Option<BgSlot>,
     pub tr: TrSpec,
@@ -472,6 +473,7 @@ pub struct Scene {
 impl Default for Scene {
     fn default() -> Self {
         Scene {
+            runtime_error: None,
             bg: None,
             prev_bg: None,
             tr: TrSpec {

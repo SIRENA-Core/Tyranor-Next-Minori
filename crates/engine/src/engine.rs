@@ -187,6 +187,8 @@ pub struct Engine {
     focused: bool,
     cursor: Option<(f32, f32)>,
     title_fade: u8,
+    entry_script: String,
+    runtime_error_reported: bool,
     frame_no: u64,
     next_auto: std::time::Duration,
     pub shots: Vec<(std::time::Duration, PathBuf)>,
@@ -225,6 +227,15 @@ pub struct Engine {
 }
 impl Engine {
     pub fn take_runtime_error(&mut self) -> Option<String> {
+        if let Some(message) = self.runtime_error() {
+            if !self.runtime_error_reported {
+                self.runtime_error_reported = true;
+                log::error!("{message}");
+                return Some(message);
+            }
+        } else {
+            self.runtime_error_reported = false;
+        }
         self.movie.borrow_mut().take_error()
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -246,7 +257,7 @@ impl Engine {
     ) -> anyhow::Result<Self> {
         let renderer = pollster::block_on(Renderer::new(window, phys_w, phys_h))?;
         let vfs = Rc::new(Vfs::open_with_override(vfs_root, override_root)?);
-        anyhow::ensure!(vfs.script("a001.sc").is_some(), "无法读取入口脚本 a001.sc，请检查游戏版本与资源完整性");
+        anyhow::ensure!(vfs.script(&vfs.profile().entry_script).is_some(), "无法读取入口脚本 {}，请检查游戏版本与资源完整性", vfs.profile().entry_script);
         let audio: Rc<RefCell<dyn AudioBackend>> = match CpalAudio::new(
             Rc::clone(&vfs),
         ) {
@@ -313,6 +324,7 @@ impl Engine {
             read_history,
             mut progress,
         } = services;
+        let entry_script = native_vfs.as_ref().map(|v| v.profile().entry_script.clone()).unwrap_or_else(|| "a001.sc".into());
         let scene = Rc::new(RefCell::new(Scene::default()));
         let host = EngineHost::with_read_history(
             Rc::clone(&resources),
@@ -326,8 +338,8 @@ impl Engine {
         progress.entry("EYE_SEQ_DEFAULT".into()).or_insert_with(|| "3".into());
         let mut vm = Vm::new(
             host,
-            "a001.sc",
-            resources.script("a001.sc").map(|ir| (*ir).clone()).unwrap_or_default(),
+            &entry_script,
+            resources.script(&entry_script).map(|ir| (*ir).clone()).unwrap_or_default(),
         );
         vm.seed_globals(&progress);
         let atlas = font.load()?;
@@ -367,6 +379,8 @@ impl Engine {
             focused: true,
             cursor: None,
             title_fade: 0,
+            entry_script,
+            runtime_error_reported: false,
             frame_no: 0,
             next_auto: std::time::Duration::ZERO,
             shots: Vec::new(),
@@ -469,7 +483,16 @@ impl Engine {
             self.tick();
         }
     }
+    pub fn runtime_error(&self) -> Option<String> {
+        self.scene.borrow().runtime_error.clone().map(|message| {
+            self.vm.as_ref().map_or(message.clone(), |vm| format!("{message}\n{}:{}", vm.script_name(), vm.pc()))
+        })
+    }
     fn tick(&mut self) {
+        if self.scene.borrow().runtime_error.is_some() {
+            self.audio.borrow_mut().stop_all();
+            return;
+        }
         self.resources.pump();
         self.audio.borrow_mut().tick();
         if self.resource_barrier_pending() {
@@ -568,7 +591,12 @@ impl Engine {
                     log::warn!("单 tick 步数超限（疑似死循环脚本）");
                     break;
                 }
-                match vm.step() {
+                let step = vm.step();
+                if self.scene.borrow().runtime_error.is_some() {
+                    self.audio.borrow_mut().stop_all();
+                    return;
+                }
+                match step {
                     Step::Continue | Step::Jumped | Step::Chain { .. } => chained = true,
                     Step::Ended => {
                         ended = true;
@@ -610,7 +638,7 @@ impl Engine {
                     self.phase = Phase::Memories { hover: None };
                     *self.scene.borrow_mut() = Scene::default();
                     self.game_menu = Default::default();
-                    self.restart_vm("a001.sc");
+                    self.restart_vm(&self.entry_script.clone());
                 } else {
                     log::info!("脚本终止 → 回标题（exitFromEvent={efe}）");
                     self.to_title();
@@ -899,7 +927,7 @@ impl Engine {
             hover: None,
         };
         *self.scene.borrow_mut() = Scene::default();
-        self.restart_vm("a001.sc");
+        self.restart_vm(&self.entry_script.clone());
     }
     fn memories_activate(&mut self, item: usize) {
         self.menu_press = None;
@@ -966,7 +994,7 @@ impl Engine {
         self.auto_ticks = 0;
         self.restart_vm("test.sc");
         if self.vm.is_none() {
-            self.restart_vm("a001.sc");
+            self.restart_vm(&self.entry_script.clone());
         }
     }
     fn title_item_enabled(&self, item: usize) -> bool {
@@ -2819,6 +2847,17 @@ impl Engine {
                             ],
                             color: [alpha, alpha, alpha, alpha],
                         });
+                }
+                if self.native_vfs.as_ref().is_some_and(|v| !v.profile().eden_ui) {
+                    sprites.push(SpriteDraw { image: "~host-panel".into(), rect: [800.0, 0.0, 224.0, 640.0], uv: [0.0, 0.0, 1.0, 1.0], color: [1.0; 4] });
+                    for (index, label) in [(0, "开始游戏"), (1, "读取存档"), (2, "设置"), (3, "鉴赏"), (5, "退出")] {
+                        let r = TITLE_HIT[index];
+                        let enabled = title_item_enabled(&self.progress, index);
+                        let color = if !enabled { [0.4, 0.4, 0.4, 1.0] } else if item == Some(index) { [0.5, 0.8, 1.0, 1.0] } else { [1.0; 4] };
+                        let text = layout_ex(&mut self.atlas, vp, label,
+                            &TextBox { ox: 0.0, oy: 0.0, rect: r }, 20.0, 0.0, color, false, 0, None);
+                        glyphs.extend(text.quads);
+                    }
                 }
             }
             Phase::SaveLoad(menu) => {

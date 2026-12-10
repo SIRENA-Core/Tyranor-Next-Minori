@@ -312,6 +312,7 @@ fn ani_cost(key: &str, ani: &Ani) -> usize {
 
 pub struct Vfs {
     root: PathBuf,
+    profile: crate::profile::GameProfile,
     override_mount: Option<OverrideMount>,
     xor_key: u8,
     archives: RefCell<HashMap<&'static str, Option<Rc<PazArchive>>>>,
@@ -335,6 +336,10 @@ impl Vfs {
         }
         let script_archive = PazArchive::open_auto(&root.join("scr.paz"), 0, false)?;
         log::info!("Minori PAZ prefix={:?}, scheme={}", script_archive.prefix, script_archive.scheme_title());
+        let scripts: Vec<String> = script_archive.entries.iter().filter(|e| e.name.to_ascii_lowercase().ends_with(".sc")).map(|e| e.name.clone()).collect();
+        let requested = std::env::var("MINORI_PROFILE").unwrap_or_else(|_| "auto".into());
+        let profile = crate::profile::GameProfile::infer(&script_archive.prefix, &requested, &scripts)?;
+        log::info!("Minori profile={}, entry={}, canvas={:?}", profile.id, profile.entry_script, profile.canvas);
         let language = std::env::var("MINORI_LANGUAGE").unwrap_or_else(|_| "auto".into());
         anyhow::ensure!(matches!(language.as_str(), "auto" | "ja" | "zh-CN"), "不支持的语言：{language}");
         let chinese = language != "ja" && root.join("scr_cn.paz").is_file();
@@ -353,6 +358,7 @@ impl Vfs {
         };
         Ok(Vfs {
             root,
+            profile,
             override_mount,
             xor_key: 0xAA,
             archives: RefCell::new(HashMap::from([("scr", Some(Rc::new(script_archive)))])),
@@ -363,6 +369,10 @@ impl Vfs {
             anis: RefCell::new(ByteLru::new(ANI_CACHE_BUDGET)),
         })
     }
+    pub fn script_names(&self) -> Vec<String> {
+        self.archive("scr").map(|arc| arc.entries.iter().filter(|e| e.name.to_ascii_lowercase().ends_with(".sc")).map(|e| e.name.clone()).collect()).unwrap_or_default()
+    }
+    pub fn profile(&self) -> &crate::profile::GameProfile { &self.profile }
     pub fn has_override(&self) -> bool {
         self.override_mount.is_some()
     }
@@ -489,11 +499,21 @@ impl Vfs {
         if let Some(Some(hit)) = self.scripts.borrow().get(&key) {
             return Some(Rc::clone(hit));
         }
-        let ir = if let Some(bytes) = self.read_override("scr", &key) {
+        let ir = self.script_raw(&key).and_then(|ir| {
+            eden_formats::script_include::expand_includes(&key, ir, |target| {
+                self.script_raw(target).ok_or_else(|| anyhow::anyhow!("Minori #include target missing or unreadable: {target}"))
+            }).map(Rc::new).map_err(|error| log::error!("Minori script {key}: {error}")).ok()
+        });
+        self.scripts.borrow_mut().insert(key, ir.clone());
+        ir
+    }
+    fn script_raw(&self, name: &str) -> Option<ScriptIr> {
+        let key = canonical_resource_name(name)?;
+        if let Some(bytes) = self.read_override("scr", &key) {
             match String::from_utf8(bytes) {
                 Ok(text) => {
                     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-                    Some(Rc::new(ScriptIr::parse(text)))
+                    Some(ScriptIr::parse(text))
                 }
                 Err(error) => {
                     log::error!("override 脚本不是 UTF-8 {key}: {error}");
@@ -502,14 +522,15 @@ impl Vfs {
             }
         } else {
             self.read_entry("scr", &key)
-                .map(|bytes| Rc::new(if self.translation_archive("scr").is_some_and(|archive| archive.find(&key).is_some()) {
+                .map(|bytes| if self.translation_archive("scr").is_some_and(|archive| archive.find(&key).is_some()) {
                     ScriptIr::parse_chinese_bytes(&bytes)
-                } else { ScriptIr::parse_bytes(&bytes) }))
-        };
-        self.scripts.borrow_mut().insert(key, ir.clone());
-        ir
+                } else { ScriptIr::parse_bytes(&bytes) })
+        }
     }
     pub fn image(&self, name: &str) -> Option<Rc<Image>> {
+        if name.eq_ignore_ascii_case("~host-panel") {
+            return Some(Rc::new(Image { w: 1, h: 1, logical_w: 1.0, logical_h: 1.0, rgba: vec![16, 20, 30, 255] }));
+        }
         let direct_path = Path::new(name);
         let direct_file = direct_path.is_file();
         let canonical = if name.starts_with("~anif:") {

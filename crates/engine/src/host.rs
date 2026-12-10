@@ -265,14 +265,20 @@ impl Host for EngineHost {
     }
     fn load_script(&mut self, name: &str) -> Option<eden_formats::ScriptIr> {
         let key = name.to_ascii_lowercase();
-        self.resources
-            .script(&key)
-            .map(|ir| eden_formats::ScriptIr {
-                nodes: ir.nodes.clone(),
-            })
+        let script = self.resources.script(&key).map(|ir| eden_formats::ScriptIr {
+            nodes: ir.nodes.clone(),
+        });
+        if script.is_none() {
+            let error = format!("Minori 无法加载脚本 {name}：缺少资源、解码失败或 include 不完整。");
+            log::error!("{error}");
+            self.scene.borrow_mut().runtime_error.get_or_insert(error);
+        }
+        script
     }
     fn unknown(&mut self, raw: &Raw) {
-        log::warn!("未知命令跳过: {}", raw.text);
+        let message = format!("Minori 未实现脚本指令：{}。已暂停推进，请提供日志以补充该指令支持。", raw.tag);
+        log::error!("{message}");
+        self.scene.borrow_mut().runtime_error.get_or_insert(message);
     }
 }
 fn arg_i(a: &Arg) -> i64 {
@@ -280,4 +286,38 @@ fn arg_i(a: &Arg) -> i64 {
 }
 fn positive_ticks(n: i64) -> FadeTicks {
     (n >= 1).then_some(n)
+}
+#[cfg(test)]
+mod unsupported_script_tests {
+    use super::*;
+    use crate::resource::{ResourceGroup, ResourceState};
+    struct EmptyResources;
+    impl ResourceStore for EmptyResources {
+        fn request_bytes(&self, _: ResourceGroup, _: &str) -> ResourceState<Rc<[u8]>> { ResourceState::Missing }
+        fn request_image(&self, _: &str) -> ResourceState<Rc<crate::vfs::Image>> { ResourceState::Missing }
+        fn script(&self, _: &str) -> Option<Rc<eden_formats::ScriptIr>> { None }
+        fn pump(&self) {}
+    }
+    fn host(scene: Rc<RefCell<Scene>>) -> EngineHost {
+        EngineHost::new(Rc::new(EmptyResources), scene,
+            Rc::new(RefCell::new(crate::audio::NullAudio::default())),
+            Rc::new(RefCell::new(CgSeen::default())),
+            Rc::new(RefCell::new(Settings::default())))
+    }
+    #[test]
+    fn an_unknown_game_instruction_reports_a_fault_without_panicking() {
+        let scene = Rc::new(RefCell::new(Scene::default()));
+        let mut vm = eden_vm::Vm::new(host(scene.clone()), "synthetic.sc",
+            eden_formats::ScriptIr::parse(".future_command 1\n.end"));
+        vm.step();
+        assert!(scene.borrow().runtime_error.as_deref().unwrap().contains("future_command"));
+    }
+    #[test]
+    fn missing_chain_target_is_a_visible_fault() {
+        let scene = Rc::new(RefCell::new(Scene::default()));
+        let mut vm = eden_vm::Vm::new(host(scene.clone()), "synthetic.sc",
+            eden_formats::ScriptIr::parse(".chain absent.sc"));
+        vm.step();
+        assert!(scene.borrow().runtime_error.as_deref().unwrap().contains("absent.sc"));
+    }
 }

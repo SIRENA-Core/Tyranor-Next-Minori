@@ -35,3 +35,13 @@ MuMu 模拟器，Android 15，x86_64。最终使用实例 0；最初曾在实例
 - 游戏目录识别、宿主安装检测与更新尚未接入 TYN 主 App，见 [启动契约](tyn-integration.md)。
 
 建议后续先做主 App 的协议接入与回归，再补结尾视频、完整通关和 ARM64 图形/音频驱动覆盖。禁止以开发 APK 替代正式签名发布流程。
+
+## 通用 PAZ 第二阶段检查点
+
+- 本地 workspace 单测 35 项通过，纯 Java PROFILE 合成检查 39 项通过；Windows、WASM、双 ABI 原生库和 debug / 未签名 release APK 构建通过。
+- MuMu Android 15 / x86_64：versionCode 2 省略 PROFILE 拉起 eden，解析为 eden / A001.sc；原 GAME_KEY 和原存档目录保持不变，可读取既有测试槽位。此项只验证新契约回归，不重复声称其余旧流程已重新验收。
+- 同一实例以 PROFILE 缺省、LANGUAGE=auto 拉起夏空：识别 perseus / test.sc，进入宿主通用标题、新游戏与日文开场文字。遇 K01.sc 第 23 行 playSE3 时显示未实现指令对话框、停止推进，点击返回按钮正常退出。此为缺口定位与错误处理通过，**不是夏空可玩验收通过**。
+- 夏空原版全 CG system.dat 静态解码成功，沿用 minori Blowfish + zlib TSV，包含 REN_CLEAR / SUI_CLEAR / AYAME_CLEAR / TOHKA_CLEAR / OP_CLEAR 等键；没有据此宣称存档槽位格式互通或鉴赏已可用。
+- 尚未完成：多图层和角色动画、第三路音效、选项、鉴赏、尺寸/坐标适配、中文版及两作剩余必要 UI 测试。当前故事视口仍需摆脱固定 1024×640，已观察到夏空背景位置偏移/裁切。
+
+新契约见 tyn-integration.md；已收录密钥与未实测范围见 paz-compatibility.md。日志、截图和原进度备份保存在工作区外的本地证据目录，未提交游戏数据。

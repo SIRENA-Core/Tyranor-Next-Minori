@@ -1,6 +1,6 @@
 # PAZ 通用适配开发检查点
 
-本页记录档案层能力，不表示对应游戏已可玩。启动契约与 UI 通用化仍在后续阶段；目前发布契约仍以 tyn-integration.md 为准。
+本页记录档案层能力，不表示对应游戏已可玩。通用启动契约见 tyn-integration.md；UI、图层、动画播放和部分脚本语义仍在后续阶段。
 
 ## 来源
 
@@ -22,7 +22,7 @@
 ## 覆盖范围
 
 - 实测可玩：eden*，既有 MuMu 验收范围见 development-status.md；本阶段未重做设备测试。
-- 已验证数据层：夏空的英仙座（Natsuzora no Perseus），PAZ v2，前缀 `perseus`，XOR 0x87，89 个脚本可解密；最后一卷 bg.pazJ 的 PNG 抽样解码为 1280×720（没有执行完整背景校验）；尚未验证运行。入口 `k01.sc`（test.sc 链接到该脚本），视频脚本指定 1280×720，路线片尾为不同视频。
+- 已验证数据层：夏空的英仙座（Natsuzora no Perseus），PAZ v2，前缀 `perseus`，XOR 0x87，89 个脚本可解密；最后一卷 bg.pazJ 的 PNG 抽样解码为 1280×720（没有执行完整背景校验）；已在 MuMu 进入通用标题与日文开场，但 playSE3 暂未实现，不能继续至完整可玩。入口 `k01.sc`（test.sc 链接到该脚本），视频脚本指定 1280×720，路线片尾为不同视频。
 - 已收录但未实测：下表全部方案除上述两款的数据层外，没有本机实物验证。收录密钥不代表已支持其指令、界面或存档。
 
 | 作品/版本标识 | PAZ 版本 | 运行状态 |
@@ -47,11 +47,17 @@
 | Sono Hi no Kemono ni wa | 2 | 档案密钥已收录，未实测 |
 | eden* PLUS+MOSAIC | 1 | 档案密钥已收录，未实测 |
 
+## 第二阶段数据层验证
+
+- SQZ1 格式参考 GARbro `ArcFormats/Musica/ArcSQZ.cs`：索引解析、按帧 zlib 解码、BGRA→RGBA；单帧 64 MiB 上限，不预展开全动画。
+- 夏空实际抽样 `st_ayame_ani01_morning_fg.sqz`：1280×760、24 帧；第 0 与 23 帧均解出 3,891,200 RGBA 字节。仅解码验证，尚未接通动画播放和角色图层。
+- `minori-probe` 为本地只读诊断工具，输出入口、语法统计及可选 SQZ 首末帧检查，不输出正文或导出资源。
+
 ## 尚待完成
 
-- 通用启动契约（默认 auto、有效 profile 派生 GAME_KEY，并保持 eden 键不变）。
+- 通用启动契约已接线：默认 auto、有效 profile 派生 GAME_KEY、保持 eden 键不变；合成测试已验证，MuMu 已验证两作自动识别与 eden 旧存档键保留。
 - 从数据推断入口、逻辑尺寸、标题/菜单/鉴赏资源；目前 engine 仍含 eden 布局与 CG 表，不能把新作直接套用。
-- 夏空脚本解析调查：2527 处 `.stage`、290 处 `.char`、54 处 `.playSE3`、28 处 `#include`、5 处 `.scrollXF`、4 处 `.effect2`、2 处 `.select`、1 处 `.wait` 当前落为 Raw；须核实语法与语义并补实现。不能忽略这些命令后声称可玩。
+- 夏空初始语法调查：2527 处 `.stage`、290 处 `.char`、54 处 `.playSE3`、28 处 `#include`、5 处 `.scrollXF`、4 处 `.effect2`、2 处 `.select`、1 处 `.wait` 落为 Raw。已补尾部空白处理和 include 展开：89 个脚本带 include 解析通过（重编号用于本宿主自己的存档，不承诺原版行号互通）。当前剩余：2470 处多图层 `.stage`、290 `.char`、54 `.playSE3`、5 `.scrollXF`、4 `.effect2`、2 `.select`。须补通用语义，不能略过这些指令后声称可玩。
 - 夏空汉化 `.mys` 尚未识别格式，当前不支持直接读取；LANGUAGE=zh-CN 不能声称可玩。只静态检查补丁，不运行 Windows exe。
 - 夏空的原始 system.dat 与存档格式对照，及两款实物的补充 UI/视频/分支/生命周期验收。
 

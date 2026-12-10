@@ -2,7 +2,7 @@
 
 这是开发检查点，任务尚未正式发布。
 
-通用 PAZ 适配正在 `dev/perseus` 分阶段进行：档案层来源、版本差异和未完成范围见 [PAZ 兼容检查点](paz-compatibility.md)。该阶段不表示夏空或其它新作品已经可玩。
+通用 PAZ 适配正在 `dev/perseus` 分阶段进行：档案层来源、版本差异和未完成范围见 [PAZ 兼容检查点](paz-compatibility.md)。已补通用启动身份、入口和失败提示；MuMu 可进入夏空标题和日文开场，但在首个 playSE3 缺口处暂停，尚不可玩。详情见 validation.md。
 
 已完成编译：Windows `eden` 与工具、WASM、Android `arm64-v8a` / `x86_64` 原生库、debug APK、未签名 release APK。完整 workspace `cargo test` 通过（含存档、音频采样率、混合编码、视频流读取、字体栅格化与 VFS 字节预算 LRU 测试）。
 

@@ -8,7 +8,9 @@ mod paz_schemes;
 pub mod resource;
 pub mod save;
 pub mod script;
+pub mod script_include;
 pub mod system_dat;
+pub mod sqz;
 pub use ani::{Ani, AniFrame};
 pub use paz::{
     FileRangeSource, PazArchive, PazEntry, PazError, PazHeader, PazIndex, PAZ_HEADER_LEN,
