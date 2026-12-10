@@ -18,6 +18,10 @@
 - 其它未实测 Minori 作品的运行时兼容（详见 `paz-compatibility.md`）。
 - 正式签名密钥与 Release 发布（本阶段不授权）。
 
+## 屏上快捷栏（`dev/quickbar`）
+
+剧情画面新增可收起的通用快捷栏（快进、自动、隐藏文本框、回看、快速存读档、存读档、设置、返回标题），中日文随加载数据切换，返回键菜单可整条关闭；行为与代码位置见 [快捷栏](quickbar.md)，实测范围见 [验收记录](validation.md)。加入快捷栏后完整 workspace `cargo test` 为 76 项全部通过。
+
 ## 资源调查
 
 - 原版 `scr.paz` 的 25 个脚本全部通过 `eden-paz verify`。

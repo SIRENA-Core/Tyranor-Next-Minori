@@ -76,6 +76,8 @@ fn probe_writable(dir: &Path) -> bool {
         Err(_) => false,
     }
 }
+mod host_actions;
+pub use host_actions::QuickStatus;
 const TITLE_MENU: &[(&str, bool)] = &[
     ("NewGame", true),
     ("LoadGame", true),
@@ -230,6 +232,7 @@ pub struct Engine {
     pending_save_comment: Option<(RequestId, usize)>,
     game_menu: crate::gamemenu::GameMenu,
     adv_mode: u8,
+    skip_stopped_unread: bool,
     auto_ticks: u32,
     notify: Option<(String, u32)>,
     audio: Rc<RefCell<dyn crate::audio::AudioBackend>>,
@@ -435,6 +438,7 @@ impl Engine {
             pending_save_comment: None,
             game_menu: Default::default(),
             adv_mode: 0,
+            skip_stopped_unread: false,
             auto_ticks: 0,
             notify: None,
             audio,
@@ -690,6 +694,7 @@ impl Engine {
                     .as_ref()
                     .is_some_and(|message| !message.is_read)
             {
+                self.skip_stopped_unread = true;
                 self.adv_mode = 0;
                 self.auto_ticks = 0;
             }

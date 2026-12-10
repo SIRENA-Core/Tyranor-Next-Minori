@@ -197,7 +197,24 @@ pub struct MaskTransitionDraw {
     pub rect: [f32; 4],
     pub progress: f32,
 }
+/// 宿主控件位图（预乘 alpha 的 RGBA8）。`id` 相同视为内容相同。
+pub struct OverlayBitmap {
+    pub id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+/// 画在游戏画面之上的一层，`rect` 是物理像素 x/y/w/h，可落在黑边里。
+#[derive(Clone)]
+pub struct OverlayLayer {
+    pub bitmap: Arc<OverlayBitmap>,
+    pub rect: [f32; 4],
+    pub alpha: f32,
+}
 pub struct Renderer {
+    overlay: Vec<OverlayLayer>,
+    overlay_textures: HashMap<u64, wgpu::BindGroup>,
+    overlay_vertex_buffer: Option<wgpu::Buffer>,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     surface: Option<wgpu::Surface<'static>>,
@@ -557,6 +574,9 @@ impl Renderer {
             );
         let progress_view = progress_tex.create_view(&Default::default());
         Ok(Renderer {
+            overlay: Vec::new(),
+            overlay_textures: HashMap::new(),
+            overlay_vertex_buffer: None,
             device,
             queue,
             surface: Some(surface),
@@ -1268,8 +1288,125 @@ impl Renderer {
         };
         let view = frame.texture.create_view(&Default::default());
         self.submit_to(vp, draw, mask_tr, atlas, resources, &view);
+        self.submit_overlay(&view);
         frame.present();
         Ok(())
+    }
+    pub fn set_overlay(&mut self, layers: Vec<OverlayLayer>) {
+        self.overlay = layers;
+    }
+    /// 只画到屏幕表面：缩略图和离屏截图不带控件。
+    fn submit_overlay(&mut self, view: &wgpu::TextureView) {
+        self.overlay_textures
+            .retain(|id, _| self.overlay.iter().any(|layer| layer.bitmap.id == *id));
+        if self.overlay.is_empty() {
+            return;
+        }
+        let (w, h) = (self.config.width, self.config.height);
+        let surface = Viewport::with_logical(w, h, w as f32, h as f32);
+        let mut verts: Vec<Vertex> = Vec::with_capacity(self.overlay.len() * 6);
+        for layer in &self.overlay {
+            let a = layer.alpha.clamp(0.0, 1.0);
+            verts.extend_from_slice(&Self::quad_verts(
+                &surface,
+                layer.rect,
+                [0.0, 0.0, 1.0, 1.0],
+                [a; 4],
+            ));
+            let bitmap = &layer.bitmap;
+            if self.overlay_textures.contains_key(&bitmap.id) {
+                continue;
+            }
+            let size = wgpu::Extent3d {
+                width: bitmap.width,
+                height: bitmap.height,
+                depth_or_array_layers: 1,
+            };
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("overlay"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &bitmap.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bitmap.width * 4),
+                    rows_per_image: Some(bitmap.height),
+                },
+                size,
+            );
+            let view = texture.create_view(&Default::default());
+            let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("overlay-bind"),
+                layout: &self.tex_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                ],
+            });
+            self.overlay_textures.insert(bitmap.id, bind);
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(&verts);
+        let buffer = self
+            .overlay_vertex_buffer
+            .take()
+            .filter(|b| b.size() >= bytes.len() as u64)
+            .unwrap_or_else(|| {
+                self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("overlay-verts"),
+                    size: bytes.len() as u64 * 2,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            });
+        self.queue.write_buffer(&buffer, 0, bytes);
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("overlay"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.sprite_pipe);
+            pass.set_vertex_buffer(0, buffer.slice(..));
+            for (index, layer) in self.overlay.iter().enumerate() {
+                if let Some(bind) = self.overlay_textures.get(&layer.bitmap.id) {
+                    pass.set_bind_group(0, bind, &[]);
+                    let start = index as u32 * 6;
+                    pass.draw(start..start + 6, 0..1);
+                }
+            }
+        }
+        self.queue.submit([encoder.finish()]);
+        self.overlay_vertex_buffer = Some(buffer);
     }
     pub fn render_clear(&mut self, rgba: [f64; 4]) -> anyhow::Result<()> {
         let Some(surface) = self.surface.as_ref() else { return Ok(()); };
