@@ -12,6 +12,8 @@ pub struct Image {
     pub h: u32,
     pub logical_w: f32,
     pub logical_h: f32,
+    /// Optional PNG `tEXt` crop margins `[ol, or, ot, ob]` used by Musica stand images.
+    pub offsets: [i32; 4],
     pub rgba: Vec<u8>,
 }
 impl Image {
@@ -369,7 +371,7 @@ impl Vfs {
         } else {
             None
         };
-        Ok(Vfs {
+        let mut vfs = Vfs {
             root,
             profile,
             override_mount,
@@ -382,7 +384,18 @@ impl Vfs {
             scripts: RefCell::new(HashMap::new()),
             images: RefCell::new(ByteLru::new(IMAGE_CACHE_BUDGET)),
             anis: RefCell::new(ByteLru::new(ANI_CACHE_BUDGET)),
-        })
+        };
+        if let Some(title) = vfs.image("topMenu0.png") {
+            if (640..=3840).contains(&title.w) && (480..=2160).contains(&title.h) {
+                vfs.profile.canvas = [title.w, title.h];
+            }
+        }
+        Ok(vfs)
+    }
+    pub fn entry_names(&self, group: &'static str) -> Vec<String> {
+        self.archive(group)
+            .map(|arc| arc.entries.iter().map(|e| e.name.clone()).collect())
+            .unwrap_or_default()
     }
     pub fn script_names(&self) -> Vec<String> {
         self.archive("scr").map(|arc| arc.entries.iter().filter(|e| e.name.to_ascii_lowercase().ends_with(".sc")).map(|e| e.name.clone()).collect()).unwrap_or_default()
@@ -560,7 +573,13 @@ impl Vfs {
     }
     pub fn image(&self, name: &str) -> Option<Rc<Image>> {
         if name.eq_ignore_ascii_case("~host-panel") {
-            return Some(Rc::new(Image { w: 1, h: 1, logical_w: 1.0, logical_h: 1.0, rgba: vec![16, 20, 30, 255] }));
+            return Some(Rc::new(Image { w: 1, h: 1, logical_w: 1.0, logical_h: 1.0, offsets: [0; 4], rgba: vec![16, 20, 30, 220] }));
+        }
+        if name.eq_ignore_ascii_case("~select-bg") {
+            return Some(Rc::new(Image { w: 1, h: 1, logical_w: 1.0, logical_h: 1.0, offsets: [0; 4], rgba: vec![20, 32, 56, 210] }));
+        }
+        if name.eq_ignore_ascii_case("~select-hover") {
+            return Some(Rc::new(Image { w: 1, h: 1, logical_w: 1.0, logical_h: 1.0, offsets: [0; 4], rgba: vec![56, 108, 180, 235] }));
         }
         let direct_path = Path::new(name);
         let direct_file = direct_path.is_file();
@@ -630,6 +649,31 @@ impl Vfs {
                     break;
                 }
             }
+            if img.is_none() {
+                let sqz_key = resource_key
+                    .strip_suffix(".png")
+                    .map(|stem| format!("{stem}.sqz"))
+                    .unwrap_or_else(|| resource_key.to_string());
+                if sqz_key.ends_with(".sqz") {
+                    for group in ["st", "bg", "sys"] {
+                        if let Some(bytes) = self.read_entry(group, &sqz_key) {
+                            if let Ok(sqz) = eden_formats::sqz::Sqz::parse(bytes) {
+                                if let Ok(rgba) = sqz.decode_frame(0) {
+                                    img = Some(Rc::new(Image {
+                                        w: sqz.width,
+                                        h: sqz.height,
+                                        logical_w: sqz.width as f32,
+                                        logical_h: sqz.height as f32,
+                                        offsets: [0; 4],
+                                        rgba,
+                                    }));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         if img.is_none() && direct_file {
             img = std::fs::read(name)
@@ -663,6 +707,7 @@ impl Vfs {
         }
         let ani = self
             .read_resource("bg", &ani_key)
+            .or_else(|| self.read_resource("st", &ani_key))
             .and_then(|b| {
                 Ani::parse(&b)
                     .map_err(|e| {
@@ -724,6 +769,7 @@ impl Vfs {
                 h: f.h as u32,
                 logical_w: f.w as f32 / density_x.max(1e-6),
                 logical_h: f.h as f32 / density_y.max(1e-6),
+                offsets: [0; 4],
                 rgba: f.rgba.clone(),
             });
             let cost = image_cost(&key, &img);
@@ -758,6 +804,19 @@ pub fn decode_png(bytes: &[u8]) -> anyhow::Result<Image> {
     let mut decoder = png::Decoder::new(bytes);
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder.read_info()?;
+    let mut offsets = [0i32; 4];
+    for chunk in &reader.info().uncompressed_latin1_text {
+        let idx = match chunk.keyword.as_str() {
+            "ol" => 0,
+            "or" => 1,
+            "ot" => 2,
+            "ob" => 3,
+            _ => continue,
+        };
+        if let Ok(v) = chunk.text.trim().parse::<i32>() {
+            offsets[idx] = v;
+        }
+    }
     let mut buf = vec![0u8; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf)?;
     let (w, h) = (info.width, info.height);
@@ -794,6 +853,7 @@ pub fn decode_png(bytes: &[u8]) -> anyhow::Result<Image> {
         h,
         logical_w: w as f32,
         logical_h: h as f32,
+        offsets,
         rgba,
     })
 }

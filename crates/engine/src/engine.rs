@@ -3,7 +3,7 @@ use crate::audio::cpal_backend::CpalAudio;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::audio::NullAudio;
 use crate::audio::{parse_vol_pan, AudioBackend, AuxChannel};
-use crate::backlog::{BacklogView, GAUGE_RECT};
+use crate::backlog::{gauge_rect_for, BacklogView};
 use crate::cgmode::{CgGallery, CgSeen, CgViewer};
 use crate::font::GlyphAtlas;
 use crate::host::EngineHost;
@@ -18,11 +18,12 @@ use crate::render::gpu::{
 };
 use crate::render::text::{
     layout_ex, speaker_display_for_panel, GlyphQuad, TextBox, MSG_BOX_BAR, MSG_BOX_FULL,
-    MSG_BOX_FULL2, MSG_BOX_PANEL1, NAME_BOX_BAR, NAME_BOX_FULL, NAME_BOX_PANEL1,
+    MSG_BOX_FULL2, MSG_BOX_HD, MSG_BOX_HD_FULL, MSG_BOX_PANEL1, NAME_BOX_BAR, NAME_BOX_FULL,
+    NAME_BOX_HD, NAME_BOX_HD_FULL, NAME_BOX_PANEL1,
 };
 use crate::render::Viewport;
 use crate::resource::ResourceStore;
-use crate::saveload::{SaveLoadMenu, SLOT_RECTS};
+use crate::saveload::SaveLoadMenu;
 use crate::scene::Scene;
 use crate::settings::Settings;
 use crate::storage::StorageBackend;
@@ -91,6 +92,14 @@ const TITLE_HIT: [[f32; 4]; 6] = [
     [850.0, 214.0, 1024.0, 243.0],
     [850.0, 243.0, 1024.0, 271.0],
 ];
+const TITLE_HIT_HD: [[f32; 4]; 6] = [
+    [1040.0, 22.0, 1268.0, 72.0],
+    [1040.0, 72.0, 1268.0, 122.0],
+    [1040.0, 122.0, 1268.0, 170.0],
+    [1040.0, 170.0, 1268.0, 218.0],
+    [0.0, 0.0, 0.0, 0.0],
+    [1040.0, 218.0, 1268.0, 270.0],
+];
 fn title_bg_index(has_progress: bool, has_op_seen: bool) -> u8 {
     if has_progress { 2 } else if has_op_seen { 1 } else { 0 }
 }
@@ -107,6 +116,13 @@ const MEMORIES_HIT: [[f32; 4]; 5] = [
     [640.0, 242.0, 1024.0, 322.0],
     [640.0, 322.0, 1024.0, 400.0],
     [804.0, 562.0, 988.0, 628.0],
+];
+const MEMORIES_HIT_HD: [[f32; 4]; 5] = [
+    [175.0, 108.0, 410.0, 158.0], // Snaps
+    [175.0, 298.0, 410.0, 348.0], // Movie
+    [175.0, 234.0, 410.0, 286.0], // Music
+    [175.0, 172.0, 410.0, 222.0], // Scene / Flashbacks
+    [408.0, 356.0, 508.0, 418.0], // Return
 ];
 #[derive(Debug, Clone, Copy)]
 enum Action {
@@ -188,6 +204,11 @@ pub struct Engine {
     cursor: Option<(f32, f32)>,
     title_fade: u8,
     entry_script: String,
+    logical_w: f32,
+    logical_h: f32,
+    eden_ui: bool,
+    select_hover: Option<usize>,
+    select_press: Option<usize>,
     runtime_error_reported: bool,
     frame_no: u64,
     next_auto: std::time::Duration,
@@ -324,7 +345,15 @@ impl Engine {
             read_history,
             mut progress,
         } = services;
-        let entry_script = native_vfs.as_ref().map(|v| v.profile().entry_script.clone()).unwrap_or_else(|| "a001.sc".into());
+        let (entry_script, logical_w, logical_h, eden_ui) = match native_vfs.as_ref() {
+            Some(v) => (
+                v.profile().entry_script.clone(),
+                v.profile().canvas[0].max(320) as f32,
+                v.profile().canvas[1].max(240) as f32,
+                v.profile().eden_ui,
+            ),
+            None => ("a001.sc".into(), 1024.0, 640.0, true),
+        };
         let scene = Rc::new(RefCell::new(Scene::default()));
         let host = EngineHost::with_read_history(
             Rc::clone(&resources),
@@ -380,6 +409,11 @@ impl Engine {
             cursor: None,
             title_fade: 0,
             entry_script,
+            logical_w,
+            logical_h,
+            eden_ui,
+            select_hover: None,
+            select_press: None,
             runtime_error_reported: false,
             frame_no: 0,
             next_auto: std::time::Duration::ZERO,
@@ -464,11 +498,53 @@ impl Engine {
             .write(&Self::persistent_key(path)?, bytes)
             .map_err(anyhow::Error::msg)
     }
-    pub fn mouse_move(&mut self, phys_x: f32, phys_y: f32) {
-        let vp = Viewport::new(
+    pub fn logical_size(&self) -> (f32, f32) {
+        (self.logical_w, self.logical_h)
+    }
+    pub fn is_backlog_open(&self) -> bool {
+        self.backlog.is_some()
+    }
+    fn is_hd_ui(&self) -> bool {
+        !self.eden_ui && self.logical_w >= 1200.0
+    }
+    fn viewport(&self) -> Viewport {
+        Viewport::with_logical(
             self.renderer.config_width(),
             self.renderer.config_height(),
-        );
+            self.logical_w,
+            self.logical_h,
+        )
+    }
+    fn has_progress(&self) -> bool {
+        if self.eden_ui {
+            global_flag(&self.progress, "eden_D001")
+        } else {
+            has_any_route_clear(&self.progress)
+        }
+    }
+    fn has_op_seen(&self) -> bool {
+        if self.eden_ui {
+            global_flag(&self.progress, "eden_B006")
+        } else {
+            global_flag(&self.progress, "OP_CLEAR") || self.has_progress()
+        }
+    }
+    fn game_menu_offset(&self) -> (f32, f32) {
+        ((self.logical_w - 1024.0).max(0.0), (self.logical_h - 640.0).max(0.0))
+    }
+    fn delete_save_slot(&mut self, abs: usize) {
+        let sav = crate::saveload::slot_file(abs, "sav");
+        let thumb = crate::saveload::slot_file(abs, "png");
+        let _ = std::fs::remove_file(&sav);
+        let _ = std::fs::remove_file(&thumb);
+        self.resources.invalidate_image(&thumb.to_string_lossy());
+        if let Some(name) = thumb.file_name().and_then(|n| n.to_str()) {
+            self.resources.invalidate_image(&format!("~save/{name}"));
+        }
+        log::info!("已删除存档槽位 {abs}");
+    }
+    pub fn mouse_move(&mut self, phys_x: f32, phys_y: f32) {
+        let vp = self.viewport();
         let (x, y) = vp.to_logical(phys_x, phys_y);
         self.input(InputEvent::PointerMoved { x, y });
     }
@@ -506,7 +582,8 @@ impl Engine {
             let allowed = self.game_menu_allowed();
             let prohibit = self.vm_prohibit_save();
             let cursor = self.cursor;
-            self.game_menu.tick(allowed, cursor, prohibit);
+            let (dx, dy) = self.game_menu_offset();
+            self.game_menu.tick_offset(allowed, cursor, prohibit, dx, dy);
             if self.game_menu.adv_stop {
                 self.game_menu.adv_stop = false;
                 self.adv_mode = 0;
@@ -647,10 +724,12 @@ impl Engine {
         }
         self.title_fade = self.title_fade.saturating_add(10);
         let mut save_comment_request = None;
+        let mut delete_slot_request = None;
         let mut sl_finish: Option<(u8, i32, Option<usize>, Option<String>, bool)> = None;
         if let Phase::SaveLoad(menu) = &mut self.phase {
             menu.tick();
             save_comment_request = menu.take_save_comment_request();
+            delete_slot_request = menu.take_delete_request();
             if menu.dead {
                 sl_finish = Some((
                     menu.mode,
@@ -659,6 +738,12 @@ impl Engine {
                     menu.pending_comment.take(),
                     menu.from_game,
                 ));
+            }
+        }
+        if let Some(abs) = delete_slot_request {
+            self.delete_save_slot(abs);
+            if let Phase::SaveLoad(menu) = &mut self.phase {
+                menu.refresh_summary();
             }
         }
         if let Some(abs) = save_comment_request {
@@ -753,7 +838,7 @@ impl Engine {
                     let mut audio = self.audio.borrow_mut();
                     match next {
                         Some(name) => {
-                            audio.play_bgm(name, 100, 0, false, None, None, false)
+                            audio.play_bgm(&name, 100, 0, false, None, None, false)
                         }
                         None => {
                             audio.stop_bgm(None);
@@ -773,12 +858,9 @@ impl Engine {
         let mut names = Vec::<String>::new();
         match &self.phase {
             Phase::Title { hover, .. } => {
-                let index = title_bg_index(
-                    global_flag(&self.progress, "eden_D001"),
-                    global_flag(&self.progress, "eden_B006"),
-                );
+                let index = title_bg_index(self.has_progress(), self.has_op_seen());
                 names.push(format!("topmenu{index}.png"));
-                if hover.is_some() {
+                if hover.is_some() && self.eden_ui {
                     names.push(format!("topmenu{index}over.png"));
                 }
             }
@@ -786,6 +868,9 @@ impl Engine {
                 let scene = self.scene.borrow();
                 names.extend(scene.bg.iter().map(|bg| bg.name.clone()));
                 names.extend(scene.prev_bg.iter().map(|bg| bg.name.clone()));
+                names.extend(scene.stands.iter().map(|s| s.resource.clone()));
+                names.extend(scene.fg_layers.iter().cloned());
+                names.extend(scene.fg_prefix.iter().cloned());
                 if let Some(mask) = scene
                     .active_tr
                     .as_ref()
@@ -934,11 +1019,58 @@ impl Engine {
         match MEMORIES_MENU[item].0 {
             "Snaps" => {
                 self.audio.borrow_mut().stop_all();
-                self.phase = Phase::CgGallery(Box::new(CgGallery::open(&self.cg_seen)));
+                if self.eden_ui {
+                    self.phase = Phase::CgGallery(Box::new(CgGallery::open(&self.cg_seen)));
+                } else {
+                    let mut entries: Vec<String> = self
+                        .native_vfs
+                        .as_ref()
+                        .map(|v| {
+                            v.entry_names("sys")
+                                .into_iter()
+                                .filter_map(|n| {
+                                    let low = n.to_ascii_lowercase();
+                                    low.strip_prefix("cgthumb\\")
+                                        .or_else(|| low.strip_prefix("cgthumb/"))
+                                        .filter(|s| s.ends_with(".png"))
+                                        .map(str::to_string)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    entries.sort();
+                    entries.dedup();
+                    let unlock_all = self.has_progress();
+                    let hd = self.is_hd_ui();
+                    self.phase = Phase::CgGallery(Box::new(CgGallery::open_dynamic(
+                        entries, unlock_all, hd,
+                    )));
+                }
             }
             "Music" => {
                 self.audio.borrow_mut().stop_all();
-                self.phase = Phase::MusicMenu(Box::new(MusicMenu::open()));
+                if self.eden_ui {
+                    self.phase = Phase::MusicMenu(Box::new(MusicMenu::open()));
+                } else {
+                    let mut tracks: Vec<String> = self
+                        .native_vfs
+                        .as_ref()
+                        .map(|v| {
+                            v.entry_names("bgm")
+                                .into_iter()
+                                .filter(|n| {
+                                    let low = n.to_ascii_lowercase();
+                                    (low.ends_with(".ogg") || low.ends_with(".wav"))
+                                        && !low.contains("_radio")
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    tracks.sort();
+                    tracks.dedup();
+                    let hd = self.is_hd_ui();
+                    self.phase = Phase::MusicMenu(Box::new(MusicMenu::open_dynamic(tracks, hd)));
+                }
             }
             "Movie" => {
                 self.phase = Phase::Game;
@@ -952,7 +1084,7 @@ impl Engine {
             "Return" => self.to_title(),
             other => {
                 log::info!(
-                    "Memories {other}：Scene 外传门控（资产缺失，恒锁）"
+                    "Memories {other}：场景回想暂未开放"
                 )
             }
         }
@@ -988,17 +1120,21 @@ impl Engine {
         self.message_panel_hidden = false;
         self.active_context_menu = None;
         self.pending_save_comment = None;
+        self.select_hover = None;
+        self.select_press = None;
         *self.scene.borrow_mut() = Scene::default();
         self.game_menu = Default::default();
         self.adv_mode = 0;
         self.auto_ticks = 0;
-        self.restart_vm("test.sc");
-        if self.vm.is_none() {
-            self.restart_vm(&self.entry_script.clone());
-        }
+        let entry = self.entry_script.clone();
+        self.restart_vm(&entry);
     }
     fn title_item_enabled(&self, item: usize) -> bool {
-        title_item_enabled(&self.progress, item)
+        match TITLE_MENU[item].0 {
+            "Memories" => self.has_progress(),
+            "Mosaic" => false,
+            _ => true,
+        }
     }
     fn snapshot_progress(&mut self) {
         if let Some(vm) = &self.vm {
@@ -1240,6 +1376,7 @@ impl Engine {
             Some(RunState::AwaitInput) => {
                 self.scene.borrow().message.as_ref().is_none_or(|m| m.done())
             }
+            Some(RunState::AwaitSelect { .. }) => true,
             Some(RunState::Ended) => false,
         }
     }
@@ -1257,7 +1394,7 @@ impl Engine {
     fn open_save_load(&mut self, mode: u8) {
         let page = self.last_save_page;
         let from_game = matches!(self.phase, Phase::Game);
-        let menu = if self.native_vfs.is_some() {
+        let mut menu = if self.native_vfs.is_some() {
             SaveLoadMenu::open(mode, page, from_game)
         } else {
             SaveLoadMenu::open_with_storage(
@@ -1267,6 +1404,7 @@ impl Engine {
                 Rc::clone(&self.storage),
             )
         };
+        menu.hd = self.is_hd_ui();
         self.phase = Phase::SaveLoad(Box::new(menu));
     }
     pub fn drain_platform_requests(&mut self) -> Vec<PlatformRequest> {
@@ -1384,6 +1522,9 @@ impl Engine {
             self.pointer_left();
             return;
         }
+        let hd_ui = self.is_hd_ui();
+        let (lw, lh) = (self.logical_w, self.logical_h);
+        let (gm_dx, gm_dy) = self.game_menu_offset();
         let enabled: Vec<bool> = (0..TITLE_MENU.len())
             .map(|i| self.title_item_enabled(i))
             .collect();
@@ -1410,7 +1551,7 @@ impl Engine {
             }
             (Phase::Title { selection, hover }, Action::MouseMove { x, y }) => {
                 self.cursor = Some((x, y));
-                *hover = title_hit_test(x, y).filter(|&i| enabled[i]);
+                *hover = title_hit_test_for(hd_ui, x, y).filter(|&i| enabled[i]);
                 if let Some(h) = *hover {
                     *selection = h;
                 }
@@ -1418,7 +1559,7 @@ impl Engine {
             (Phase::Title { selection, hover }, Action::Click { .. }) => {
                 self.menu_press = self
                     .cursor
-                    .and_then(|(x, y)| title_hit_test(x, y))
+                    .and_then(|(x, y)| title_hit_test_for(hd_ui, x, y))
                     .filter(|&i| enabled[i]);
                 if let Some(i) = self.menu_press {
                     *hover = Some(i);
@@ -1429,7 +1570,7 @@ impl Engine {
                 let pressed = self.menu_press.take();
                 let released = self
                     .cursor
-                    .and_then(|(x, y)| title_hit_test(x, y))
+                    .and_then(|(x, y)| title_hit_test_for(hd_ui, x, y))
                     .filter(|&i| enabled[i]);
                 if let Some(i) = menu_release_commit(pressed, released) {
                     *hover = Some(i);
@@ -1458,7 +1599,7 @@ impl Engine {
             (Phase::SaveLoad(menu), Action::Click { click_count }) => {
                 if menu.is_active() {
                     if let Some((x, y)) = self.cursor {
-                        let cmd = crate::saveload::hit_cmd(x, y);
+                        let cmd = crate::saveload::hit_cmd_for(menu.hd, x, y);
                         menu.pointer_press(cmd, click_count);
                     }
                 }
@@ -1467,7 +1608,7 @@ impl Engine {
                 if menu.is_active() {
                     let cmd = self
                         .cursor
-                        .map(|(x, y)| crate::saveload::hit_cmd(x, y))
+                        .map(|(x, y)| crate::saveload::hit_cmd_for(menu.hd, x, y))
                         .unwrap_or(0);
                     menu.pointer_release(cmd);
                 }
@@ -1525,12 +1666,12 @@ impl Engine {
             }
             (Phase::Memories { hover }, Action::MouseMove { x, y }) => {
                 self.cursor = Some((x, y));
-                *hover = memories_hit_test(x, y);
+                *hover = memories_hit_test_for(hd_ui, x, y);
             }
             (Phase::Memories { hover }, Action::Click { .. }) => {
                 self.menu_press = self
                     .cursor
-                    .and_then(|(x, y)| memories_hit_test(x, y))
+                    .and_then(|(x, y)| memories_hit_test_for(hd_ui, x, y))
                     .or(*hover);
                 if let Some(i) = self.menu_press {
                     *hover = Some(i);
@@ -1540,7 +1681,7 @@ impl Engine {
                 let pressed = self.menu_press.take();
                 let released = self
                     .cursor
-                    .and_then(|(x, y)| memories_hit_test(x, y))
+                    .and_then(|(x, y)| memories_hit_test_for(hd_ui, x, y))
                     .or(*hover);
                 if let Some(i) = menu_release_commit(pressed, released) {
                     self.memories_activate(i);
@@ -1568,19 +1709,17 @@ impl Engine {
                 if g.fade < 255 {
                     return;
                 }
-                for cell in 0..25usize {
-                    let (cx, cy) = (
-                        crate::cgmode::GRID_XS[cell % 5],
-                        crate::cgmode::GRID_YS[cell / 5],
-                    );
+                for cell in 0..g.per_page() {
+                    let (cx, cy) = g.cell_xy(cell);
                     if (cx..cx + crate::cgmode::CELL_W).contains(&x)
                         && (cy..cy + crate::cgmode::CELL_H).contains(&y)
                     {
                         if let Some(entry) = g.cell_entry(cell) {
-                            if self
-                                .cg_seen
-                                .borrow()
-                                .contains(crate::cgmode::CgGallery::display_name(entry))
+                            if g.unlock_all
+                                || self
+                                    .cg_seen
+                                    .borrow()
+                                    .contains(crate::cgmode::CgGallery::display_name(entry))
                             {
                                 let names = g.viewer_names(cell);
                                 g.viewer = Some(CgViewer::new(names));
@@ -1590,18 +1729,28 @@ impl Engine {
                         return;
                     }
                 }
-                let r = crate::cgmode::BTN_BACK;
-                if in_rect(x, y, r) {
+                let (btn_back, btn_next, btn_return) = if g.hd {
+                    (
+                        crate::cgmode::BTN_BACK_HD,
+                        crate::cgmode::BTN_NEXT_HD,
+                        crate::cgmode::BTN_RETURN_HD,
+                    )
+                } else {
+                    (
+                        crate::cgmode::BTN_BACK,
+                        crate::cgmode::BTN_NEXT,
+                        crate::cgmode::BTN_RETURN,
+                    )
+                };
+                if in_rect(x, y, btn_back) {
                     g.command(2);
                     return;
                 }
-                let r = crate::cgmode::BTN_NEXT;
-                if in_rect(x, y, r) && g.pages >= 2 {
+                if in_rect(x, y, btn_next) && g.pages >= 2 {
                     g.command(3);
                     return;
                 }
-                let r = crate::cgmode::BTN_RETURN;
-                if in_rect(x, y, r) {
+                if in_rect(x, y, btn_return) {
                     g.command(4);
                     return;
                 }
@@ -1631,24 +1780,24 @@ impl Engine {
                     .as_ref()
                     .and_then(|v| v.current())
                     .and_then(|n| self.resources.request_image(n).ready())
-                    .is_some_and(|i| i.logical_w > 1024.0);
+                    .is_some_and(|i| i.logical_w > lw);
                 if wide && sx == 0 {
-                    gallery_scroll(self.resources.as_ref(), g, sy, 0);
+                    gallery_scroll_for(self.resources.as_ref(), g, sy, 0, lw as i32, lh as i32);
                 } else {
-                    gallery_scroll(self.resources.as_ref(), g, sx, sy);
+                    gallery_scroll_for(self.resources.as_ref(), g, sx, sy, lw as i32, lh as i32);
                 }
             }
             (Phase::CgGallery(g), Action::Up) => {
-                gallery_scroll(self.resources.as_ref(), g, 0, -200)
+                gallery_scroll_for(self.resources.as_ref(), g, 0, -200, lw as i32, lh as i32)
             }
             (Phase::CgGallery(g), Action::Down) => {
-                gallery_scroll(self.resources.as_ref(), g, 0, 200)
+                gallery_scroll_for(self.resources.as_ref(), g, 0, 200, lw as i32, lh as i32)
             }
             (Phase::CgGallery(g), Action::Left) => {
-                gallery_scroll(self.resources.as_ref(), g, -200, 0)
+                gallery_scroll_for(self.resources.as_ref(), g, -200, 0, lw as i32, lh as i32)
             }
             (Phase::CgGallery(g), Action::Right) => {
-                gallery_scroll(self.resources.as_ref(), g, 200, 0)
+                gallery_scroll_for(self.resources.as_ref(), g, 200, 0, lw as i32, lh as i32)
             }
             (Phase::MusicMenu(m), Action::MouseMove { x, y }) => {
                 self.cursor = Some((x, y));
@@ -1663,64 +1812,86 @@ impl Engine {
                     return;
                 }
                 use crate::music as mus;
-                if in_rect(x, y, mus::BTN_PREV) {
+                let (btn_prev, btn_play, btn_stop, btn_next, btn_nextpage, btn_exit, track_hit) =
+                    if m.hd {
+                        (
+                            mus::BTN_PREV_HD,
+                            mus::BTN_PLAY_HD,
+                            mus::BTN_STOP_HD,
+                            mus::BTN_NEXT_HD,
+                            mus::BTN_NEXTPAGE_HD,
+                            mus::BTN_EXIT_HD,
+                            mus::TRACK_HIT_HD,
+                        )
+                    } else {
+                        (
+                            mus::BTN_PREV,
+                            mus::BTN_PLAY,
+                            mus::BTN_STOP,
+                            mus::BTN_NEXT,
+                            mus::BTN_NEXTPAGE,
+                            mus::BTN_EXIT,
+                            mus::TRACK_HIT,
+                        )
+                    };
+                if in_rect(x, y, btn_prev) {
                     if let Some(name) = m.step(-1) {
                         self.audio
                             .borrow_mut()
-                            .play_bgm(name, 100, 0, false, None, None, false);
+                            .play_bgm(&name, 100, 0, false, None, None, false);
                     }
                     return;
                 }
-                if in_rect(x, y, mus::BTN_PLAY) {
-                    if m.selected >= 0 {
-                        if let Some(name) = m.play(m.selected) {
-                            self.audio
-                                .borrow_mut()
-                                .play_bgm(name, 100, 0, false, None, None, false);
-                        }
+                if in_rect(x, y, btn_play) {
+                    let row = if m.selected >= 0 { m.selected } else { 0 };
+                    if let Some(name) = m.play(row) {
+                        self.audio
+                            .borrow_mut()
+                            .play_bgm(&name, 100, 0, false, None, None, false);
                     }
                     return;
                 }
-                if in_rect(x, y, mus::BTN_STOP) {
+                if in_rect(x, y, btn_stop) {
                     self.audio.borrow_mut().stop_bgm(None);
                     m.stop();
                     return;
                 }
-                if in_rect(x, y, mus::BTN_NEXT) {
+                if in_rect(x, y, btn_next) {
                     if let Some(name) = m.step(1) {
                         self.audio
                             .borrow_mut()
-                            .play_bgm(name, 100, 0, false, None, None, false);
+                            .play_bgm(&name, 100, 0, false, None, None, false);
                     }
                     return;
                 }
-                if in_rect(x, y, mus::BTN_MODE) {
+                if !m.hd && in_rect(x, y, mus::BTN_MODE) {
                     m.toggle_mode();
                     return;
                 }
-                if in_rect(x, y, mus::BTN_PREVPAGE) {
+                if !m.hd && in_rect(x, y, mus::BTN_PREVPAGE) {
                     m.turn_mode(-1);
                     self.audio.borrow_mut().stop_bgm(None);
                     return;
                 }
-                if in_rect(x, y, mus::BTN_NEXTPAGE) {
+                if in_rect(x, y, btn_nextpage) {
                     m.turn_mode(1);
                     self.audio.borrow_mut().stop_bgm(None);
                     return;
                 }
-                if in_rect(x, y, mus::BTN_EXIT) {
+                if in_rect(x, y, btn_exit) {
                     m.close();
                     return;
                 }
-                let r = mus::TRACK_HIT;
+                let r = track_hit;
                 if in_rect(x, y, r) {
                     let row = ((y - r[1]) / mus::ROW_H) as i32;
                     if m.row_track(row).is_some() {
-                        if click_count >= 2 {
+                        if click_count >= 2 || m.hd || m.selected == row {
+                            m.selected = row;
                             if let Some(name) = m.play(row) {
                                 self.audio
                                     .borrow_mut()
-                                    .play_bgm(name, 100, 0, false, None, None, false);
+                                    .play_bgm(&name, 100, 0, false, None, None, false);
                             }
                         } else {
                             m.selected = row;
@@ -1736,20 +1907,20 @@ impl Engine {
                     if let Some(name) = m.play(m.selected) {
                         self.audio
                             .borrow_mut()
-                            .play_bgm(name, 100, 0, false, None, None, false);
+                            .play_bgm(&name, 100, 0, false, None, None, false);
                     }
                 }
             }
             (Phase::MusicMenu(m), Action::Cancel) => m.close(),
             (Phase::Config(cfg, _), Action::MouseMove { x, y }) => {
                 self.cursor = Some((x, y));
-                cfg.hover = crate::config::hit(x, y)
+                cfg.hover = crate::config::hit_for(hd_ui, x, y)
                     .filter(|cmd| matches!(* cmd, 100 | 101));
                 if let (true, Some(cmd)) = (cfg.is_active(), cfg.drag) {
                     config_slider_set(
                         &self.settings,
                         cmd,
-                        crate::config::slider_value(cmd, x),
+                        crate::config::slider_value_for(hd_ui, cmd, x),
                     );
                 }
             }
@@ -1758,7 +1929,7 @@ impl Engine {
                     return;
                 }
                 let Some((x, y)) = self.cursor else { return };
-                let Some(cmd) = crate::config::hit(x, y) else {
+                let Some(cmd) = crate::config::hit_for(hd_ui, x, y) else {
                     return;
                 };
                 cfg.hover = matches!(cmd, 100 | 101).then_some(cmd);
@@ -1773,7 +1944,7 @@ impl Engine {
                         config_slider_set(
                             &self.settings,
                             cmd,
-                            crate::config::slider_value(cmd, x),
+                            crate::config::slider_value_for(hd_ui, cmd, x),
                         );
                     }
                     8 => cfg.screen_mode = 1,
@@ -1800,7 +1971,7 @@ impl Engine {
             (Phase::Config(cfg, _), Action::MouseRelease) => {
                 let hit = self
                     .cursor
-                    .and_then(|(x, y)| crate::config::hit(x, y))
+                    .and_then(|(x, y)| crate::config::hit_for(hd_ui, x, y))
                     .filter(|cmd| matches!(* cmd, 100 | 101));
                 cfg.hover = hit;
                 if cfg.drag.take().is_some() {
@@ -1862,33 +2033,91 @@ impl Engine {
             }
             (Phase::Game, Action::Click { .. }) => {
                 let (x, y) = self.cursor.unwrap_or((-1.0, -1.0));
+                let select_count = self.vm.as_ref().and_then(|v| match v.state() {
+                    RunState::AwaitSelect { choices } => Some(choices.len()),
+                    _ => None,
+                });
+                if let Some(count) = select_count {
+                    self.select_press = select_hit_test(lw, lh, count, x, y);
+                    if self.select_press.is_some() {
+                        self.select_hover = self.select_press;
+                        return;
+                    }
+                }
                 let allowed = self.game_menu_allowed();
                 let prohibit = self.vm_prohibit_save();
-                match self.game_menu.mouse(x, y, true, allowed, prohibit) {
+                match self.game_menu.mouse_offset(x, y, true, allowed, prohibit, gm_dx, gm_dy) {
                     crate::gamemenu::MouseOutcome::Command(i) => self.gamemenu_click(i),
                     crate::gamemenu::MouseOutcome::Consumed => {}
-                    crate::gamemenu::MouseOutcome::None => self.game_advance_click(),
+                    crate::gamemenu::MouseOutcome::None => {
+                        if select_count.is_none() {
+                            self.game_advance_click();
+                        }
+                    }
                 }
             }
             (Phase::Game, Action::MouseRelease) => {
                 let (x, y) = self.cursor.unwrap_or((-1.0, -1.0));
+                let select_count = self.vm.as_ref().and_then(|v| match v.state() {
+                    RunState::AwaitSelect { choices } => Some(choices.len()),
+                    _ => None,
+                });
+                if let Some(count) = select_count {
+                    let pressed = self.select_press.take();
+                    let released = select_hit_test(lw, lh, count, x, y);
+                    if let Some(idx) = menu_release_commit(pressed, released) {
+                        self.select_hover = None;
+                        if let Some(vm) = &mut self.vm {
+                            vm.choose_select(idx);
+                        }
+                        return;
+                    }
+                }
                 let allowed = self.game_menu_allowed();
                 let prohibit = self.vm_prohibit_save();
                 if let crate::gamemenu::MouseOutcome::Command(i) = self
                     .game_menu
-                    .mouse(x, y, false, allowed, prohibit)
+                    .mouse_offset(x, y, false, allowed, prohibit, gm_dx, gm_dy)
                 {
                     self.gamemenu_click(i);
                 }
             }
-            (Phase::Game, Action::Advance) => self.game_advance_click(),
+            (Phase::Game, Action::Advance) => {
+                let select_count = self.vm.as_ref().and_then(|v| match v.state() {
+                    RunState::AwaitSelect { choices } => Some(choices.len()),
+                    _ => None,
+                });
+                if let Some(count) = select_count {
+                    let idx = self.select_hover.unwrap_or(0).min(count.saturating_sub(1));
+                    self.select_hover = None;
+                    self.select_press = None;
+                    if let Some(vm) = &mut self.vm {
+                        vm.choose_select(idx);
+                    }
+                } else {
+                    self.game_advance_click();
+                }
+            }
+            (Phase::Game, Action::Down) => {
+                if let Some(RunState::AwaitSelect { choices }) = self.vm.as_ref().map(|v| v.state()) {
+                    let n = choices.len().max(1);
+                    self.select_hover = Some(self.select_hover.map_or(0, |i| (i + 1) % n));
+                }
+            }
             (Phase::Game, Action::RightClick) => {
                 self.request_context_menu();
             }
             (Phase::Game, Action::MiddleRelease | Action::ToggleMessagePanel) => {
                 self.toggle_message_panel();
             }
-            (Phase::Game, Action::Up | Action::PageUp) => self.enter_backlog(),
+            (Phase::Game, Action::Up | Action::PageUp) => {
+                if let Some(RunState::AwaitSelect { choices }) = self.vm.as_ref().map(|v| v.state()) {
+                    let n = choices.len().max(1);
+                    self.select_hover = Some(self.select_hover.and_then(|i| i.checked_sub(1)).unwrap_or(n - 1));
+                } else {
+                    self.enter_backlog();
+                }
+            }
             (Phase::Game, Action::MouseWheel { dy, .. }) if dy > 0.0 => {
                 self.enter_backlog()
             }
@@ -1897,11 +2126,14 @@ impl Engine {
             }
             (Phase::Game, Action::MouseMove { x, y }) => {
                 self.cursor = Some((x, y));
+                if let Some(RunState::AwaitSelect { choices }) = self.vm.as_ref().map(|v| v.state()) {
+                    self.select_hover = select_hit_test(lw, lh, choices.len(), x, y);
+                }
                 let allowed = self.game_menu_allowed();
                 let prohibit = self.vm_prohibit_save();
                 if let crate::gamemenu::MouseOutcome::Command(i) = self
                     .game_menu
-                    .mouse(x, y, false, allowed, prohibit)
+                    .mouse_offset(x, y, false, allowed, prohibit, gm_dx, gm_dy)
                 {
                     self.gamemenu_click(i);
                 }
@@ -2154,24 +2386,27 @@ impl Engine {
         match input {
             Action::MouseMove { x, y } => {
                 self.cursor = Some((x, y));
+                let lh = self.logical_h;
                 if let Some(view) = &mut self.backlog {
                     if view.dragging_gauge {
-                        view.set_from_gauge_y(y);
+                        view.set_from_gauge_y_for(y, lh);
                     }
                 }
             }
             Action::MouseLeft => self.cursor = None,
             Action::Click { .. } => {
+                let gauge = gauge_rect_for(self.logical_w, self.logical_h);
+                let lh = self.logical_h;
                 let on_gauge = self
                     .cursor
-                    .is_some_and(|(x, y)| in_rect(x, y, GAUGE_RECT));
+                    .is_some_and(|(x, y)| in_rect(x, y, gauge));
                 if on_gauge {
                     if let (Some((_, y)), Some(view)) = (
                         self.cursor,
                         &mut self.backlog,
                     ) {
                         view.dragging_gauge = true;
-                        view.set_from_gauge_y(y);
+                        view.set_from_gauge_y_for(y, lh);
                         self.platform_requests
                             .push_back(PlatformRequest::SetPointerCapture {
                                 enabled: true,
@@ -2298,10 +2533,7 @@ impl Engine {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.write_persistent(path, &bytes)?;
-            let vp = Viewport::new(
-                self.renderer.config_width(),
-                self.renderer.config_height(),
-            );
+            let vp = self.viewport();
             let (draw, mask_tr) = self.compose(&vp);
             let names: Vec<&str> = draw
                 .sprites
@@ -2315,11 +2547,13 @@ impl Engine {
             self.renderer.prefetch(self.resources.as_ref(), &names);
             match self
                 .renderer
-                .render_thumbnail_png(
+                .render_thumbnail_png_sized(
                     &draw,
                     mask_tr.as_ref(),
                     &mut self.atlas,
                     self.resources.as_ref(),
+                    self.logical_w.round() as u32,
+                    self.logical_h.round() as u32,
                 )
             {
                 Ok(png) => {
@@ -2377,10 +2611,7 @@ impl Engine {
                 .as_secs_f32(), self.phase_variant()
             );
         }
-        let vp = Viewport::new(
-            self.renderer.config_width(),
-            self.renderer.config_height(),
-        );
+        let vp = self.viewport();
         let (mut draw, mut mask_tr) = self.compose(&vp);
         let shaking = self.scene.borrow().shake.is_some();
         if !shaking {
@@ -2397,7 +2628,7 @@ impl Engine {
         }
         let (shx, shy, zoomed, zoom_amt) = self.scene.borrow().shake_visual();
         if zoomed {
-            scale_frame_draw(&mut draw, mask_tr.as_mut(), zoom_amt);
+            scale_frame_draw(&mut draw, mask_tr.as_mut(), zoom_amt, self.logical_w, self.logical_h);
         }
         if shx != 0.0 || shy != 0.0 {
             translate_frame_draw(&mut draw, mask_tr.as_mut(), shx, shy);
@@ -2542,7 +2773,35 @@ impl Engine {
             .unwrap_or_else(|| self.scene.borrow().clone());
         let backlog_active = self.backlog.is_some();
         let alpha = scene.transition_alpha();
-        if let Some(prev) = &scene.prev_bg {
+        let cur_stage = crate::scene::StageLayers {
+            bg: scene.bg.clone(),
+            stands: scene.stands.clone(),
+            fg_layers: scene.fg_layers.clone(),
+            fg_prefix: scene.fg_prefix.clone(),
+            fg_x: scene.fg_x,
+            fg_y: scene.fg_y,
+        };
+        if let Some(prev) = &scene.prev_stage {
+            self.push_stage_layers(prev, 1.0, sprites, false);
+            if let Some(tr) = &scene.active_tr {
+                if tr.spec.kind == 1
+                    && tr.spec.mask.is_some()
+                    && cur_stage.stands.is_empty()
+                    && cur_stage.fg_layers.is_empty()
+                    && cur_stage.fg_prefix.is_none()
+                    && cur_stage.bg.is_some()
+                {
+                    *mask_tr = Some(MaskTransitionDraw {
+                        image: cur_stage.bg.as_ref().unwrap().name.clone(),
+                        mask: tr.spec.mask.clone().unwrap(),
+                        rect: [0.0, 0.0, self.logical_w, self.logical_h],
+                        progress: alpha,
+                    });
+                } else {
+                    self.push_stage_layers(&cur_stage, alpha, sprites, false);
+                }
+            }
+        } else if let Some(prev) = &scene.prev_bg {
             sprites.push(self.bg_sprite(prev));
             if let Some(cur) = &scene.bg {
                 if let Some(tr) = &scene.active_tr {
@@ -2550,7 +2809,7 @@ impl Engine {
                         *mask_tr = Some(MaskTransitionDraw {
                             image: cur.name.clone(),
                             mask: tr.spec.mask.clone().unwrap(),
-                            rect: [0.0, 0.0, 1024.0, 640.0],
+                            rect: [0.0, 0.0, self.logical_w, self.logical_h],
                             progress: alpha,
                         });
                     } else {
@@ -2558,15 +2817,33 @@ impl Engine {
                     }
                 }
             }
-        } else if let Some(cur) = &scene.bg {
-            sprites.push(self.bg_sprite(cur));
-            if scene.active_tr.is_none() {
-                self.push_cg_patches(&scene, sprites);
-            }
+        } else {
+            self.push_stage_layers(&cur_stage, 1.0, sprites, scene.active_tr.is_none());
         }
         if scene.movie.is_some() {
-            sprites.push(sdraw("BLACK.png"));
+            sprites.push(SpriteDraw::full_sized("BLACK.png", self.logical_w, self.logical_h));
         } else {
+            let hd = self.is_hd_ui();
+            let panel1_name = scene
+                .panel_override
+                .as_deref()
+                .unwrap_or_else(|| panel_asset(1));
+            let panel1_h = if hd {
+                self.resources
+                    .request_image(panel1_name)
+                    .ready()
+                    .map(|i| i.logical_h)
+                    .unwrap_or(264.0)
+            } else {
+                183.0
+            };
+            let panel1_rect = if hd {
+                [0.0, self.logical_h - panel1_h, self.logical_w, panel1_h]
+            } else {
+                panel_rect_for_mode(1)
+            };
+            let font_size = if hd { 24.0 } else { 22.0 };
+            let ruby_size = if hd { 11.0 } else { 10.0 };
             if let Some(panel_tr) = &scene.panel_tr {
                 if !self.message_panel_hidden || backlog_active {
                     let alpha = scene.panel_alpha();
@@ -2577,7 +2854,7 @@ impl Engine {
                             .is_some_and(|vm| {
                                 matches!(vm.state(), RunState::AwaitInput)
                             });
-                    push_panel_layer(
+                    push_panel_layer_ex(
                         &mut self.atlas,
                         self.resources.as_ref(),
                         self.frame_no,
@@ -2586,10 +2863,15 @@ impl Engine {
                         glyphs,
                         scene.message.as_ref(),
                         panel_tr.from,
+                        panel1_name,
+                        panel1_rect,
+                        hd,
+                        font_size,
+                        ruby_size,
                         1.0 - alpha,
                         awaiting,
                     );
-                    push_panel_layer(
+                    push_panel_layer_ex(
                         &mut self.atlas,
                         self.resources.as_ref(),
                         self.frame_no,
@@ -2598,6 +2880,11 @@ impl Engine {
                         panel_glyphs2,
                         scene.message.as_ref(),
                         panel_tr.to,
+                        panel1_name,
+                        panel1_rect,
+                        hd,
+                        font_size,
+                        ruby_size,
                         alpha,
                         awaiting,
                     );
@@ -2611,46 +2898,33 @@ impl Engine {
                 ): (&str, [f32; 4], &TextBox, Option<&TextBox>) = match scene.panel_mode
                 {
                     1 => {
-                        (
-                            panel_asset(1),
-                            panel_rect_for_mode(1),
-                            &MSG_BOX_PANEL1,
-                            Some(&NAME_BOX_PANEL1),
-                        )
+                        if hd {
+                            (panel1_name, panel1_rect, &MSG_BOX_HD, Some(&NAME_BOX_HD))
+                        } else {
+                            (panel1_name, panel1_rect, &MSG_BOX_PANEL1, Some(&NAME_BOX_PANEL1))
+                        }
                     }
                     2 => {
-                        (
-                            panel_asset(2),
-                            panel_rect_for_mode(2),
-                            &MSG_BOX_FULL,
-                            Some(&NAME_BOX_FULL),
-                        )
+                        if hd {
+                            (
+                                panel_asset(2),
+                                [0.0, 0.0, self.logical_w, self.logical_h],
+                                &MSG_BOX_HD_FULL,
+                                Some(&NAME_BOX_HD_FULL),
+                            )
+                        } else {
+                            (
+                                panel_asset(2),
+                                panel_rect_for_mode(2),
+                                &MSG_BOX_FULL,
+                                Some(&NAME_BOX_FULL),
+                            )
+                        }
                     }
-                    3 => {
-                        (
-                            panel_asset(3),
-                            panel_rect_for_mode(3),
-                            &MSG_BOX_BAR,
-                            Some(&NAME_BOX_BAR),
-                        )
-                    }
-                    5 => {
-                        (
-                            panel_asset(5),
-                            panel_rect_for_mode(5),
-                            &MSG_BOX_BAR,
-                            Some(&NAME_BOX_BAR),
-                        )
-                    }
-                    4 => (panel_asset(4), panel_rect_for_mode(4), &MSG_BOX_FULL2, None),
-                    6 => {
-                        (
-                            panel_asset(6),
-                            panel_rect_for_mode(6),
-                            &MSG_BOX_BAR,
-                            Some(&NAME_BOX_BAR),
-                        )
-                    }
+                    3 => (panel_asset(3), [0.0, self.logical_h - 75.0, self.logical_w, 75.0], &MSG_BOX_BAR, Some(&NAME_BOX_BAR)),
+                    5 => (panel_asset(5), [0.0, self.logical_h - 75.0, self.logical_w, 75.0], &MSG_BOX_BAR, Some(&NAME_BOX_BAR)),
+                    4 => (panel_asset(4), [0.0, 0.0, self.logical_w, self.logical_h], if hd { &MSG_BOX_HD_FULL } else { &MSG_BOX_FULL2 }, None),
+                    6 => (panel_asset(6), [0.0, self.logical_h - 75.0, self.logical_w, 75.0], &MSG_BOX_BAR, Some(&NAME_BOX_BAR)),
                     _ => ("", [0.0; 4], &MSG_BOX_PANEL1, None),
                 };
                 if panel_text_visible(scene.panel_mode) && !panel_img.is_empty()
@@ -2683,10 +2957,10 @@ impl Engine {
                                             vp,
                                             shown,
                                             box_,
-                                            22.0,
-                                            10.0,
+                                            font_size,
+                                            ruby_size,
                                             [1.0, 1.0, 1.0, 1.0],
-                                            false,
+                                            hd,
                                             0,
                                             None,
                                         )
@@ -2694,15 +2968,15 @@ impl Engine {
                                 );
                         }
                         let first_line = usize::from(
-                            name.is_some() && scene.panel_mode == 1,
+                            !hd && name.is_some() && scene.panel_mode == 1,
                         );
                         let body = layout_ex(
                             &mut self.atlas,
                             vp,
                             &msg.body,
                             msg_box,
-                            22.0,
-                            10.0,
+                            font_size,
+                            ruby_size,
                             [1.0, 1.0, 1.0, 1.0],
                             true,
                             first_line,
@@ -2753,6 +3027,50 @@ impl Engine {
                     }
                 }
             }
+            if !backlog_active {
+                if let Some(RunState::AwaitSelect { choices }) = self.vm.as_ref().map(|v| v.state()) {
+                    let choices = choices.clone();
+                    let has_focus = self.resources.request_image("SelectFocus.png").ready().is_some();
+                    let has_blur = self.resources.request_image("SelectBLur.png").ready().is_some();
+                    for (idx, ch) in choices.iter().enumerate() {
+                        let rect = select_choice_rect(self.logical_w, self.logical_h, choices.len(), idx);
+                        let hovered = self.select_hover == Some(idx);
+                        let bg_img = if hovered {
+                            if has_focus { "SelectFocus.png" } else { "~select-hover" }
+                        } else if has_blur {
+                            "SelectBLur.png"
+                        } else {
+                            "~select-bg"
+                        };
+                        panel_sprites2.push(SpriteDraw {
+                            image: bg_img.into(),
+                            rect: [rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]],
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            color: [1.0; 4],
+                        });
+                        let text_w = ch.text.chars().count() as f32 * 24.0;
+                        let tx = rect[0] + ((rect[2] - rect[0]) - text_w).max(24.0) * 0.5;
+                        let ty = rect[1] + 6.0;
+                        let out = layout_ex(
+                            &mut self.atlas,
+                            vp,
+                            &ch.text,
+                            &TextBox {
+                                ox: 0.0,
+                                oy: 0.0,
+                                rect: [tx, ty, rect[2] - 12.0, rect[3]],
+                            },
+                            24.0,
+                            8.0,
+                            [1.0, 1.0, 1.0, 1.0],
+                            true,
+                            0,
+                            None,
+                        );
+                        panel_glyphs2.extend(out.quads);
+                    }
+                }
+            }
         }
         if let Some(firefly) = &scene.firefly {
             for particle in &firefly.particles {
@@ -2762,12 +3080,24 @@ impl Engine {
                 }
                 effects
                     .push(EffectSpriteDraw {
-                        image: crate::scene::FIREFLY_IMAGES[particle.texture]
-                            .to_string(),
+                        image: firefly.image_name(particle.texture),
                         x: particle.x,
                         y: particle.y,
                         alpha: alpha as u16,
                     });
+            }
+        }
+        if let Some(snow) = &scene.snow {
+            for p in &snow.particles {
+                if snow.alpha == 0 {
+                    continue;
+                }
+                effects.push(EffectSpriteDraw {
+                    image: crate::scene::SNOW_IMAGES[p.texture % 3].to_string(),
+                    x: p.x.round() as i32,
+                    y: p.y.round() as i32,
+                    alpha: snow.alpha,
+                });
             }
         }
     }
@@ -2796,63 +3126,74 @@ impl Engine {
                 )
             }
             Some(false) => {
-                let idx = title_bg_index(
-                    global_flag(&self.progress, "eden_D001"),
-                    global_flag(&self.progress, "eden_B006"),
-                );
+                let idx = title_bg_index(self.has_progress(), self.has_op_seen());
                 sprites
                     .push(SpriteDraw {
                         image: format!("topmenu{idx}.png"),
-                        rect: [0.0, 0.0, 1024.0, 640.0],
+                        rect: [0.0, 0.0, self.logical_w, self.logical_h],
                         uv: [0.0, 0.0, 1.0, 1.0],
                         color: [1.0; 4],
                     });
             }
             None => {}
         }
+        let hd_ui = self.is_hd_ui();
+        let (lw, lh) = (self.logical_w, self.logical_h);
+        let (gm_dx, gm_dy) = self.game_menu_offset();
+        let is_chinese = self.native_vfs.as_ref().is_some_and(|v| v.is_chinese());
+        let has_prog = self.has_progress();
+        let has_op = self.has_op_seen();
         match &mut self.phase {
             Phase::Title { selection: _, hover } => {
-                let idx = title_bg_index(
-                    global_flag(&self.progress, "eden_D001"),
-                    global_flag(&self.progress, "eden_B006"),
-                );
+                let idx = title_bg_index(has_prog, has_op);
                 let base_name = format!("topmenu{idx}.png");
                 let over_name = format!("topmenu{idx}over.png");
                 let alpha = (self.title_fade as f32 / 255.0).clamp(0.0, 1.0);
                 let item = *hover;
-                let names: Vec<&str> = if item.is_some() {
+                let names: Vec<&str> = if item.is_some() && self.eden_ui {
                     vec![base_name.as_str(), over_name.as_str()]
                 } else {
                     vec![base_name.as_str()]
                 };
                 self.renderer.prefetch(self.resources.as_ref(), &names);
+                let has_base = self.resources.request_image(&base_name).ready().is_some();
                 sprites
                     .push(SpriteDraw {
                         image: base_name,
-                        rect: [0.0, 0.0, 1024.0, 640.0],
+                        rect: [0.0, 0.0, lw, lh],
                         uv: [0.0, 0.0, 1.0, 1.0],
                         color: [alpha, alpha, alpha, alpha],
                     });
                 if let Some(i) = item {
-                    let r = TITLE_HIT[i];
-                    sprites
-                        .push(SpriteDraw {
-                            image: over_name,
+                    let r = if hd_ui { TITLE_HIT_HD[i] } else { TITLE_HIT[i] };
+                    if self.eden_ui {
+                        sprites
+                            .push(SpriteDraw {
+                                image: over_name,
+                                rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]],
+                                uv: [
+                                    r[0] / lw,
+                                    r[1] / lh,
+                                    (r[2] - r[0]) / lw,
+                                    (r[3] - r[1]) / lh,
+                                ],
+                                color: [alpha, alpha, alpha, alpha],
+                            });
+                    } else if r[2] > r[0] {
+                        sprites.push(SpriteDraw {
+                            image: "~select-hover".into(),
                             rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]],
-                            uv: [
-                                r[0] / 1024.0,
-                                r[1] / 640.0,
-                                (r[2] - r[0]) / 1024.0,
-                                (r[3] - r[1]) / 640.0,
-                            ],
-                            color: [alpha, alpha, alpha, alpha],
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            color: [1.0, 1.0, 1.0, 0.35 * alpha],
                         });
+                    }
                 }
-                if self.native_vfs.as_ref().is_some_and(|v| !v.profile().eden_ui) {
-                    sprites.push(SpriteDraw { image: "~host-panel".into(), rect: [800.0, 0.0, 224.0, 640.0], uv: [0.0, 0.0, 1.0, 1.0], color: [1.0; 4] });
+                if !self.eden_ui && !has_base {
+                    sprites.push(SpriteDraw { image: "~host-panel".into(), rect: [lw - 240.0, 0.0, 240.0, lh], uv: [0.0, 0.0, 1.0, 1.0], color: [1.0; 4] });
+                    let hits = if hd_ui { TITLE_HIT_HD } else { TITLE_HIT };
                     for (index, label) in [(0, "开始游戏"), (1, "读取存档"), (2, "设置"), (3, "鉴赏"), (5, "退出")] {
-                        let r = TITLE_HIT[index];
-                        let enabled = title_item_enabled(&self.progress, index);
+                        let r = hits[index];
+                        let enabled = index != 3 || has_prog;
                         let color = if !enabled { [0.4, 0.4, 0.4, 1.0] } else if item == Some(index) { [0.5, 0.8, 1.0, 1.0] } else { [1.0; 4] };
                         let text = layout_ex(&mut self.atlas, vp, label,
                             &TextBox { ox: 0.0, oy: 0.0, rect: r }, 20.0, 0.0, color, false, 0, None);
@@ -2863,20 +3204,37 @@ impl Engine {
             Phase::SaveLoad(menu) => {
                 let a = menu.alpha();
                 let ac = [a, a, a, a];
-                let base = if menu.mode == 0 {
-                    "saveBase0.png"
-                } else {
-                    "loadBase0.png"
-                };
-                sprites2
-                    .push(SpriteDraw {
-                        image: base.into(),
-                        rect: [0.0, 0.0, 1024.0, 640.0],
+                let slot_rects = crate::saveload::slot_rects(menu.hd);
+                if menu.hd {
+                    sprites2.push(SpriteDraw {
+                        image: "saveloadBase.png".into(),
+                        rect: [0.0, 0.0, lw, lh],
                         uv: [0.0, 0.0, 1.0, 1.0],
                         color: ac,
                     });
+                    let title_img = if menu.mode == 0 { "saveloadSave.png" } else { "saveloadLoad.png" };
+                    sprites2.push(SpriteDraw {
+                        image: title_img.into(),
+                        rect: [65.0, 20.0, 352.0, 48.0],
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: ac,
+                    });
+                } else {
+                    let base = if menu.mode == 0 {
+                        "saveBase0.png"
+                    } else {
+                        "loadBase0.png"
+                    };
+                    sprites2
+                        .push(SpriteDraw {
+                            image: base.into(),
+                            rect: [0.0, 0.0, lw, lh],
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            color: ac,
+                        });
+                }
                 for (i, s) in menu.slots.iter().enumerate() {
-                    let r = SLOT_RECTS[i];
+                    let r = slot_rects[i];
                     let img = if s.exists {
                         s.thumb.to_string_lossy().into_owned()
                     } else {
@@ -2885,7 +3243,7 @@ impl Engine {
                     sprites2
                         .push(SpriteDraw {
                             image: img,
-                            rect: [r[0] + 10.0, r[1] + 11.0, 128.0, 80.0],
+                            rect: [r[0] + 10.0, r[1] + 8.0, 128.0, 80.0],
                             uv: [0.0, 0.0, 1.0, 1.0],
                             color: ac,
                         });
@@ -2911,10 +3269,10 @@ impl Engine {
                             &TextBox {
                                 ox: 0.0,
                                 oy: 0.0,
-                                rect: [r[0] + 152.0, r[1], r[2], r[3]],
+                                rect: [r[0] + 150.0, r[1] + 4.0, r[2] - 4.0, r[3]],
                             },
-                            20.0,
-                            10.0,
+                            19.0,
+                            8.0,
                             color,
                             false,
                             0,
@@ -2924,7 +3282,7 @@ impl Engine {
                     glyphs2.extend(quads);
                 }
                 if menu.selection >= 0 {
-                    let r = SLOT_RECTS[menu.selection as usize];
+                    let r = slot_rects[menu.selection as usize];
                     sprites2
                         .push(SpriteDraw {
                             image: "saveloadSelect.png".into(),
@@ -2932,61 +3290,110 @@ impl Engine {
                             uv: [0.0, 0.0, 1.0, 1.0],
                             color: ac,
                         });
+                    if menu.slots.get(menu.selection as usize).is_some_and(|s| s.exists) {
+                        let dr = crate::saveload::delete_btn_rect(menu.hd);
+                        sprites2.push(SpriteDraw {
+                            image: "~host-panel".into(),
+                            rect: [dr[0], dr[1], dr[2] - dr[0], dr[3] - dr[1]],
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            color: [0.75 * a, 0.2 * a, 0.2 * a, 0.9 * a],
+                        });
+                        let label = if is_chinese { "删除存档" } else { "Delete" };
+                        let quads = layout_ex(
+                            &mut self.atlas,
+                            vp,
+                            label,
+                            &TextBox { ox: 0.0, oy: 0.0, rect: [dr[0] + 16.0, dr[1] + 6.0, dr[2] - 8.0, dr[3]] },
+                            20.0,
+                            6.0,
+                            [1.0, 1.0, 1.0, a],
+                            true,
+                            0,
+                            None,
+                        ).quads;
+                        glyphs2.extend(quads);
+                    }
                 }
-                if menu.page <= 9 {
-                    let tab = format!("slpage0{}.png", menu.page);
-                    let (tw, u0) = if menu.mode == 0 {
-                        (78.0, 42.0 / 120.0)
-                    } else {
-                        (120.0, 0.0)
-                    };
-                    sprites2
-                        .push(SpriteDraw {
-                            image: tab,
-                            rect: [crate::saveload::tab_x(menu.mode), 580.0, tw, 40.0],
-                            uv: [u0, 0.0, tw / 120.0, 1.0],
+                if menu.hd {
+                    if menu.page <= 9 {
+                        sprites2.push(SpriteDraw {
+                            image: format!("saveload_Page{}.png", menu.page),
+                            rect: [65.0, 636.0, 208.0, 48.0],
+                            uv: [0.0, 0.0, 1.0, 1.0],
                             color: ac,
                         });
+                    }
+                    sprites2.push(SpriteDraw {
+                        image: "saveloadButtons.png".into(),
+                        rect: [444.0, 636.0, 356.0, 48.0],
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: ac,
+                    });
+                } else {
+                    if menu.page <= 9 {
+                        let tab = format!("slpage0{}.png", menu.page);
+                        let (tw, u0) = if menu.mode == 0 {
+                            (78.0, 42.0 / 120.0)
+                        } else {
+                            (120.0, 0.0)
+                        };
+                        sprites2
+                            .push(SpriteDraw {
+                                image: tab,
+                                rect: [crate::saveload::tab_x(menu.mode), 580.0, tw, 40.0],
+                                uv: [u0, 0.0, tw / 120.0, 1.0],
+                                color: ac,
+                            });
+                    }
+                    let left_on = menu.page >= 1 && (menu.mode != 0 || menu.page >= 2);
+                    let right_on = menu.page < 9;
+                    let seg = |x0: f32, x1: f32| SpriteDraw {
+                        image: "slmenu0.png".into(),
+                        rect: [512.0 + x0, 579.0, x1 - x0, 61.0],
+                        uv: [x0 / 512.0, 0.0, (x1 - x0) / 512.0, 1.0],
+                        color: ac,
+                    };
+                    if left_on {
+                        sprites2.push(seg(0.0, 128.0));
+                    }
+                    sprites2.push(seg(128.0, 176.0));
+                    if right_on {
+                        sprites2.push(seg(176.0, 280.0));
+                    }
+                    sprites2.push(seg(280.0, 512.0));
                 }
-                let left_on = menu.page >= 1 && (menu.mode != 0 || menu.page >= 2);
-                let right_on = menu.page < 9;
-                let seg = |x0: f32, x1: f32| SpriteDraw {
-                    image: "slmenu0.png".into(),
-                    rect: [512.0 + x0, 579.0, x1 - x0, 61.0],
-                    uv: [x0 / 512.0, 0.0, (x1 - x0) / 512.0, 1.0],
-                    color: ac,
-                };
-                if left_on {
-                    sprites2.push(seg(0.0, 128.0));
-                }
-                sprites2.push(seg(128.0, 176.0));
-                if right_on {
-                    sprites2.push(seg(176.0, 280.0));
-                }
-                sprites2.push(seg(280.0, 512.0));
             }
             Phase::Memories { hover } => {
                 sprites
                     .push(SpriteDraw {
                         image: "memories.png".into(),
-                        rect: [0.0, 0.0, 1024.0, 640.0],
+                        rect: [0.0, 0.0, lw, lh],
                         uv: [0.0, 0.0, 1.0, 1.0],
                         color: [1.0; 4],
                     });
                 for &i in hover.iter() {
-                    let r = MEMORIES_HIT[i];
-                    sprites
-                        .push(SpriteDraw {
-                            image: "memoriesOver.png".into(),
+                    let r = if hd_ui { MEMORIES_HIT_HD[i] } else { MEMORIES_HIT[i] };
+                    if self.eden_ui {
+                        sprites
+                            .push(SpriteDraw {
+                                image: "memoriesOver.png".into(),
+                                rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]],
+                                uv: [
+                                    r[0] / lw,
+                                    r[1] / lh,
+                                    (r[2] - r[0]) / lw,
+                                    (r[3] - r[1]) / lh,
+                                ],
+                                color: [1.0; 4],
+                            });
+                    } else {
+                        sprites.push(SpriteDraw {
+                            image: "~select-hover".into(),
                             rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]],
-                            uv: [
-                                r[0] / 1024.0,
-                                r[1] / 640.0,
-                                (r[2] - r[0]) / 1024.0,
-                                (r[3] - r[1]) / 640.0,
-                            ],
-                            color: [1.0; 4],
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            color: [1.0, 1.0, 1.0, 0.35],
                         });
+                    }
                 }
             }
             Phase::CgGallery(g) => {
@@ -2998,18 +3405,18 @@ impl Engine {
                             .request_image(name)
                             .ready()
                             .map(|i| i.logical_size())
-                            .unwrap_or((1024.0, 640.0));
-                        let x = (v.win_x as f32).clamp(0.0, (tw - 1024.0).max(0.0));
-                        let y = (v.win_y as f32).clamp(0.0, (th - 640.0).max(0.0));
+                            .unwrap_or((lw, lh));
+                        let x = (v.win_x as f32).clamp(0.0, (tw - lw).max(0.0));
+                        let y = (v.win_y as f32).clamp(0.0, (th - lh).max(0.0));
                         sprites
                             .push(SpriteDraw {
                                 image: name.to_string(),
-                                rect: [0.0, 0.0, 1024.0, 640.0],
+                                rect: [0.0, 0.0, lw, lh],
                                 uv: [
                                     x / tw,
                                     y / th,
-                                    1024.0_f32.min(tw) / tw,
-                                    640.0_f32.min(th) / th,
+                                    lw.min(tw) / tw,
+                                    lh.min(th) / th,
                                 ],
                                 color: [alpha, alpha, alpha, alpha],
                             });
@@ -3022,7 +3429,7 @@ impl Engine {
                         sprites
                             .push(SpriteDraw {
                                 image: base,
-                                rect: [0.0, 0.0, 1024.0, 640.0],
+                                rect: [0.0, 0.0, lw, lh],
                                 uv: [0.0, 0.0, 1.0, 1.0],
                                 color: ac,
                             });
@@ -3030,42 +3437,40 @@ impl Engine {
                         sprites
                             .push(SpriteDraw {
                                 image: "BLACK.png".into(),
-                                rect: [0.0, 0.0, 1024.0, 640.0],
+                                rect: [0.0, 0.0, lw, lh],
                                 uv: [0.0, 0.0, 1.0, 1.0],
                                 color: [a, a, a, a],
                             });
                     }
                     let sheet = format!("cgmode{}box.png", g.mode);
-                    let has_sheet = self
-                        .resources
-                        .request_image(&sheet)
-                        .ready()
-                        .is_some();
+                    let has_sheet = !g.hd
+                        && self
+                            .resources
+                            .request_image(&sheet)
+                            .ready()
+                            .is_some();
                     let seen = self.cg_seen.borrow();
-                    for cell in 0..25usize {
+                    for cell in 0..g.per_page() {
                         let Some(entry) = g.cell_entry(cell) else {
                             break;
                         };
-                        let (x, y) = (
-                            crate::cgmode::GRID_XS[cell % 5],
-                            crate::cgmode::GRID_YS[cell / 5],
-                        );
+                        let (x, y) = g.cell_xy(cell);
                         if has_sheet {
                             sprites
                                 .push(SpriteDraw {
                                     image: sheet.clone(),
                                     rect: [x, y, crate::cgmode::CELL_W, crate::cgmode::CELL_H],
                                     uv: [
-                                        x / 1024.0,
-                                        y / 640.0,
-                                        crate::cgmode::CELL_W / 1024.0,
-                                        crate::cgmode::CELL_H / 640.0,
+                                        x / lw,
+                                        y / lh,
+                                        crate::cgmode::CELL_W / lw,
+                                        crate::cgmode::CELL_H / lh,
                                     ],
                                     color: ac,
                                 });
                         }
                         let name = crate::cgmode::CgGallery::display_name(entry);
-                        if seen.contains(name) {
+                        if g.unlock_all || seen.contains(name) {
                             let thumb = format!("cgthumb\\{name}");
                             if self.resources.request_image(&thumb).ready().is_some() {
                                 sprites
@@ -3117,10 +3522,11 @@ impl Engine {
                     let page_img = format!("cgpage{}{:02}.png", g.mode, g.page + 1);
                     if let Some(img) = self.resources.request_image(&page_img).ready() {
                         let (pw, ph) = img.logical_size();
+                        let (px, py) = if g.hd { (64.0, 660.0) } else { (491.0, 575.0) };
                         sprites
                             .push(SpriteDraw {
                                 image: page_img,
-                                rect: [491.0, 575.0, pw, ph],
+                                rect: [px, py, pw, ph],
                                 uv: [0.0, 0.0, 1.0, 1.0],
                                 color: ac,
                             });
@@ -3131,7 +3537,7 @@ impl Engine {
                         sprites
                             .push(SpriteDraw {
                                 image: menu,
-                                rect: [1024.0 - mw, 640.0 - mh, mw, mh],
+                                rect: [lw - mw, lh - mh, mw, mh],
                                 uv: [0.0, 0.0, 1.0, 1.0],
                                 color: ac,
                             });
@@ -3146,21 +3552,26 @@ impl Engine {
                     sprites
                         .push(SpriteDraw {
                             image: base,
-                            rect: [0.0, 0.0, 1024.0, 640.0],
+                            rect: [0.0, 0.0, lw, lh],
                             uv: [0.0, 0.0, 1.0, 1.0],
                             color: ac,
                         });
                 }
                 if (0..16).contains(&m.highlight) {
+                    let (nx, ny) = if m.hd {
+                        (134.0, 102.0 + 32.0 * m.highlight as f32)
+                    } else {
+                        (99.0, 40.0 + 32.0 * m.highlight as f32)
+                    };
                     sprites
                         .push(SpriteDraw {
                             image: "musicNote.png".into(),
-                            rect: [99.0, 40.0 + 32.0 * m.highlight as f32, 10.0, 15.0],
+                            rect: [nx, ny, 10.0, 15.0],
                             uv: [0.0, 0.0, 1.0, 1.0],
                             color: ac,
                         });
                 }
-                if m.playing {
+                if m.playing && !m.hd {
                     let secs = m.elapsed;
                     draw_digits(
                         &mut sprites,
@@ -3226,15 +3637,24 @@ impl Engine {
                 sprites2
                     .push(SpriteDraw {
                         image: "configBase.png".into(),
-                        rect: [0.0, 0.0, 1024.0, 640.0],
+                        rect: [0.0, 0.0, lw, lh],
                         uv: [0.0, 0.0, 1.0, 1.0],
                         color: ac,
                     });
-                if let Some((x, y)) = match cfg.hover {
-                    Some(100) => Some((679.0, 541.0)),
-                    Some(101) => Some((803.0, 541.0)),
-                    _ => None,
-                } {
+                let hover_xy = if hd_ui {
+                    match cfg.hover {
+                        Some(100) => Some((584.0, 594.0)),
+                        Some(101) => Some((700.0, 594.0)),
+                        _ => None,
+                    }
+                } else {
+                    match cfg.hover {
+                        Some(100) => Some((679.0, 541.0)),
+                        Some(101) => Some((803.0, 541.0)),
+                        _ => None,
+                    }
+                };
+                if let Some((x, y)) = hover_xy {
                     let (cw, ch) = self
                         .resources
                         .request_image("circle.png")
@@ -3264,10 +3684,8 @@ impl Engine {
                     .ready()
                     .map(|i| i.logical_size())
                     .unwrap_or((15.0, 25.0));
-                for (i, &(_cmd, _hit_x0, base_x, y)) in crate::config::SLIDERS
-                    .iter()
-                    .enumerate()
-                {
+                let sliders = if hd_ui { crate::config::SLIDERS_HD } else { crate::config::SLIDERS };
+                for (i, &(_cmd, _hit_x0, base_x, y)) in sliders.iter().enumerate() {
                     let v = vals[i].clamp(0, 100);
                     let x = base_x + (200 * v / 100) as f32;
                     sprites2
@@ -3284,7 +3702,8 @@ impl Engine {
                     .ready()
                     .map(|i| i.logical_size())
                     .unwrap_or((21.0, 32.0));
-                for (i, &(x, y)) in crate::config::MUTE_CHECKS.iter().enumerate() {
+                let mute_checks: &[(f32, f32)] = if hd_ui { &crate::config::MUTE_CHECKS_HD } else { &crate::config::MUTE_CHECKS };
+                for (i, &(x, y)) in mute_checks.iter().enumerate() {
                     if [s.mute_bgm, s.mute_voice, s.mute_se][i] {
                         sprites2
                             .push(SpriteDraw {
@@ -3295,7 +3714,8 @@ impl Engine {
                             });
                     }
                 }
-                for (i, &(x, y)) in crate::config::VOICE_CHECKS.iter().enumerate() {
+                let voice_checks: &[(f32, f32)] = if hd_ui { &crate::config::VOICE_CHECKS_HD } else { &crate::config::VOICE_CHECKS };
+                for (i, &(x, y)) in voice_checks.iter().enumerate() {
                     if s.voice_chars[i] {
                         sprites2
                             .push(SpriteDraw {
@@ -3306,7 +3726,8 @@ impl Engine {
                             });
                     }
                 }
-                for &(cmd, x, y) in crate::config::CHECKS.iter() {
+                let checks = if hd_ui { crate::config::CHECKS_HD } else { crate::config::CHECKS };
+                for &(cmd, x, y) in checks.iter() {
                     if crate::config::check_state(&s, cmd) {
                         sprites2
                             .push(SpriteDraw {
@@ -3317,28 +3738,31 @@ impl Engine {
                             });
                     }
                 }
+                let (sm_x, sm_y) = if hd_ui {
+                    (318.0, if cfg.screen_mode == 0 { 168.0 } else { 122.0 })
+                } else {
+                    (415.0, if cfg.screen_mode == 0 { 112.0 } else { 68.0 })
+                };
                 sprites2
                     .push(SpriteDraw {
                         image: "checkmark.png".into(),
-                        rect: [
-                            415.0,
-                            if cfg.screen_mode == 0 { 112.0 } else { 68.0 },
-                            cw,
-                            ch,
-                        ],
+                        rect: [sm_x, sm_y, cw, ch],
                         uv: [0.0, 0.0, 1.0, 1.0],
                         color: ac,
                     });
                 drop(s);
-                let face_box = TextBox {
-                    ox: 0.0,
-                    oy: 0.0,
-                    rect: [129.0, 374.0, 361.0, 422.0],
-                };
-                let sample_box = TextBox {
-                    ox: 0.0,
-                    oy: 0.0,
-                    rect: [145.0, 418.0, 323.0, 500.0],
+                let (face_box, sample_box, sample_text) = if hd_ui {
+                    (
+                        TextBox { ox: 0.0, oy: 0.0, rect: [42.0, 422.0, 270.0, 466.0] },
+                        TextBox { ox: 0.0, oy: 0.0, rect: [48.0, 476.0, 244.0, 550.0] },
+                        if is_chinese { "夏空的英仙座\\n　字体预览" } else { "夏空のペルセウス\\n　フォント表示" },
+                    )
+                } else {
+                    (
+                        TextBox { ox: 0.0, oy: 0.0, rect: [129.0, 374.0, 361.0, 422.0] },
+                        TextBox { ox: 0.0, oy: 0.0, rect: [145.0, 418.0, 323.0, 500.0] },
+                        "地球で最後の\\n　　　　恋物語",
+                    )
                 };
                 glyphs2
                     .extend(
@@ -3361,7 +3785,7 @@ impl Engine {
                         layout_ex(
                                 &mut self.atlas,
                                 vp,
-                                "地球で最後の\\n　　　　恋物語",
+                                sample_text,
                                 &sample_box,
                                 22.0,
                                 10.0,
@@ -3385,7 +3809,7 @@ impl Engine {
                 );
                 if self.backlog.is_none() && self.scene.borrow().movie.is_none() {
                     let play_mode = self.settings.borrow().play_mode;
-                    if let Some((rect, a)) = self.game_menu.back_draw() {
+                    if let Some((rect, a)) = self.game_menu.back_draw_offset(gm_dx, gm_dy) {
                         let base = if play_mode != 0 {
                             "gameMenuBackAuto.png"
                         } else {
@@ -3400,7 +3824,7 @@ impl Engine {
                             });
                     }
                     for i in 0..crate::gamemenu::BUTTONS.len() {
-                        if let Some((rect, a)) = self.game_menu.button_draw(i) {
+                        if let Some((rect, a)) = self.game_menu.button_draw_offset(i, gm_dx, gm_dy) {
                             let name = if i == 0 && play_mode != 0 {
                                 "gameMenuAuto.png"
                             } else {
@@ -3420,14 +3844,14 @@ impl Engine {
                     sprites
                         .push(SpriteDraw {
                             image: "backlogGauge.png".into(),
-                            rect: GAUGE_RECT,
+                            rect: gauge_rect_for(lw, lh),
                             uv: [0.0, 0.0, 1.0, 1.0],
                             color: [1.0; 4],
                         });
                     sprites
                         .push(SpriteDraw {
                             image: "ball.png".into(),
-                            rect: [1008.0, view.ball_y(), 14.0, 14.0],
+                            rect: [lw - 16.0, view.ball_y_for(lh), 14.0, 14.0],
                             uv: [0.0, 0.0, 1.0, 1.0],
                             color: [1.0; 4],
                         });
@@ -3436,7 +3860,7 @@ impl Engine {
                     sprites
                         .push(SpriteDraw {
                             image: name.clone(),
-                            rect: [0.0, 608.0, 20.0, 32.0],
+                            rect: [0.0, lh - 32.0, 20.0, 32.0],
                             uv: [0.0, 0.0, 1.0, 1.0],
                             color: [1.0; 4],
                         });
@@ -3471,19 +3895,107 @@ impl Engine {
     fn bg_sprite(&self, bg: &crate::scene::BgSlot) -> SpriteDraw {
         self.bg_sprite_alpha(bg, 1.0)
     }
+    fn push_stage_layers(
+        &self,
+        stage: &crate::scene::StageLayers,
+        alpha: f32,
+        sprites: &mut Vec<SpriteDraw>,
+        draw_cg_anim: bool,
+    ) {
+        let (lw, lh) = (self.logical_w, self.logical_h);
+        if let Some(bg) = &stage.bg {
+            sprites.push(self.bg_sprite_alpha(bg, alpha));
+            if draw_cg_anim {
+                let scene = self.scene.borrow();
+                self.push_cg_patches(&scene, sprites);
+            }
+        }
+        let (bg_x, bg_y) = stage.bg.as_ref().map(|b| (b.win_x as f32, b.win_y as f32)).unwrap_or((0.0, 0.0));
+        for stand in &stage.stands {
+            let Some(img) = self.resources.request_image(&stand.resource).ready() else {
+                continue;
+            };
+            let [ol, or, _ot, ob] = img.offsets;
+            if ol == 0 && or == 0 && ob == 0 && stand.x == 0 && stand.y_off == 0 && img.logical_w >= lw {
+                let (tw, th) = img.logical_size();
+                let sx = bg_x.clamp(0.0, (tw - lw).max(0.0));
+                let sy = bg_y.clamp(0.0, (th - lh).max(0.0));
+                sprites.push(SpriteDraw {
+                    image: stand.resource.clone(),
+                    rect: [0.0, 0.0, lw, lh],
+                    uv: [sx / tw, sy / th, lw.min(tw) / tw, lh.min(th) / th],
+                    color: [alpha; 4],
+                });
+            } else {
+                let full_w = ol as f32 + img.logical_w + or as f32;
+                let draw_x = stand.x as f32 - full_w * 0.5 + ol as f32;
+                let draw_y = lh + stand.y_off as f32 - ob as f32 - img.logical_h;
+                sprites.push(SpriteDraw {
+                    image: stand.resource.clone(),
+                    rect: [draw_x, draw_y, img.logical_w, img.logical_h],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [alpha; 4],
+                });
+            }
+        }
+        for name in &stage.fg_layers {
+            let Some(img) = self.resources.request_image(name).ready() else {
+                continue;
+            };
+            let (tw, th) = img.logical_size();
+            if tw >= lw && th >= lh {
+                let sx = (stage.fg_x as f32).clamp(0.0, (tw - lw).max(0.0));
+                let sy = (stage.fg_y as f32).clamp(0.0, (th - lh).max(0.0));
+                sprites.push(SpriteDraw {
+                    image: name.clone(),
+                    rect: [0.0, 0.0, lw, lh],
+                    uv: [sx / tw, sy / th, lw.min(tw) / tw, lh.min(th) / th],
+                    color: [alpha; 4],
+                });
+            } else {
+                let [ol, or, _ot, ob] = img.offsets;
+                let draw_x = if ol != 0 || or != 0 {
+                    lw * 0.5 - (ol as f32 + tw + or as f32) * 0.5 + ol as f32
+                } else {
+                    (lw - tw) * 0.5
+                };
+                let draw_y = if ob != 0 { lh - ob as f32 - th } else { lh - th };
+                sprites.push(SpriteDraw {
+                    image: name.clone(),
+                    rect: [draw_x, draw_y, tw, th],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [alpha; 4],
+                });
+            }
+        }
+        if let Some(prefix) = &stage.fg_prefix {
+            if let Some(img) = self.resources.request_image(prefix).ready() {
+                let (tw, th) = img.logical_size();
+                let sx = (stage.fg_x as f32).clamp(0.0, (tw - lw).max(0.0));
+                let sy = (stage.fg_y as f32).clamp(0.0, (th - lh).max(0.0));
+                sprites.push(SpriteDraw {
+                    image: prefix.clone(),
+                    rect: [0.0, 0.0, lw, lh],
+                    uv: [sx / tw, sy / th, lw.min(tw) / tw, lh.min(th) / th],
+                    color: [alpha; 4],
+                });
+            }
+        }
+    }
     fn push_cg_patches(&self, scene: &Scene, sprites: &mut Vec<SpriteDraw>) {
         let (Some(bg), Some(anim), Some(ani)) = (&scene.bg, &scene.cg_anim, &self.cg_ani)
         else {
             return;
         };
+        let (lw, lh) = (self.logical_w, self.logical_h);
         let (tw, th) = self
             .resources
             .request_image(&bg.name)
             .ready()
             .map(|i| i.logical_size())
-            .unwrap_or((1024.0, 640.0));
-        let win_x = (bg.win_x as f32).clamp(0.0, (tw - 1024.0).max(0.0));
-        let win_y = (bg.win_y as f32).clamp(0.0, (th - 640.0).max(0.0));
+            .unwrap_or((lw, lh));
+        let win_x = (bg.win_x as f32).clamp(0.0, (tw - lw).max(0.0));
+        let win_y = (bg.win_y as f32).clamp(0.0, (th - lh).max(0.0));
         let push_patch = |sprites: &mut Vec<SpriteDraw>, label: &str| {
             let Some(idx) = ani.frames.iter().position(|f| f.label == label) else {
                 return;
@@ -3496,7 +4008,7 @@ impl Engine {
             };
             let x = frame_x - win_x;
             let y = frame_y - win_y;
-            if x + w <= 0.0 || x >= 1024.0 || y + h <= 0.0 || y >= 640.0 {
+            if x + w <= 0.0 || x >= lw || y + h <= 0.0 || y >= lh {
                 return;
             }
             sprites
@@ -3517,18 +4029,19 @@ impl Engine {
         }
     }
     fn bg_sprite_alpha(&self, bg: &crate::scene::BgSlot, alpha: f32) -> SpriteDraw {
+        let (lw, lh) = (self.logical_w, self.logical_h);
         let (tw, th) = self
             .resources
             .request_image(&bg.name)
             .ready()
             .map(|i| i.logical_size())
-            .unwrap_or((1024.0, 640.0));
-        let x = (bg.win_x as f32).clamp(0.0, (tw - 1024.0).max(0.0));
-        let y = (bg.win_y as f32).clamp(0.0, (th - 640.0).max(0.0));
+            .unwrap_or((lw, lh));
+        let x = (bg.win_x as f32).clamp(0.0, (tw - lw).max(0.0));
+        let y = (bg.win_y as f32).clamp(0.0, (th - lh).max(0.0));
         SpriteDraw {
             image: bg.name.clone(),
-            rect: [0.0, 0.0, 1024.0, 640.0],
-            uv: [x / tw, y / th, 1024.0_f32.min(tw) / tw, 640.0_f32.min(th) / th],
+            rect: [0.0, 0.0, lw, lh],
+            uv: [x / tw, y / th, lw.min(tw) / tw, lh.min(th) / th],
             color: [alpha, alpha, alpha, alpha],
         }
     }
@@ -3537,10 +4050,12 @@ fn scale_frame_draw(
     draw: &mut FrameDraw,
     mask: Option<&mut MaskTransitionDraw>,
     inset: f32,
+    logical_w: f32,
+    logical_h: f32,
 ) {
-    let inset = inset.clamp(0.0, 319.0);
-    let sx = (1024.0 - 2.0 * inset).max(1.0) / 1024.0;
-    let sy = (640.0 - 2.0 * inset).max(1.0) / 640.0;
+    let inset = inset.clamp(0.0, logical_h * 0.5 - 1.0);
+    let sx = (logical_w - 2.0 * inset).max(1.0) / logical_w;
+    let sy = (logical_h - 2.0 * inset).max(1.0) / logical_h;
     let scale = |rect: &mut [f32; 4]| {
         rect[0] = inset + rect[0] * sx;
         rect[1] = inset + rect[1] * sy;
@@ -3584,9 +4099,6 @@ fn translate_frame_draw(
         mask.rect[1] += dy;
     }
 }
-fn sdraw(name: &str) -> SpriteDraw {
-    SpriteDraw::full(name)
-}
 fn panel_asset(mode: i64) -> &'static str {
     match mode {
         1 => "msgPanel.png",
@@ -3609,7 +4121,7 @@ fn panel_text_visible(mode: i64) -> bool {
     mode != 0
 }
 #[allow(clippy::too_many_arguments)]
-fn push_panel_layer(
+fn push_panel_layer_ex(
     atlas: &mut GlyphAtlas,
     resources: &dyn ResourceStore,
     frame_no: u64,
@@ -3618,12 +4130,18 @@ fn push_panel_layer(
     glyphs: &mut Vec<GlyphQuad>,
     message: Option<&crate::scene::MessageState>,
     mode: i64,
+    panel1_name: &str,
+    panel1_rect: [f32; 4],
+    hd: bool,
+    font_size: f32,
+    ruby_size: f32,
     alpha: f32,
     awaiting: bool,
 ) {
     if !panel_text_visible(mode) || alpha <= 0.0 {
         return;
     }
+    let (lw, lh) = (vp.logical_w, vp.logical_h);
     let (
         panel_img,
         panel_rect,
@@ -3631,20 +4149,23 @@ fn push_panel_layer(
         name_box,
     ): (&str, [f32; 4], &TextBox, Option<&TextBox>) = match mode {
         1 => {
-            (
-                panel_asset(1),
-                panel_rect_for_mode(1),
-                &MSG_BOX_PANEL1,
-                Some(&NAME_BOX_PANEL1),
-            )
+            if hd {
+                (panel1_name, panel1_rect, &MSG_BOX_HD, Some(&NAME_BOX_HD))
+            } else {
+                (panel1_name, panel1_rect, &MSG_BOX_PANEL1, Some(&NAME_BOX_PANEL1))
+            }
         }
         2 => {
-            (panel_asset(2), panel_rect_for_mode(2), &MSG_BOX_FULL, Some(&NAME_BOX_FULL))
+            if hd {
+                (panel_asset(2), [0.0, 0.0, lw, lh], &MSG_BOX_HD_FULL, Some(&NAME_BOX_HD_FULL))
+            } else {
+                (panel_asset(2), panel_rect_for_mode(2), &MSG_BOX_FULL, Some(&NAME_BOX_FULL))
+            }
         }
-        3 => (panel_asset(3), panel_rect_for_mode(3), &MSG_BOX_BAR, Some(&NAME_BOX_BAR)),
-        5 => (panel_asset(5), panel_rect_for_mode(5), &MSG_BOX_BAR, Some(&NAME_BOX_BAR)),
-        4 => (panel_asset(4), panel_rect_for_mode(4), &MSG_BOX_FULL2, None),
-        6 => (panel_asset(6), panel_rect_for_mode(6), &MSG_BOX_BAR, Some(&NAME_BOX_BAR)),
+        3 => (panel_asset(3), [0.0, lh - 75.0, lw, 75.0], &MSG_BOX_BAR, Some(&NAME_BOX_BAR)),
+        5 => (panel_asset(5), [0.0, lh - 75.0, lw, 75.0], &MSG_BOX_BAR, Some(&NAME_BOX_BAR)),
+        4 => (panel_asset(4), [0.0, 0.0, lw, lh], if hd { &MSG_BOX_HD_FULL } else { &MSG_BOX_FULL2 }, None),
+        6 => (panel_asset(6), [0.0, lh - 75.0, lw, 75.0], &MSG_BOX_BAR, Some(&NAME_BOX_BAR)),
         _ => return,
     };
     sprites
@@ -3662,10 +4183,10 @@ fn push_panel_layer(
             vp,
             shown,
             box_,
-            22.0,
-            10.0,
+            font_size,
+            ruby_size,
             [1.0; 4],
-            false,
+            hd,
             0,
             None,
         );
@@ -3674,14 +4195,14 @@ fn push_panel_layer(
         }
         glyphs.extend(out.quads);
     }
-    let first_line = usize::from(name.is_some() && mode == 1);
+    let first_line = usize::from(!hd && name.is_some() && mode == 1);
     let mut body = layout_ex(
         atlas,
         vp,
         &msg.body,
         msg_box,
-        22.0,
-        10.0,
+        font_size,
+        ruby_size,
         [1.0; 4],
         true,
         first_line,
@@ -3802,7 +4323,14 @@ fn viewer_skip_missing(resources: &dyn ResourceStore, g: &mut CgGallery) {
         v.advance();
     }
 }
-fn gallery_scroll(resources: &dyn ResourceStore, g: &mut CgGallery, dx: i32, dy: i32) {
+fn gallery_scroll_for(
+    resources: &dyn ResourceStore,
+    g: &mut CgGallery,
+    dx: i32,
+    dy: i32,
+    logical_w: i32,
+    logical_h: i32,
+) {
     let Some(v) = &mut g.viewer else { return };
     let Some(name) = v.current().map(|s| s.to_string()) else {
         return;
@@ -3811,10 +4339,10 @@ fn gallery_scroll(resources: &dyn ResourceStore, g: &mut CgGallery, dx: i32, dy:
         .request_image(&name)
         .ready()
         .map(|i| (i.logical_w.round() as i32, i.logical_h.round() as i32))
-        .unwrap_or((1024, 640));
+        .unwrap_or((logical_w, logical_h));
     v.scroll(dx, dy);
-    v.win_x = v.win_x.clamp(0, (tw - 1024).max(0));
-    v.win_y = v.win_y.clamp(0, (th - 640).max(0));
+    v.win_x = v.win_x.clamp(0, (tw - logical_w).max(0));
+    v.win_y = v.win_y.clamp(0, (th - logical_h).max(0));
 }
 fn draw_digits(
     sprites: &mut Vec<SpriteDraw>,
@@ -3834,16 +4362,6 @@ fn draw_digits(
                 uv: [gw * *d as f32 / strip_w, 0.0, gw / strip_w, 1.0],
                 color,
             });
-    }
-}
-fn title_item_enabled(
-    progress: &std::collections::BTreeMap<String, String>,
-    item: usize,
-) -> bool {
-    match TITLE_MENU[item].0 {
-        "Memories" => global_flag(progress, "eden_D001"),
-        "Mosaic" => false,
-        _ => true,
     }
 }
 fn global_flag(
@@ -3906,11 +4424,36 @@ fn queue_exit(
     *pending_exit = true;
     requests.push_back(PlatformRequest::QueryWindowGeometry);
 }
-fn title_hit_test(x: f32, y: f32) -> Option<usize> {
-    TITLE_HIT.iter().position(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
+fn has_any_route_clear(progress: &std::collections::BTreeMap<String, String>) -> bool {
+    progress.iter().any(|(k, v)| {
+        let up = k.to_ascii_uppercase();
+        up.ends_with("_CLEAR")
+            && up != "OP_CLEAR"
+            && v.trim().parse::<i64>().map_or(false, |n| n != 0)
+    })
 }
-fn memories_hit_test(x: f32, y: f32) -> Option<usize> {
-    MEMORIES_HIT
+fn select_choice_rect(logical_w: f32, logical_h: f32, count: usize, index: usize) -> [f32; 4] {
+    let bw = 800.0_f32.min(logical_w - 80.0);
+    let bh = 52.0;
+    let gap = 18.0;
+    let total_h = count as f32 * bh + count.saturating_sub(1) as f32 * gap;
+    let start_y = ((logical_h * 0.42) - total_h * 0.5).max(40.0);
+    let x0 = (logical_w - bw) * 0.5;
+    let y0 = start_y + index as f32 * (bh + gap);
+    [x0, y0, x0 + bw, y0 + bh]
+}
+fn select_hit_test(logical_w: f32, logical_h: f32, count: usize, x: f32, y: f32) -> Option<usize> {
+    (0..count).find(|&i| in_rect(x, y, select_choice_rect(logical_w, logical_h, count, i)))
+}
+fn title_hit_test_for(hd: bool, x: f32, y: f32) -> Option<usize> {
+    let table = if hd { &TITLE_HIT_HD } else { &TITLE_HIT };
+    table
+        .iter()
+        .position(|r| r[2] > r[0] && x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
+}
+fn memories_hit_test_for(hd: bool, x: f32, y: f32) -> Option<usize> {
+    let table = if hd { &MEMORIES_HIT_HD } else { &MEMORIES_HIT };
+    table
         .iter()
         .position(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
         .filter(|&i| MEMORIES_MENU[i].1)

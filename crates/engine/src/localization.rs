@@ -106,6 +106,7 @@ pub(crate) fn bitmap(bytes: &[u8], original: Option<crate::vfs::Image>) -> Resul
     let delta = u32_at(2) == 0;
     ensure!((tail == 0 || !delta && tail == 2 && bytes[bytes.len() - 2..] == [0, 0]) && (delta || u32_at(2) as usize == bytes.len()), "BMP 数据长度不匹配");
     ensure!(u32_at(34) == 0 || u32_at(34) as usize == pixels + tail, "BMP 像素长度字段不匹配");
+    let offsets = original.as_ref().map_or([0; 4], |o| o.offsets);
     let mut rgba = if delta {
         let original = original.context("汉化 XOR 图像缺少原始 PAZ 图像")?;
         ensure!(original.w as usize == w && original.h as usize == h && original.rgba.len() == pixels, "汉化 XOR 与原始图像尺寸不符");
@@ -122,7 +123,7 @@ pub(crate) fn bitmap(bytes: &[u8], original: Option<crate::vfs::Image>) -> Resul
             }
         }
     }
-    Ok(crate::vfs::Image { w: w as u32, h: h as u32, logical_w: w as f32, logical_h: h as f32, rgba })
+    Ok(crate::vfs::Image { w: w as u32, h: h as u32, logical_w: w as f32, logical_h: h as f32, offsets, rgba })
 }
 #[cfg(test)]
 mod tests {
@@ -137,7 +138,7 @@ mod tests {
     fn full_and_xor_keep_reserved_alpha() {
         let full = bitmap(&bmp(58), None).unwrap();
         assert_eq!(full.rgba, [1, 2, 3, 0]);
-        let base = crate::vfs::Image { w: 1, h: 1, logical_w: 1., logical_h: 1., rgba: vec![4, 5, 6, 91] };
+        let base = crate::vfs::Image { w: 1, h: 1, logical_w: 1., logical_h: 1., offsets: [0; 4], rgba: vec![4, 5, 6, 91] };
         assert_eq!(bitmap(&bmp(0), Some(base)).unwrap().rgba, [5, 7, 5, 91]);
         assert!(bitmap(&bmp(0), None).is_err());
         assert!(bitmap(&bmp(58)[..55], None).is_err());

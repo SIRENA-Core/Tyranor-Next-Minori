@@ -194,7 +194,8 @@ impl ApplicationHandler for App {
                     return;
                 };
                 let size = w.inner_size();
-                let vp = Viewport::new(size.width, size.height);
+                let (lw, lh) = e.logical_size();
+                let vp = Viewport::with_logical(size.width, size.height, lw, lh);
                 let x = (t.location.x as f32 - vp.origin_x) / vp.scale;
                 let y = (t.location.y as f32 - vp.origin_y) / vp.scale;
                 e.input(InputEvent::PointerMoved { x, y });
@@ -212,7 +213,11 @@ impl ApplicationHandler for App {
                                 && (y - sy).abs() < 30.0
                             {
                                 let click_count =
-                                    if matches!(e.phase, eden_engine::Phase::SaveLoad(_)) {
+                                    if matches!(
+                                        e.phase,
+                                        eden_engine::Phase::SaveLoad(_)
+                                            | eden_engine::Phase::MusicMenu(_)
+                                    ) {
                                         2
                                     } else {
                                         1
@@ -224,12 +229,22 @@ impl ApplicationHandler for App {
                                         click_count,
                                     });
                                 }
+                            } else if id == t.id
+                                && t.phase == TouchPhase::Ended
+                                && e.is_backlog_open()
+                                && (y - sy).abs() >= 30.0
+                            {
+                                let step = if y > sy { 1.0 } else { -1.0 };
+                                e.input(InputEvent::WheelSteps { x: 0.0, y: step });
                             }
                         }
                     }
                     TouchPhase::Moved => {
                         if let Some((_, _, sx, sy, held)) = self.touch {
-                            if !held && ((x - sx).abs() > 30.0 || (y - sy).abs() > 30.0) {
+                            if !held
+                                && !e.is_backlog_open()
+                                && ((x - sx).abs() > 30.0 || (y - sy).abs() > 30.0)
+                            {
                                 self.touch = None;
                             }
                         }

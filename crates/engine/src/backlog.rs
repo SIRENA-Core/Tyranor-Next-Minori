@@ -4,6 +4,12 @@ use eden_vm::BacklogEntry;
 pub const GAUGE_RECT: [f32; 4] = [1006.0, 496.0, 1024.0, 640.0];
 pub const GAUGE_TRACK_TOP: f32 = 499.0;
 pub const GAUGE_TRACK_HEIGHT: f32 = 138.0;
+pub fn gauge_rect_for(logical_w: f32, logical_h: f32) -> [f32; 4] {
+    [logical_w - 18.0, logical_h - 144.0, logical_w, logical_h]
+}
+pub fn gauge_track_top_for(logical_h: f32) -> f32 {
+    logical_h - 141.0
+}
 #[derive(Debug, Clone)]
 pub struct BacklogView {
     entries: Vec<BacklogEntry>,
@@ -52,12 +58,18 @@ impl BacklogView {
         self.set_index(self.entries.len() - 1);
     }
     pub fn set_from_gauge_y(&mut self, y: f32) {
-        let ratio = ((y - GAUGE_TRACK_TOP) / GAUGE_TRACK_HEIGHT).clamp(0.0, 1.0);
+        self.set_from_gauge_y_for(y, 640.0);
+    }
+    pub fn set_from_gauge_y_for(&mut self, y: f32, logical_h: f32) {
+        let ratio = ((y - gauge_track_top_for(logical_h)) / GAUGE_TRACK_HEIGHT).clamp(0.0, 1.0);
         let max = self.entries.len().saturating_sub(1);
         self.set_index((ratio * max as f32).round() as usize);
     }
     pub fn ball_y(&self) -> f32 {
-        ((138 * self.index / self.entries.len()) as i32 - 7).clamp(0, 124) as f32 + 499.0
+        self.ball_y_for(640.0)
+    }
+    pub fn ball_y_for(&self, logical_h: f32) -> f32 {
+        ((138 * self.index / self.entries.len()) as i32 - 7).clamp(0, 124) as f32 + gauge_track_top_for(logical_h)
     }
     fn set_index(&mut self, index: usize) {
         self.index = index.min(self.entries.len() - 1);

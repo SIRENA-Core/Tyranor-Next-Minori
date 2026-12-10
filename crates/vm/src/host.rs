@@ -1,5 +1,6 @@
 use eden_formats::script::{
-    Effect, Message, Movie, Panel, PlayBgm, PlaySe, Raw, Stage, Transition,
+    CharCmd, Effect, Message, Movie, Panel, PlayBgm, PlaySe, Raw, ScrollXf, Select, Stage,
+    Transition,
 };
 pub trait Host {
     fn message(&mut self, msg: &Message, is_read: bool);
@@ -13,12 +14,16 @@ pub trait Host {
         false
     }
     fn stage(&mut self, s: &Stage);
+    fn char_cmd(&mut self, _c: &CharCmd) {}
+    fn select(&mut self, _s: &Select) {}
     fn transition(&mut self, t: &Transition);
     fn scroll_vh(&mut self, vertical: bool, a: i64, b: i64);
     fn scroll(&mut self, x: i64, y: i64, n: i64);
+    fn scroll_xf(&mut self, _s: &ScrollXf) {}
     fn end_scroll(&mut self, flag: bool) -> bool;
     fn shake_screen(&mut self, mode: &str, a: i64, b: i64);
     fn effect(&mut self, e: &Effect);
+    fn effect2(&mut self, _e: &Effect) {}
     fn play_bgm(&mut self, p: &PlayBgm);
     fn play_se(&mut self, p: &PlaySe);
     fn play_voice(&mut self, name: &str, rest: &[eden_formats::script::Arg]);

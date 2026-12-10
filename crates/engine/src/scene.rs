@@ -5,6 +5,28 @@ pub struct BgSlot {
     pub win_y: i64,
 }
 #[derive(Debug, Clone, PartialEq)]
+pub struct SceneStand {
+    pub resource: String,
+    pub x: i32,
+    pub y_off: i32,
+    pub z: i64,
+}
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PendingChar {
+    pub resource: Option<String>,
+    pub x: i32,
+    pub y_off: i32,
+}
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StageLayers {
+    pub bg: Option<BgSlot>,
+    pub stands: Vec<SceneStand>,
+    pub fg_layers: Vec<String>,
+    pub fg_prefix: Option<String>,
+    pub fg_x: i64,
+    pub fg_y: i64,
+}
+#[derive(Debug, Clone, PartialEq)]
 pub struct TrSpec {
     pub kind: i64,
     pub mask: Option<String>,
@@ -311,13 +333,26 @@ pub enum ScrollAnim {
     V { src: i64, target: i64, speed: i64, t: u32 },
     H { src: i64, target: i64, speed: i64, t: u32 },
     Xy { src_x: i64, src_y: i64, tx: i64, ty: i64, speed: i64, t: u32 },
+    Xf {
+        bg_x0: i64,
+        bg_y0: i64,
+        bg_x1: i64,
+        bg_y1: i64,
+        fg_x0: i64,
+        fg_y0: i64,
+        fg_x1: i64,
+        fg_y1: i64,
+        ticks: u32,
+        t: u32,
+    },
 }
 impl ScrollAnim {
     fn t(&self) -> u32 {
         match self {
             ScrollAnim::V { t, .. }
             | ScrollAnim::H { t, .. }
-            | ScrollAnim::Xy { t, .. } => *t,
+            | ScrollAnim::Xy { t, .. }
+            | ScrollAnim::Xf { t, .. } => *t,
         }
     }
 }
@@ -407,29 +442,44 @@ impl FireflyParticle {
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Firefly {
+    pub prefix: String,
     pub particles: Vec<FireflyParticle>,
     pub max_count: usize,
     pub base_life: i64,
     pub alpha: u16,
+    pub fading_out: bool,
     fade_accumulator: u32,
     clock: u32,
     last_update: Option<u32>,
 }
 impl Firefly {
     pub fn new(count: i64, life: i64) -> Self {
-        let count = count.max(0) as usize;
+        Self::with_prefix("Firefly", count, life)
+    }
+    pub fn with_prefix(prefix: &str, count: i64, life: i64) -> Self {
+        let count = count.clamp(0, 256) as usize;
         let base_life = life.unsigned_abs().max(1) as i64;
         Firefly {
+            prefix: prefix.to_string(),
             particles: (0..count).map(|_| FireflyParticle::new(base_life)).collect(),
             max_count: count,
             base_life,
             alpha: 0,
+            fading_out: false,
             fade_accumulator: 0,
             clock: 0,
             last_update: None,
         }
     }
-    pub fn tick(&mut self) {
+    pub fn image_name(&self, texture: usize) -> String {
+        let suffix = match texture % 3 {
+            0 => "S.png",
+            1 => "M.png",
+            _ => "L.png",
+        };
+        format!("{}{suffix}", self.prefix)
+    }
+    pub fn tick(&mut self) -> bool {
         const DRAW_INTERVAL: u32 = 10;
         self.clock = self.clock.wrapping_add(1);
         let elapsed = match self.last_update {
@@ -437,35 +487,111 @@ impl Firefly {
             Some(last) => {
                 let elapsed = self.clock.abs_diff(last);
                 if elapsed < DRAW_INTERVAL {
-                    return;
+                    return true;
                 }
                 if elapsed > 20 { DRAW_INTERVAL } else { elapsed }
             }
         };
         self.last_update = Some(self.clock);
-        self.fade_accumulator = self.fade_accumulator.saturating_add(elapsed);
-        let step = (self.fade_accumulator >> 4) as u16;
-        self.alpha = self.alpha.saturating_add(step).min(256);
+        if self.fading_out {
+            self.alpha = self.alpha.saturating_sub(16);
+            if self.alpha == 0 {
+                return false;
+            }
+        } else {
+            self.fade_accumulator = self.fade_accumulator.saturating_add(elapsed);
+            let step = (self.fade_accumulator >> 4) as u16;
+            self.alpha = self.alpha.saturating_add(step).min(256);
+        }
         for particle in &mut self.particles {
             particle.tick(elapsed as i64);
         }
+        true
     }
 }
 pub const FIREFLY_IMAGES: [&str; 3] = ["FireflyS.png", "FireflyM.png", "FireflyL.png"];
+pub const SNOW_IMAGES: [&str; 3] = ["snowS.png", "snowM.png", "snowL.png"];
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnowParticle {
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+    pub texture: usize,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnowEffect {
+    pub particles: Vec<SnowParticle>,
+    pub alpha: u16,
+    pub fading_out: bool,
+}
+impl SnowEffect {
+    pub fn new(count: usize) -> Self {
+        let particles = (0..count)
+            .map(|_| {
+                let tex = (rand_u32() % 3) as usize;
+                SnowParticle {
+                    x: (rand_u32() % 1400) as f32 - 60.0,
+                    y: (rand_u32() % 800) as f32 - 40.0,
+                    vx: -0.35 - (rand_u32() % 40) as f32 * 0.015,
+                    vy: 0.7 + (tex as f32) * 0.45 + (rand_u32() % 20) as f32 * 0.02,
+                    texture: tex,
+                }
+            })
+            .collect();
+        SnowEffect {
+            particles,
+            alpha: 0,
+            fading_out: false,
+        }
+    }
+    pub fn tick(&mut self) -> bool {
+        if self.fading_out {
+            self.alpha = self.alpha.saturating_sub(4);
+            if self.alpha == 0 {
+                return false;
+            }
+        } else {
+            self.alpha = self.alpha.saturating_add(4).min(255);
+        }
+        for p in &mut self.particles {
+            p.x += p.vx;
+            p.y += p.vy;
+            if p.y > 760.0 {
+                p.y = -24.0;
+                p.x = (rand_u32() % 1400) as f32;
+            }
+            if p.x < -40.0 {
+                p.x = 1320.0;
+            }
+        }
+        true
+    }
+}
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scene {
     pub runtime_error: Option<String>,
     pub bg: Option<BgSlot>,
     pub prev_bg: Option<BgSlot>,
+    pub stands: Vec<SceneStand>,
+    pub fg_layers: Vec<String>,
+    pub fg_prefix: Option<String>,
+    pub fg_x: i64,
+    pub fg_y: i64,
+    pub prev_stage: Option<StageLayers>,
+    pub pending_chars: std::collections::BTreeMap<i64, PendingChar>,
+    pub active_chars: std::collections::BTreeMap<i64, SceneStand>,
     pub tr: TrSpec,
     pub active_tr: Option<ActiveTr>,
     pub panel_mode: i64,
+    pub panel_override: Option<String>,
     pub panel_tr: Option<PanelTr>,
     pub message: Option<MessageState>,
     pub movie: Option<MovieState>,
     pub scroll: Option<ScrollAnim>,
     pub shake: Option<Shake>,
     pub firefly: Option<Firefly>,
+    pub snow: Option<SnowEffect>,
     pub cg_anim: Option<CgAnim>,
     pub msg_type_paused: bool,
     pub effect_tick: bool,
@@ -476,6 +602,14 @@ impl Default for Scene {
             runtime_error: None,
             bg: None,
             prev_bg: None,
+            stands: Vec::new(),
+            fg_layers: Vec::new(),
+            fg_prefix: None,
+            fg_x: 0,
+            fg_y: 0,
+            prev_stage: None,
+            pending_chars: std::collections::BTreeMap::new(),
+            active_chars: std::collections::BTreeMap::new(),
             tr: TrSpec {
                 kind: 0,
                 mask: None,
@@ -483,12 +617,14 @@ impl Default for Scene {
             },
             active_tr: None,
             panel_mode: 0,
+            panel_override: None,
             panel_tr: None,
             message: None,
             movie: None,
             scroll: None,
             shake: None,
             firefly: None,
+            snow: None,
             cg_anim: None,
             msg_type_paused: false,
             effect_tick: true,
@@ -500,12 +636,22 @@ impl Scene {
         self.tr = TrSpec { kind, mask, frames };
     }
     pub fn set_panel(&mut self, mode: i64, speed: i64) -> bool {
-        if self.panel_mode == mode {
+        self.set_panel_with_override(mode, speed, None)
+    }
+    pub fn set_panel_with_override(
+        &mut self,
+        mode: i64,
+        speed: i64,
+        override_img: Option<String>,
+    ) -> bool {
+        let same_img = self.panel_override == override_img;
+        if self.panel_mode == mode && same_img {
             return false;
         }
         let speed = if speed <= 0 { 16 } else { speed as u32 };
         let from = self.panel_mode;
         self.panel_mode = mode;
+        self.panel_override = override_img;
         self.panel_tr = Some(PanelTr {
             from,
             to: mode,
@@ -527,25 +673,149 @@ impl Scene {
         self.bg.as_ref().map(|b| (b.win_x, b.win_y)).unwrap_or((0, 0))
     }
     pub fn stage(&mut self, name: &str, x: i64, y: i64) {
+        self.stage_layers(
+            (!name.is_empty() && name != "*").then(|| BgSlot {
+                name: name.to_string(),
+                win_x: x,
+                win_y: y,
+            }),
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+    }
+    pub fn stage_native(&mut self, native: &eden_formats::native_stage::NativeStage) {
+        let bg = native.background.as_ref().map(|b| BgSlot {
+            name: b.resource.clone(),
+            win_x: b.x as i64,
+            win_y: b.y as i64,
+        });
+        let stands: Vec<SceneStand> = native
+            .stands
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| SceneStand {
+                resource: s.resource.clone(),
+                x: s.position,
+                y_off: s.resource_parameter,
+                z: idx as i64,
+            })
+            .collect();
+        let mut fg_layers = Vec::new();
+        for layer in [
+            &native.foreground.main,
+            &native.foreground.second,
+            &native.foreground.third,
+            &native.foreground.plus,
+        ] {
+            if let Some(name) = layer {
+                fg_layers.push(name.clone());
+            }
+        }
+        let fg_prefix = native.foreground.prefix.clone();
+        self.stage_layers(bg, stands, fg_layers, fg_prefix);
+    }
+    pub fn stage_layers(
+        &mut self,
+        new_bg: Option<BgSlot>,
+        mut stands: Vec<SceneStand>,
+        fg_layers: Vec<String>,
+        fg_prefix: Option<String>,
+    ) {
         self.finish_scroll();
         self.cg_anim = None;
-        let new_bg = BgSlot {
-            name: name.to_string(),
-            win_x: x,
-            win_y: y,
+        let old_stage = StageLayers {
+            bg: self.bg.clone(),
+            stands: self.stands.clone(),
+            fg_layers: self.fg_layers.clone(),
+            fg_prefix: self.fg_prefix.clone(),
+            fg_x: self.fg_x,
+            fg_y: self.fg_y,
         };
-        let old = self.bg.take().or_else(|| self.prev_bg.take());
-        if self.tr.frames > 0 && old.as_ref().is_some_and(|o| o.name != new_bg.name) {
-            self.prev_bg = old;
+        let old_has_content = old_stage.bg.is_some()
+            || !old_stage.stands.is_empty()
+            || !old_stage.fg_layers.is_empty()
+            || old_stage.fg_prefix.is_some();
+        let pending = std::mem::take(&mut self.pending_chars);
+        let mut new_active = std::collections::BTreeMap::new();
+        for (id, pc) in pending {
+            if let Some(resource) = pc.resource {
+                let stand = SceneStand {
+                    resource,
+                    x: pc.x,
+                    y_off: pc.y_off,
+                    z: id,
+                };
+                new_active.insert(id, stand.clone());
+                stands.push(stand);
+            }
+        }
+        stands.sort_by_key(|s| s.z);
+        self.active_chars = new_active;
+        let changed = old_stage.bg != new_bg
+            || old_stage.stands != stands
+            || old_stage.fg_layers != fg_layers
+            || old_stage.fg_prefix != fg_prefix;
+        if self.tr.frames > 0 && old_has_content && changed {
+            self.prev_bg = old_stage.bg.clone();
+            self.prev_stage = Some(old_stage);
             self.active_tr = Some(ActiveTr {
                 spec: self.tr.clone(),
                 t: 0,
             });
         } else {
             self.prev_bg = None;
+            self.prev_stage = None;
             self.active_tr = None;
         }
-        self.bg = Some(new_bg);
+        self.bg = new_bg;
+        self.stands = stands;
+        self.fg_layers = fg_layers;
+        self.fg_prefix = fg_prefix;
+        self.fg_x = 0;
+        self.fg_y = 0;
+    }
+    pub fn char_load(&mut self, id: i64, file: &str) {
+        let key = id.abs();
+        let entry = self.pending_chars.entry(key).or_default();
+        entry.resource = Some(file.to_string());
+    }
+    pub fn char_pos(&mut self, id: i64, x: i64, y: i64) {
+        let key = id.abs();
+        let entry = self.pending_chars.entry(key).or_default();
+        entry.x = x as i32;
+        entry.y_off = (-y) as i32;
+    }
+    pub fn char_keep(&mut self, id: i64) {
+        let key = id.abs();
+        if let Some(active) = self.active_chars.get(&key).cloned() {
+            self.pending_chars.insert(
+                key,
+                PendingChar {
+                    resource: Some(active.resource),
+                    x: active.x,
+                    y_off: active.y_off,
+                },
+            );
+        }
+    }
+    pub fn scroll_xf(&mut self, s: &eden_formats::script::ScrollXf) {
+        let ticks = (s.duration.max(10) / 10) as u32;
+        self.set_win(Some(s.bg_x0), Some(s.bg_y0));
+        self.fg_x = s.fg_x0;
+        self.fg_y = s.fg_y0;
+        self.scroll = Some(ScrollAnim::Xf {
+            bg_x0: s.bg_x0,
+            bg_y0: s.bg_y0,
+            bg_x1: s.bg_x1,
+            bg_y1: s.bg_y1,
+            fg_x0: s.fg_x0,
+            fg_y0: s.fg_y0,
+            fg_x1: s.fg_x1,
+            fg_y1: s.fg_y1,
+            ticks: ticks.max(1),
+            t: 0,
+        });
     }
     pub fn scroll_vh(&mut self, vertical: bool, target: i64, speed: i64) {
         let (x, y) = self.win();
@@ -590,14 +860,21 @@ impl Scene {
     pub fn finish_scroll(&mut self) {
         if let Some(sa) = self.scroll.take() {
             let (bg_x, bg_y) = self.win();
-            let (x, y) = match sa {
-                ScrollAnim::V { target, .. } => (bg_x, target),
-                ScrollAnim::H { target, .. } => (target, bg_y),
-                ScrollAnim::Xy { tx, ty, .. } => (tx, ty),
-            };
-            if let Some(bg) = &mut self.bg {
-                bg.win_x = x;
-                bg.win_y = y;
+            match sa {
+                ScrollAnim::V { target, .. } => self.set_win(Some(bg_x), Some(target)),
+                ScrollAnim::H { target, .. } => self.set_win(Some(target), Some(bg_y)),
+                ScrollAnim::Xy { tx, ty, .. } => self.set_win(Some(tx), Some(ty)),
+                ScrollAnim::Xf {
+                    bg_x1,
+                    bg_y1,
+                    fg_x1,
+                    fg_y1,
+                    ..
+                } => {
+                    self.set_win(Some(bg_x1), Some(bg_y1));
+                    self.fg_x = fg_x1;
+                    self.fg_y = fg_y1;
+                }
             }
         }
     }
@@ -631,10 +908,29 @@ impl Scene {
         self.shake.as_ref().is_some_and(|shake| !matches!(shake.mode, ShakeMode::Zoom))
     }
     pub fn start_firefly(&mut self, count: i64, life: i64) {
-        self.firefly = Some(Firefly::new(count, life));
+        self.start_firefly_prefix("Firefly", count, life);
+    }
+    pub fn start_firefly_prefix(&mut self, prefix: &str, count: i64, life: i64) {
+        self.firefly = Some(Firefly::with_prefix(prefix, count, life));
+    }
+    pub fn fadeout_effect(&mut self) {
+        if let Some(firefly) = &mut self.firefly {
+            firefly.fading_out = true;
+        }
     }
     pub fn end_effect(&mut self) {
         self.firefly = None;
+    }
+    pub fn start_snow(&mut self) {
+        self.snow = Some(SnowEffect::new(48));
+    }
+    pub fn fadeout_snow(&mut self) {
+        if let Some(snow) = &mut self.snow {
+            snow.fading_out = true;
+        }
+    }
+    pub fn end_effect2(&mut self) {
+        self.snow = None;
     }
     pub fn tick(&mut self) {
         if !self.msg_type_paused {
@@ -647,6 +943,7 @@ impl Scene {
             if tr.t >= tr.spec.frames {
                 self.active_tr = None;
                 self.prev_bg = None;
+                self.prev_stage = None;
             }
         }
         if let Some(tr) = &mut self.panel_tr {
@@ -717,6 +1014,46 @@ impl Scene {
                         })
                     }
                 }
+                ScrollAnim::Xf {
+                    bg_x0,
+                    bg_y0,
+                    bg_x1,
+                    bg_y1,
+                    fg_x0,
+                    fg_y0,
+                    fg_x1,
+                    fg_y1,
+                    ticks,
+                    ..
+                } => {
+                    if next_t >= ticks {
+                        self.set_win(Some(bg_x1), Some(bg_y1));
+                        self.fg_x = fg_x1;
+                        self.fg_y = fg_y1;
+                        None
+                    } else {
+                        let frac = next_t as f64 / ticks as f64;
+                        let bx = bg_x0 + ((bg_x1 - bg_x0) as f64 * frac).round() as i64;
+                        let by = bg_y0 + ((bg_y1 - bg_y0) as f64 * frac).round() as i64;
+                        let fx = fg_x0 + ((fg_x1 - fg_x0) as f64 * frac).round() as i64;
+                        let fy = fg_y0 + ((fg_y1 - fg_y0) as f64 * frac).round() as i64;
+                        self.set_win(Some(bx), Some(by));
+                        self.fg_x = fx;
+                        self.fg_y = fy;
+                        Some(ScrollAnim::Xf {
+                            bg_x0,
+                            bg_y0,
+                            bg_x1,
+                            bg_y1,
+                            fg_x0,
+                            fg_y0,
+                            fg_x1,
+                            fg_y1,
+                            ticks,
+                            t: next_t,
+                        })
+                    }
+                }
             };
             self.scroll = next;
         }
@@ -753,7 +1090,14 @@ impl Scene {
         }
         if self.effect_tick {
             if let Some(firefly) = &mut self.firefly {
-                firefly.tick();
+                if !firefly.tick() {
+                    self.firefly = None;
+                }
+            }
+            if let Some(snow) = &mut self.snow {
+                if !snow.tick() {
+                    self.snow = None;
+                }
             }
         }
     }
@@ -772,15 +1116,28 @@ impl Scene {
     ) -> Scene {
         let g = |k: &str| system.get(k).cloned().unwrap_or_default();
         let mut s = Scene::default();
-        let bg = g("stage_BGFilename");
-        if !bg.is_empty() {
-            s.stage(
-                &bg,
-                g("stage_BGX").parse().unwrap_or(0),
-                g("stage_BGY").parse().unwrap_or(0),
-            );
-            s.active_tr = None;
-            s.prev_bg = None;
+        let stage_tokens = g("stage_Tokens");
+        if !stage_tokens.is_empty() {
+            let tokens: Vec<String> = stage_tokens.split(' ').map(str::to_string).collect();
+            if let Ok(native) = eden_formats::native_stage::parse(&tokens) {
+                s.stage_native(&native);
+                s.active_tr = None;
+                s.prev_bg = None;
+                s.prev_stage = None;
+            }
+        }
+        if s.bg.is_none() {
+            let bg = g("stage_BGFilename");
+            if !bg.is_empty() && bg != "*" {
+                s.stage(
+                    &bg,
+                    g("stage_BGX").parse().unwrap_or(0),
+                    g("stage_BGY").parse().unwrap_or(0),
+                );
+                s.active_tr = None;
+                s.prev_bg = None;
+                s.prev_stage = None;
+            }
         }
         s.set_transition(
             g("tr_Method").parse().unwrap_or(0),

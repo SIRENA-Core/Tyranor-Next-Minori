@@ -90,6 +90,9 @@ fn main() -> anyhow::Result<()> {
                 }
                 vm.advance_input()
             }
+            Step::AwaitSelect => {
+                vm.choose_select(0);
+            }
             Step::WaitShake => vm.advance_shake(),
             Step::Ended => break,
         }

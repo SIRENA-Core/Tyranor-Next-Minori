@@ -67,6 +67,10 @@ fn in_rect(x: f32, y: f32, r: [f32; 4]) -> bool {
     x >= r[0] && x < r[2] && y >= r[1] && y < r[3]
 }
 pub fn button_hit(x: f32, y: f32) -> Option<usize> {
+    button_hit_offset(x, y, 0.0, 0.0)
+}
+pub fn button_hit_offset(x: f32, y: f32, dx: f32, dy: f32) -> Option<usize> {
+    let (x, y) = (x - dx, y - dy);
     BUTTONS
         .iter()
         .position(|&(bx, by, bw, bh)| x >= bx && x < bx + bw && y >= by && y < by + bh)
@@ -88,6 +92,9 @@ impl GameMenu {
         !matches!(self.state, MenuState::Collapsed)
     }
     pub fn back_draw(&self) -> Option<([f32; 4], f32)> {
+        self.back_draw_offset(0.0, 0.0)
+    }
+    pub fn back_draw_offset(&self, dx: f32, dy: f32) -> Option<([f32; 4], f32)> {
         let (w, h) = (BACK_WH.0 as i32, BACK_WH.1 as i32);
         let (pw, ph, alpha) = match self.state {
             MenuState::Collapsed => return None,
@@ -104,15 +111,19 @@ impl GameMenu {
                 (pw, ph, 255)
             }
         };
-        let x = (1018 - pw) as f32;
-        let y = (625 - ph) as f32;
+        let x = (1018 - pw) as f32 + dx;
+        let y = (625 - ph) as f32 + dy;
         Some(([x, y, pw as f32, ph as f32], alpha as f32 / 255.0))
     }
     pub fn button_draw(&self, i: usize) -> Option<([f32; 4], f32)> {
+        self.button_draw_offset(i, 0.0, 0.0)
+    }
+    pub fn button_draw_offset(&self, i: usize, dx: f32, dy: f32) -> Option<([f32; 4], f32)> {
         if self.state != MenuState::Open {
             return None;
         }
         let (bx, by, bw, bh) = BUTTONS[i];
+        let (bx, by) = (bx + dx, by + dy);
         let rect = if self.btn_hover[i] {
             [bx - bw / 4.0, by - bh / 4.0, bw * 1.5, bh * 1.5]
         } else {
@@ -151,6 +162,16 @@ impl GameMenu {
         cursor: Option<(f32, f32)>,
         prohibit_save: bool,
     ) {
+        self.tick_offset(allowed, cursor, prohibit_save, 0.0, 0.0)
+    }
+    pub fn tick_offset(
+        &mut self,
+        allowed: bool,
+        cursor: Option<(f32, f32)>,
+        prohibit_save: bool,
+        dx: f32,
+        dy: f32,
+    ) {
         if !allowed && matches!(self.state, MenuState::Open | MenuState::Opening) {
             self.begin_close();
         }
@@ -174,7 +195,7 @@ impl GameMenu {
             MenuState::Open => {
                 if let Some((x, y)) = cursor {
                     for i in 0..5 {
-                        let hit = button_hit(x, y) == Some(i);
+                        let hit = button_hit_offset(x, y, dx, dy) == Some(i);
                         self.btn_hover[i] = hit
                             && !(prohibit_save && SAVE_GUARDED.contains(&i));
                     }
@@ -200,7 +221,20 @@ impl GameMenu {
         allowed: bool,
         prohibit_save: bool,
     ) -> MouseOutcome {
-        let corner = in_rect(x, y, CORNER);
+        self.mouse_offset(x, y, pressed, allowed, prohibit_save, 0.0, 0.0)
+    }
+    pub fn mouse_offset(
+        &mut self,
+        x: f32,
+        y: f32,
+        pressed: bool,
+        allowed: bool,
+        prohibit_save: bool,
+        dx: f32,
+        dy: f32,
+    ) -> MouseOutcome {
+        let (lx, ly) = (x - dx, y - dy);
+        let corner = in_rect(lx, ly, CORNER);
         match self.state {
             MenuState::Collapsed => {
                 if corner {
@@ -215,7 +249,7 @@ impl GameMenu {
                 MouseOutcome::None
             }
             MenuState::Open => {
-                let hit = button_hit(x, y);
+                let hit = button_hit_offset(x, y, dx, dy);
                 for i in 0..5 {
                     let h = hit == Some(i);
                     self.btn_hover[i] = h
@@ -236,7 +270,7 @@ impl GameMenu {
                     }
                     return MouseOutcome::Consumed;
                 }
-                if !in_rect(x, y, ZONE) {
+                if !in_rect(lx, ly, ZONE) {
                     self.begin_close();
                 }
                 MouseOutcome::None

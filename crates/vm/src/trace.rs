@@ -1,6 +1,7 @@
 use crate::host::Host;
 use eden_formats::script::{
-    Arg, Effect, Message, Movie, Panel, PlayBgm, PlaySe, Raw, Stage, Transition,
+    Arg, CharCmd, Effect, Message, Movie, Panel, PlayBgm, PlaySe, Raw, ScrollXf, Select, Stage,
+    Transition,
 };
 use eden_formats::ScriptIr;
 use std::collections::HashMap;
@@ -71,6 +72,13 @@ impl Host for TraceHost {
                 format!("stage layer={} file={} x={} y={}", s.layer, s.file, s.x, s.y),
             );
     }
+    fn char_cmd(&mut self, c: &CharCmd) {
+        self.trace.push(format!("char {c:?}"));
+    }
+    fn select(&mut self, s: &Select) {
+        let items: Vec<String> = s.choices.iter().map(|c| format!("{}:{}", c.text, c.target)).collect();
+        self.trace.push(format!("select [{}]", items.join(",")));
+    }
     fn transition(&mut self, t: &Transition) {
         self.trace
             .push(
@@ -84,6 +92,10 @@ impl Host for TraceHost {
     fn scroll(&mut self, x: i64, y: i64, n: i64) {
         self.trace.push(format!("scroll x={x} y={y} n={n}"));
     }
+    fn scroll_xf(&mut self, s: &ScrollXf) {
+        self.trace.push(format!("scroll_xf bg=({},{})->({},{}) fg=({},{})->({},{}) dur={} mode={}",
+            s.bg_x0, s.bg_y0, s.bg_x1, s.bg_y1, s.fg_x0, s.fg_y0, s.fg_x1, s.fg_y1, s.duration, s.mode));
+    }
     fn end_scroll(&mut self, flag: bool) -> bool {
         self.trace.push(format!("end_scroll flag={flag}"));
         false
@@ -96,6 +108,15 @@ impl Host for TraceHost {
             .push(
                 format!(
                     "effect name={} name2={} ints=[{}]", e.name, e.name2.as_ref().map(| a
+                    | a.to_string()).unwrap_or_else(|| "-".into()), args(& e.ints)
+                ),
+            );
+    }
+    fn effect2(&mut self, e: &Effect) {
+        self.trace
+            .push(
+                format!(
+                    "effect2 name={} name2={} ints=[{}]", e.name, e.name2.as_ref().map(| a
                     | a.to_string()).unwrap_or_else(|| "-".into()), args(& e.ints)
                 ),
             );

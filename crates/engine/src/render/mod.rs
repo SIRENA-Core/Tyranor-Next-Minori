@@ -6,19 +6,28 @@ pub const LOGICAL_H: f32 = 640.0;
 pub struct Viewport {
     pub phys_w: u32,
     pub phys_h: u32,
+    pub logical_w: f32,
+    pub logical_h: f32,
     pub scale: f32,
     pub origin_x: f32,
     pub origin_y: f32,
 }
 impl Viewport {
     pub fn new(phys_w: u32, phys_h: u32) -> Self {
+        Self::with_logical(phys_w, phys_h, LOGICAL_W, LOGICAL_H)
+    }
+    pub fn with_logical(phys_w: u32, phys_h: u32, logical_w: f32, logical_h: f32) -> Self {
+        let lw = logical_w.max(1.0);
+        let lh = logical_h.max(1.0);
         let (w, h) = (phys_w.max(1) as f32, phys_h.max(1) as f32);
-        let scale = (w / LOGICAL_W).min(h / LOGICAL_H).max(0.05);
-        let origin_x = (w - LOGICAL_W * scale) * 0.5;
-        let origin_y = (h - LOGICAL_H * scale) * 0.5;
+        let scale = (w / lw).min(h / lh).max(0.05);
+        let origin_x = (w - lw * scale) * 0.5;
+        let origin_y = (h - lh * scale) * 0.5;
         Viewport {
             phys_w,
             phys_h,
+            logical_w: lw,
+            logical_h: lh,
             scale,
             origin_x,
             origin_y,
@@ -45,8 +54,8 @@ impl Viewport {
     pub fn scissor(&self) -> (u32, u32, u32, u32) {
         let x = self.origin_x.max(0.0) as u32;
         let y = self.origin_y.max(0.0) as u32;
-        let w = (LOGICAL_W * self.scale).ceil() as u32;
-        let h = (LOGICAL_H * self.scale).ceil() as u32;
+        let w = (self.logical_w * self.scale).ceil() as u32;
+        let h = (self.logical_h * self.scale).ceil() as u32;
         (
             x,
             y,

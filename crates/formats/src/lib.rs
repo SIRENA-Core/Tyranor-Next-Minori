@@ -14,6 +14,7 @@ pub mod sqz;
 pub mod molebox_codec;
 pub mod molebox;
 pub mod mys;
+pub mod native_stage;
 pub use ani::{Ani, AniFrame};
 pub use paz::{
     FileRangeSource, PazArchive, PazEntry, PazError, PazHeader, PazIndex, PAZ_HEADER_LEN,
