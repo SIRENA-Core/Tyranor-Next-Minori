@@ -8,6 +8,7 @@ pub mod font;
 pub mod gamemenu;
 pub mod host;
 pub mod input;
+mod localization;
 pub mod music;
 pub mod platform;
 pub mod profile;

@@ -42,7 +42,7 @@ public final class MinoriActivity extends NativeActivity {
             .setNegativeButton("取消",(d,w)->commentState=0).setOnCancelListener(d->commentState=0).show();
     });}
     public void showMenu() {runOnUiThread(()->new AlertDialog.Builder(this).setTitle("Minori")
-        .setItems(new String[]{"存档","读档","设置","自动播放","快进","返回标题","退出到 TYN"},(d,w)->menu=w)
+        .setItems(new String[]{"存档","读档","设置","自动播放","快进","返回标题","退出到 TYN","回看记录"},(d,w)->menu=w)
         .setOnCancelListener(d->menu=-1).show());}
     public void showError(String message) {runOnUiThread(()->new AlertDialog.Builder(this).setTitle("Minori 引擎错误")
         .setMessage(message).setPositiveButton("返回 TYN",(d,w)->finish()).setOnCancelListener(d->finish()).show());}

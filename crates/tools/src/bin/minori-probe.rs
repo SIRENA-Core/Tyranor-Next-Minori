@@ -18,6 +18,20 @@ fn main() -> anyhow::Result<()> {
     println!("scripts parsed with includes: {}", scripts.len());
     println!("unsupported syntax counts (including repeated includes): {unknown:?}");
     if let Some(option) = args.next() {
+        if option == "--images" {
+            let list = args.next().ok_or_else(|| anyhow::anyhow!("missing image name list"))?;
+            anyhow::ensure!(std::fs::metadata(&list)?.len() <= 1024 * 1024, "image name list exceeds bound");
+            let names = std::fs::read_to_string(list)?;
+            let mut checked = 0;
+            for name in names.lines() {
+                let image = vfs.image(name).ok_or_else(|| anyhow::anyhow!("image decode/composition failed: {name}"))?;
+                println!("image {name}: {}x{}, {} RGBA bytes", image.w, image.h, image.rgba.len());
+                checked += 1;
+            }
+            anyhow::ensure!(vfs.localization_error().is_none(), "localized image read failed");
+            println!("images checked={checked}");
+            return Ok(());
+        }
         anyhow::ensure!(option == "--sqz", "unknown probe option");
         let group = args.next().ok_or_else(|| anyhow::anyhow!("missing archive group"))?;
         let group = match group.as_str() { "bg" => "bg", "st" => "st", "sys" => "sys", _ => anyhow::bail!("SQZ group must be bg/st/sys") };

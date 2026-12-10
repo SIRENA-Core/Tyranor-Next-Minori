@@ -1,5 +1,5 @@
 #![cfg(target_arch = "wasm32")]
-use eden_engine::audio::{AuxChannel, FadeTicks, MovieAudioStream};
+use eden_engine::audio::{AuxChannel, FadeTicks, MovieAudioStream, MAX_SE_CHANNELS, SE_CHANNEL_NAMES};
 use eden_engine::{AudioBackend, ResourceGroup, ResourceState, ResourceStore};
 use js_sys::{Float32Array, Promise, Uint8Array};
 use std::collections::HashMap;
@@ -35,6 +35,9 @@ extern "C" {
     #[wasm_bindgen(js_name = edenAudioSpectrum)]
     fn audio_spectrum(audio: &JsValue) -> Float32Array;
 }
+/// Channels that are not SE: background music, the voice line, and the three auxiliary
+/// slots. SE channels come from the shared `SE_CHANNEL_NAMES` table.
+const OTHER_CHANNELS: [&str; 5] = ["bgm", "voice", "aux-ui", "aux-bgm", "aux-voice"];
 pub fn create_state() -> Result<JsValue, String> {
     audio_create().map_err(js_error)
 }
@@ -121,16 +124,7 @@ impl WebAudioBackend {
         audio_stop(&self.state, channel, seconds);
     }
     fn process_pending(&mut self) {
-        const CHANNELS: [&str; 7] = [
-            "bgm",
-            "se1",
-            "se2",
-            "voice",
-            "aux-ui",
-            "aux-bgm",
-            "aux-voice",
-        ];
-        for channel in CHANNELS {
+        for channel in SE_CHANNEL_NAMES.iter().copied().chain(OTHER_CHANNELS) {
             let Some(pending) = self.pending.get(channel) else {
                 continue;
             };
@@ -208,14 +202,18 @@ impl AudioBackend for WebAudioBackend {
         name: &str,
         volume: i64,
         pan: i32,
-        se2: bool,
+        channel: usize,
         looping: bool,
         fade_in: FadeTicks,
         _fade_out: FadeTicks,
         muted: bool,
     ) {
+        let Some(channel) = SE_CHANNEL_NAMES.get(channel).copied() else {
+            log::warn!("SE 通道越界: {channel}（上限 {MAX_SE_CHANNELS}）");
+            return;
+        };
         self.queue(
-            if se2 { "se2" } else { "se1" },
+            channel,
             ResourceGroup::Se,
             name,
             volume,
@@ -225,8 +223,12 @@ impl AudioBackend for WebAudioBackend {
             muted,
         );
     }
-    fn stop_se(&mut self, se2: bool, fade: FadeTicks) {
-        self.stop(if se2 { "se2" } else { "se1" }, fade);
+    fn stop_se(&mut self, channel: usize, fade: FadeTicks) {
+        let Some(channel) = SE_CHANNEL_NAMES.get(channel).copied() else {
+            log::warn!("SE 通道越界: {channel}（上限 {MAX_SE_CHANNELS}）");
+            return;
+        };
+        self.stop(channel, fade);
     }
     fn play_voice(&mut self, name: &str, volume: i64, pan: i32) {
         self.queue("voice", ResourceGroup::Voice, name, volume, pan, false, None, false);
@@ -243,7 +245,7 @@ impl AudioBackend for WebAudioBackend {
         self.queue(channel, ResourceGroup::Sys, name, volume, 0, false, None, false);
     }
     fn stop_all(&mut self) {
-        for channel in ["bgm", "se1", "se2", "voice", "aux-ui", "aux-bgm", "aux-voice"] {
+        for channel in SE_CHANNEL_NAMES.iter().copied().chain(OTHER_CHANNELS) {
             self.stop(channel, None);
         }
     }

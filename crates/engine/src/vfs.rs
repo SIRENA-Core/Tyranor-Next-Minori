@@ -318,6 +318,8 @@ pub struct Vfs {
     archives: RefCell<HashMap<&'static str, Option<Rc<PazArchive>>>>,
     translations: RefCell<HashMap<&'static str, Option<Rc<PazArchive>>>>,
     chinese: bool,
+    localization: Option<crate::localization::LocalizationMount>,
+    localization_error: RefCell<Option<String>>,
     scripts: RefCell<HashMap<String, Option<Rc<ScriptIr>>>>,
     images: RefCell<ByteLru<Rc<Image>>>,
     anis: RefCell<ByteLru<Rc<Ani>>>,
@@ -342,11 +344,22 @@ impl Vfs {
         log::info!("Minori profile={}, entry={}, canvas={:?}", profile.id, profile.entry_script, profile.canvas);
         let language = std::env::var("MINORI_LANGUAGE").unwrap_or_else(|_| "auto".into());
         anyhow::ensure!(matches!(language.as_str(), "auto" | "ja" | "zh-CN"), "不支持的语言：{language}");
-        let chinese = language != "ja" && root.join("scr_cn.paz").is_file();
-        anyhow::ensure!(language != "zh-CN" || chinese, "游戏目录没有中文脚本归档 scr_cn.paz");
-        if chinese {
-            PazArchive::open_auto(&root.join("scr_cn.paz"), 0, false)?;
+        let paz_chinese = language != "ja" && root.join("scr_cn.paz").is_file();
+        let localization = if language != "ja" && !paz_chinese {
+            crate::localization::LocalizationMount::discover(&root, &scripts)?
+        } else { None };
+        let chinese = paz_chinese || localization.is_some();
+        anyhow::ensure!(language != "zh-CN" || chinese, "未发现可验证的中文脚本数据（PAZ 或 MYS）");
+        if paz_chinese {
+            // Validate every present translated archive before choosing Chinese.
+            for (group, slot) in SLOT_NAMES {
+                let path = root.join(format!("{group}_cn.paz"));
+                if path.is_file() { PazArchive::open_auto(&path, *slot, false)?; }
+            }
+            let movie = root.join("mov_cn.paz");
+            if movie.is_file() { PazArchive::open_auto(&movie, 9, true)?; }
         }
+        log::info!("Minori language={} source={}", if chinese { "zh-CN" } else { "ja" }, if localization.is_some() { "MYS" } else if paz_chinese { "PAZ" } else { "original" });
         let explicit_override = override_root.is_some();
         let override_root = override_root.unwrap_or_else(|| root.join("override"));
         let override_mount = if override_root.is_dir() {
@@ -364,6 +377,8 @@ impl Vfs {
             archives: RefCell::new(HashMap::from([("scr", Some(Rc::new(script_archive)))])),
             translations: RefCell::new(HashMap::new()),
             chinese,
+            localization,
+            localization_error: RefCell::new(None),
             scripts: RefCell::new(HashMap::new()),
             images: RefCell::new(ByteLru::new(IMAGE_CACHE_BUDGET)),
             anis: RefCell::new(ByteLru::new(ANI_CACHE_BUDGET)),
@@ -377,6 +392,12 @@ impl Vfs {
         self.override_mount.is_some()
     }
     pub fn is_chinese(&self) -> bool { self.chinese }
+    pub fn localization_error(&self) -> Option<String> { self.localization_error.borrow().clone() }
+    fn localization_failure(&self, name: &str, error: impl std::fmt::Display) {
+        let message = format!("汉化资源读取失败 {name}：{error}");
+        log::error!("{message}");
+        *self.localization_error.borrow_mut() = Some(message);
+    }
     pub fn has_script_overrides(&self) -> bool {
         self.chinese || self.override_mount
             .as_ref()
@@ -520,6 +541,16 @@ impl Vfs {
                     None
                 }
             }
+        } else if let Some(mount) = self.localization.as_ref().filter(|m| m.contains(&key)) {
+            match mount.read(&key) {
+                Ok(Some(bytes)) => {
+                    let (text, errors) = encoding_rs::GBK.decode_without_bom_handling(&bytes);
+                    if errors { self.localization_failure(&key, "GBK 编码无效"); return None; }
+                    Some(ScriptIr::parse(&text.replace('\t', " ")))
+                }
+                Ok(None) => { self.localization_failure(&key, "已匹配成员消失"); None }
+                Err(error) => { self.localization_failure(&key, error); None }
+            }
         } else {
             self.read_entry("scr", &key)
                 .map(|bytes| if self.translation_archive("scr").is_some_and(|archive| archive.find(&key).is_some()) {
@@ -579,10 +610,23 @@ impl Vfs {
                     break;
                 }
                 if let Some(bytes) = self.read_entry(group, resource_key) {
-                    img = decode_png(&bytes)
-                        .map_err(|e| log::warn!("PNG 解码失败 {resource_key}: {e}"))
-                        .ok()
-                        .map(Rc::new);
+                    if let Some(mount) = self.localization.as_ref().filter(|m| m.contains(resource_key)) {
+                        let localized = (|| -> anyhow::Result<Image> {
+                            let patch = mount.read(resource_key)?.ok_or_else(|| anyhow::anyhow!("MYS 成员消失"))?;
+                            if patch.starts_with(b"BM") {
+                                let base = if patch.get(2..6) == Some(&[0, 0, 0, 0]) { Some(decode_png(&bytes)?) } else { None };
+                                crate::localization::bitmap(&patch, base)
+                            } else { decode_png(&patch) }
+                        })();
+                        match localized {
+                            Ok(image) => img = Some(Rc::new(image)),
+                            Err(error) => { self.localization_failure(resource_key, error); return None; }
+                        }
+                    } else {
+                        img = decode_png(&bytes)
+                            .map_err(|e| log::warn!("PNG 解码失败 {resource_key}: {e}"))
+                            .ok().map(Rc::new);
+                    }
                     break;
                 }
             }

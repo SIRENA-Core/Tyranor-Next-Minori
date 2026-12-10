@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+pub const MAX_SE_CHANNELS: usize = 16;
+pub const SE_CHANNEL_NAMES: [&str; MAX_SE_CHANNELS] = ["se1","se2","se3","se4","se5","se6","se7","se8","se9","se10","se11","se12","se13","se14","se15","se16"];
+const SE_COMMAND_TAGS: [&str; MAX_SE_CHANNELS] = ["playSE","playSE2","playSE3","playSE4","playSE5","playSE6","playSE7","playSE8","playSE9","playSE10","playSE11","playSE12","playSE13","playSE14","playSE15","playSE16"];
 pub const KNOWN_TAGS: &[&str] = &[
     "setGlobal",
     "set",
@@ -355,11 +358,16 @@ impl PlayBgm {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlaySe {
     pub se2: bool,
+    #[serde(default)]
+    pub channel: usize,
     pub file: Arg,
     pub volume: Option<i64>,
     pub rest: Vec<Arg>,
 }
 impl PlaySe {
+    pub fn channel_index(&self) -> usize { if self.channel == 0 && self.se2 { 1 } else { self.channel } }
+    pub fn command_tag(&self) -> &'static str { SE_COMMAND_TAGS.get(self.channel_index()).copied().unwrap_or("playSE?") }
+
     pub fn looping(&self) -> bool {
         matches!(
             self.rest.first(), Some(Arg::Word(s)) if s.as_bytes().first() == Some(& b't')
@@ -553,7 +561,7 @@ impl NodeKind {
             NodeKind::Transition(_) => "transition",
             NodeKind::Wait(_) => "wait",
             NodeKind::PlayBgm(_) => "playBGM",
-            NodeKind::PlaySe(se) => if se.se2 { "playSE2" } else { "playSE" }
+            NodeKind::PlaySe(se) => se.command_tag(),
             NodeKind::Panel(_) => "panel",
             NodeKind::Pragma(_) => "pragma",
             NodeKind::Goto(_) => "goto",
@@ -654,7 +662,7 @@ impl NodeKind {
             NodeKind::PlaySe(p) => {
                 let mut parts = vec![p.file.to_string()];
                 parts.extend(p.rest.iter().map(|a| a.to_string()));
-                join(if p.se2 { ".playSE2" } else { ".playSE" }, &parts)
+                join(&format!(".{}", p.command_tag()), &parts)
             }
             NodeKind::Panel(p) => {
                 let parts: Vec<String> = p.args.iter().map(|a| a.to_string()).collect();
@@ -840,8 +848,11 @@ fn parse_command(tag: &str, args_str: &str) -> Option<NodeKind> {
                     })
                 })
         }
-        "playSE" | "playSE2" => {
-            parse_playse(tag == "playSE2", args).map(NodeKind::PlaySe)
+        tag if tag.starts_with("playSE") => {
+            let suffix = &tag[6..];
+            let channel = if suffix.is_empty() { 0 } else { suffix.parse::<usize>().ok()?.checked_sub(1)? };
+            if channel >= MAX_SE_CHANNELS { return None; }
+            parse_playse(channel, args).map(NodeKind::PlaySe)
         }
         "panel" => (!args.is_empty()).then_some(NodeKind::Panel(Panel { args })),
         "pragma" => {
@@ -1030,14 +1041,15 @@ fn split_body(s: &str) -> Vec<BodyToken> {
     }
     out
 }
-fn parse_playse(se2: bool, args: Vec<Arg>) -> Option<PlaySe> {
+fn parse_playse(channel: usize, args: Vec<Arg>) -> Option<PlaySe> {
     if args.is_empty() {
         return None;
     }
     let mut it = args.into_iter();
     let file = it.next().unwrap();
     Some(PlaySe {
-        se2,
+        se2: channel == 1,
+        channel,
         file,
         volume: None,
         rest: it.collect(),
@@ -1053,5 +1065,23 @@ mod optional_argument_tests {
         let NodeKind::Stage(stage) = &ir.nodes[0].kind else { panic!("stage"); };
         assert_eq!(stage.x, Arg::Int(7)); assert_eq!(stage.y, Arg::Int(0));
         assert!(matches!(ir.nodes[1].kind, NodeKind::Wait(_)));
+    }
+}
+
+#[cfg(test)]
+mod sound_channel_tests {
+    use super::*;
+    #[test]
+    fn numbered_sound_commands_roundtrip_without_aliasing_legacy_channels() {
+        for channel in 0..MAX_SE_CHANNELS {
+            let tag = SE_COMMAND_TAGS[channel];
+            let text = format!(".{tag} synthetic.ogg true");
+            let ir = ScriptIr::parse(&text);
+            let NodeKind::PlaySe(se) = &ir.nodes[0].kind else { panic!("{tag}"); };
+            assert_eq!(se.channel_index(), channel);
+            assert_eq!(ir.serialize().trim(), text);
+        }
+        assert!(matches!(ScriptIr::parse(".playSE0 synthetic.ogg").nodes[0].kind, NodeKind::Raw(_)));
+        assert!(matches!(ScriptIr::parse(".playSE17 synthetic.ogg").nodes[0].kind, NodeKind::Raw(_)));
     }
 }

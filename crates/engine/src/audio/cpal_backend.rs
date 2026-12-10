@@ -2,7 +2,7 @@ use super::mixer::{
     self, LoaderCmd, MixerShared, ResampBank, SlotKind, AUX_RESERVED, AUX_TEST_BGM,
     AUX_TEST_SE, AUX_TEST_VOICE, AUX_UI, SLOTS,
 };
-use super::{AudioBackend, AuxChannel, FadeTicks, MovieAudioStream};
+use super::{AudioBackend, AuxChannel, FadeTicks, MovieAudioStream, MAX_SE_CHANNELS};
 use crate::vfs::Vfs;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::cell::RefCell;
@@ -11,8 +11,9 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 const ACTIVE_BGM: usize = 0;
 const ACTIVE_VOICE: usize = 1;
-const ACTIVE_SE1: usize = 2;
-const ACTIVE_SE2: usize = 3;
+/// SE channels start after BGM and the voice line: SE channel `n` is `SE_BASE + n`.
+const SE_BASE: usize = 2;
+const ACTIVE_CHANNELS: usize = SE_BASE + MAX_SE_CHANNELS;
 pub struct CpalAudio {
     shared: Arc<MixerShared>,
     tx: Sender<LoaderCmd>,
@@ -20,7 +21,7 @@ pub struct CpalAudio {
     paused: bool,
     vfs: Rc<Vfs>,
     names: RefCell<[Option<String>; SLOTS]>,
-    active: RefCell<[Option<usize>; 4]>,
+    active: RefCell<[Option<usize>; ACTIVE_CHANNELS]>,
     cursor: usize,
 }
 impl CpalAudio {
@@ -95,7 +96,7 @@ impl CpalAudio {
             paused: false,
             vfs,
             names: RefCell::new(std::array::from_fn(|_| None)),
-            active: RefCell::new([None; 4]),
+            active: RefCell::new([None; ACTIVE_CHANNELS]),
             cursor: mixer::STREAM_SLOTS - 1,
         })
     }
@@ -211,13 +212,17 @@ impl AudioBackend for CpalAudio {
         name: &str,
         volume: i64,
         pan: i32,
-        se2: bool,
+        channel: usize,
         looping: bool,
         fade_in: FadeTicks,
         fade_out: FadeTicks,
         muted: bool,
     ) {
-        let channel = if se2 { ACTIVE_SE2 } else { ACTIVE_SE1 };
+        if channel >= MAX_SE_CHANNELS {
+            log::warn!("SE 通道越界: {channel}（上限 {MAX_SE_CHANNELS}）");
+            return;
+        }
+        let channel = SE_BASE + channel;
         if looping {
             if let Some(slot) = self.same_active_name(channel, name) {
                 self.shared.set_volume(slot, volume);
@@ -235,8 +240,12 @@ impl AudioBackend for CpalAudio {
             self.active.borrow_mut()[channel] = Some(slot);
         }
     }
-    fn stop_se(&mut self, se2: bool, fade: FadeTicks) {
-        self.stop_active(if se2 { ACTIVE_SE2 } else { ACTIVE_SE1 }, fade);
+    fn stop_se(&mut self, channel: usize, fade: FadeTicks) {
+        if channel >= MAX_SE_CHANNELS {
+            log::warn!("SE 通道越界: {channel}（上限 {MAX_SE_CHANNELS}）");
+            return;
+        }
+        self.stop_active(SE_BASE + channel, fade);
     }
     fn play_voice(&mut self, name: &str, volume: i64, pan: i32) {
         self.stop_active(ACTIVE_VOICE, None);
@@ -267,7 +276,7 @@ impl AudioBackend for CpalAudio {
     fn stop_all(&mut self) {
         self.shared.stop_all(&self.tx);
         *self.names.borrow_mut() = std::array::from_fn(|_| None);
-        *self.active.borrow_mut() = [None; 4];
+        *self.active.borrow_mut() = [None; ACTIVE_CHANNELS];
     }
     fn start_movie_audio(&mut self, stream: MovieAudioStream, volume: i64) -> bool {
         self.shared.stop(&self.tx, AUX_RESERVED);

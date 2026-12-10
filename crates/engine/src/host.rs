@@ -207,7 +207,7 @@ impl Host for EngineHost {
         let fade_in = positive_ticks(p.fade_in());
         let fade_out = positive_ticks(p.fade_out());
         if p.file == Arg::Star {
-            self.audio.borrow_mut().stop_se(p.se2, fade_out);
+            self.audio.borrow_mut().stop_se(p.channel_index(), fade_out);
             return;
         }
         let s = self.settings.borrow();
@@ -216,7 +216,7 @@ impl Host for EngineHost {
         drop(s);
         self.audio
             .borrow_mut()
-            .play_se(&name, vol, pan, p.se2, looping, fade_in, fade_out, mute);
+            .play_se(&name, vol, pan, p.channel_index(), looping, fade_in, fade_out, mute);
     }
     fn play_voice(&mut self, name: &str, _rest: &[Arg]) {
         if name != "*" {

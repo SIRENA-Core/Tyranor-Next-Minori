@@ -17,7 +17,9 @@ ron.workspace = true
 png.workspace = true
 log.workspace = true
 anyhow.workspace = true
+encoding_rs.workspace = true
 web-time.workspace = true
+zip = { version = "=7.2.0", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cpal.workspace = true

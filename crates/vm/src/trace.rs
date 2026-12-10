@@ -107,7 +107,7 @@ impl Host for TraceHost {
         self.trace
             .push(
                 format!(
-                    "play_se{} file={} vol={} rest=[{}]", if p.se2 { "2" } else { "" }, p
+                    "play_se{} file={} vol={} rest=[{}]", if p.channel_index() == 0 { String::new() } else { (p.channel_index() + 1).to_string() }, p
                     .file, p.volume.map(| v | v.to_string()).unwrap_or_else(|| "-"
                     .into()), args(& p.rest)
                 ),

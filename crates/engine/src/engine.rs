@@ -484,12 +484,12 @@ impl Engine {
         }
     }
     pub fn runtime_error(&self) -> Option<String> {
-        self.scene.borrow().runtime_error.clone().map(|message| {
+        self.scene.borrow().runtime_error.clone().or_else(|| self.native_vfs.as_ref().and_then(|vfs| vfs.localization_error())).map(|message| {
             self.vm.as_ref().map_or(message.clone(), |vm| format!("{message}\n{}:{}", vm.script_name(), vm.pc()))
         })
     }
     fn tick(&mut self) {
-        if self.scene.borrow().runtime_error.is_some() {
+        if self.runtime_error().is_some() {
             self.audio.borrow_mut().stop_all();
             return;
         }
@@ -592,7 +592,7 @@ impl Engine {
                     break;
                 }
                 let step = vm.step();
-                if self.scene.borrow().runtime_error.is_some() {
+                if self.scene.borrow().runtime_error.is_some() || self.native_vfs.as_ref().is_some_and(|vfs| vfs.localization_error().is_some()) {
                     self.audio.borrow_mut().stop_all();
                     return;
                 }
@@ -1071,9 +1071,10 @@ impl Engine {
         } else {
             audio.stop_bgm(None);
         }
-        for (key, se2) in [("se1_Filename", false), ("se2_Filename", true)] {
+        for channel in 0..crate::audio::MAX_SE_CHANNELS {
+            let key = format!("se{}_Filename", channel + 1);
             if let Some(name) = snapshot
-                .get(key)
+                .get(&key)
                 .filter(|name| !name.is_empty() && name.as_str() != "*")
             {
                 let (resolved, volume, pan) = parse_vol_pan(name, s.volume_se);
@@ -1082,14 +1083,14 @@ impl Engine {
                         &resolved,
                         volume,
                         pan,
-                        se2,
+                        channel,
                         true,
                         Some(1),
                         Some(1),
                         s.mute_se,
                     );
             } else {
-                audio.stop_se(se2, None);
+                audio.stop_se(channel, None);
             }
         }
     }
@@ -1198,8 +1199,7 @@ impl Engine {
                 {
                     let mut a = self.audio.borrow_mut();
                     a.stop_bgm(None);
-                    a.stop_se(false, None);
-                    a.stop_se(true, None);
+                    for channel in 0..crate::audio::MAX_SE_CHANNELS { a.stop_se(channel, None); }
                     a.stop_voice();
                 }
                 self.open_config();

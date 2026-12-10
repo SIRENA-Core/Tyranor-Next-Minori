@@ -11,6 +11,9 @@ pub mod script;
 pub mod script_include;
 pub mod system_dat;
 pub mod sqz;
+pub mod molebox_codec;
+pub mod molebox;
+pub mod mys;
 pub use ani::{Ani, AniFrame};
 pub use paz::{
     FileRangeSource, PazArchive, PazEntry, PazError, PazHeader, PazIndex, PAZ_HEADER_LEN,

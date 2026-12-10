@@ -167,6 +167,10 @@ impl ApplicationHandler for App {
                     Key::Named(NamedKey::Control) => Some(InputKey::Control),
                     Key::Named(NamedKey::F5) => Some(InputKey::F5),
                     Key::Named(NamedKey::F9) => Some(InputKey::F9),
+                    Key::Named(NamedKey::ArrowUp) => Some(InputKey::ArrowUp),
+                    Key::Named(NamedKey::ArrowDown) => Some(InputKey::ArrowDown),
+                    Key::Named(NamedKey::PageUp) => Some(InputKey::PageUp),
+                    Key::Named(NamedKey::PageDown) => Some(InputKey::PageDown),
                     _ => None,
                 };
                 if let Some(mapped) = mapped {
@@ -270,6 +274,13 @@ impl ApplicationHandler for App {
                                 .ok()
                                 .and_then(|i| cmds.get(i).copied()),
                         });
+                        // Item 7 is "回看记录": it is not a context menu command but a
+                        // request to open the backlog, so replay it as an Up key press.
+                        if result == 7 {
+                            for state in [ButtonState::Pressed, ButtonState::Released] {
+                                key(e, InputKey::ArrowUp, state);
+                            }
+                        }
                         self.menu = None;
                     }
                 }

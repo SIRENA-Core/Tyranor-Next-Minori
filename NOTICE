@@ -51,7 +51,7 @@ Rust 依赖（winit、wgpu、cpal、symphonia、fontdue、flate2 等）按各自
 
 7. 状态声明
 ----------
-当前版本为 `0.1.0-dev`（versionCode 1），属开发中状态，未发布、未正式签名。
+当前版本为 `0.2.0-dev`（versionCode 2），属开发中状态，未发布、未正式签名。
 Android 宿主已在模拟器完成部分核心流程验证，尚未完整通关或完成真机覆盖；不构成全部兼容承诺。
 
 8. 内置字体
