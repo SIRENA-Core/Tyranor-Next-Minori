@@ -324,6 +324,7 @@ pub struct Vfs {
     speaker_patch: Option<crate::localization::SpeakerPatch>,
     translated_movie: Option<PathBuf>,
     chinese: bool,
+    native_chinese: bool,
     localization: Option<crate::localization::LocalizationMount>,
     localization_error: RefCell<Option<String>>,
     scripts: RefCell<HashMap<String, Option<Rc<ScriptIr>>>>,
@@ -335,6 +336,47 @@ fn translation_path(root: &Path, group: &str) -> Option<PathBuf> {
         .into_iter()
         .map(|name| root.join(name))
         .find(|path| path.is_file())
+}
+
+/// 原生简体中文版：基础 scr.paz 里的脚本本身就是 GBK 文本（没有再套 `*_cn.paz`）。
+/// 抽样若干脚本，要求 GB2312 双字节足够多、其它非 ASCII 字节（GBK 扩展字等）不超过 5%。
+fn detect_native_chinese(archive: &PazArchive, scripts: &[String]) -> bool {
+    const MAX_SAMPLES: usize = 12;
+    let step = (scripts.len() / MAX_SAMPLES).max(1);
+    let (mut pairs, mut other) = (0usize, 0usize);
+    for name in scripts.iter().step_by(step).take(MAX_SAMPLES) {
+        let Some(entry) = archive.find(name) else { continue };
+        let Ok(mut bytes) = archive.read(&entry.name) else { continue };
+        archive.decode_resource(&entry.name, entry.size, ResourceKind::Script, &mut bytes);
+        let (p, o) = eden_formats::script::gb2312_pair_stats(&bytes);
+        pairs += p;
+        other += o;
+    }
+    log::info!("Minori 原生中文检测：GB2312 双字节 {pairs}，其它非 ASCII 字节 {other}");
+    is_native_chinese_sample(pairs, other)
+}
+
+fn is_native_chinese_sample(pairs: usize, other: usize) -> bool {
+    pairs >= 200 && other * 20 <= pairs
+}
+
+/// 原生中文版的附加内容目录（如 `r18_cn`）：名字以 `_cn` 结尾、内含与根目录同名的 PAZ。
+fn overlay_dir(root: &Path) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> = fs::read_dir(root)
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.to_ascii_lowercase().ends_with("_cn"))
+                && SLOT_NAMES.iter().any(|(group, _)| path.join(format!("{group}.paz")).is_file())
+        })
+        .collect();
+    dirs.sort();
+    dirs.into_iter().next()
 }
 
 impl Vfs {
@@ -357,11 +399,15 @@ impl Vfs {
         log::info!("Minori profile={}, entry={}, canvas={:?}", profile.id, profile.entry_script, profile.canvas);
         let language = std::env::var("MINORI_LANGUAGE").unwrap_or_else(|_| "auto".into());
         anyhow::ensure!(matches!(language.as_str(), "auto" | "ja" | "zh-CN"), "不支持的语言：{language}");
-        let paz_chinese = language != "ja" && translation_path(&root, "scr").is_some();
-        let localization = if language != "ja" && !paz_chinese {
+        let native_chinese = detect_native_chinese(&script_archive, &scripts);
+        if native_chinese && language == "ja" {
+            log::warn!("Minori：脚本本身是简体中文，没有日文版可切换，忽略 ja");
+        }
+        let paz_chinese = !native_chinese && language != "ja" && translation_path(&root, "scr").is_some();
+        let localization = if language != "ja" && !paz_chinese && !native_chinese {
             crate::localization::LocalizationMount::discover(&root, &scripts)?
         } else { None };
-        let chinese = paz_chinese || localization.is_some();
+        let chinese = native_chinese || paz_chinese || localization.is_some();
         ensure!(language != "zh-CN" || chinese, "未发现可验证的中文脚本数据（PAZ 或 MYS）");
         let mut translations = HashMap::new();
         let mut background_patch = None;
@@ -394,7 +440,20 @@ impl Vfs {
             translated_movie = translation_path(&root, "mov");
             if let Some(path) = &translated_movie { PazArchive::open_auto(path, 9, true)?; }
         }
-        log::info!("Minori language={} source={}", if chinese { "zh-CN" } else { "ja" }, if localization.is_some() { "MYS" } else if paz_chinese { "PAZ" } else { "original" });
+        if native_chinese {
+            if let Some(dir) = overlay_dir(&root) {
+                for &(group, slot) in SLOT_NAMES {
+                    let path = dir.join(format!("{group}.paz"));
+                    if !path.is_file() { continue; }
+                    match PazArchive::open_auto(&path, slot, false) {
+                        Ok(archive) => { translations.insert(group, archive); }
+                        Err(error) => log::warn!("附加目录 {} 的 {group}.paz 打开失败，已跳过：{error}", dir.display()),
+                    }
+                }
+                log::info!("Minori 附加内容目录：{}", dir.display());
+            }
+        }
+        log::info!("Minori language={} source={}", if chinese { "zh-CN" } else { "ja" }, if localization.is_some() { "MYS" } else if paz_chinese { "PAZ" } else if native_chinese { "native" } else { "original" });
         let explicit_override = override_root.is_some();
         let override_root = override_root.unwrap_or_else(|| root.join("override"));
         let override_mount = if override_root.is_dir() {
@@ -418,6 +477,7 @@ impl Vfs {
             speaker_patch,
             translated_movie,
             chinese,
+            native_chinese,
             localization,
             localization_error: RefCell::new(None),
             scripts: RefCell::new(HashMap::new()),
@@ -667,7 +727,10 @@ impl Vfs {
             }
         } else {
             self.read_entry("scr", &key)
-                .map(|bytes| if self.translations.get("scr").is_some_and(|archive| archive.find(&key).is_some()) {
+                .map(|bytes| if self.native_chinese {
+                    // 原生中文版由英文版改制，脚本里的 `[e]` / `[j]` 行取英文版一侧。
+                    ScriptIr::parse_chinese_bytes(&eden_formats::script::select_edition_lines(&bytes, b'e'))
+                } else if self.translations.get("scr").is_some_and(|archive| archive.find(&key).is_some()) {
                     let mut ir = ScriptIr::parse_chinese_bytes(&bytes);
                     crate::localization::restore_panel_lines(&mut ir, || {
                         let archive = self.archive("scr")?;
@@ -1058,7 +1121,29 @@ pub fn composite_ani(img: &mut Image, ani: &Ani, frame: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::ByteLru;
+    use super::{is_native_chinese_sample, overlay_dir, ByteLru};
+
+    #[test]
+    fn native_chinese_sample_needs_many_gb_pairs_and_few_other_bytes() {
+        assert!(is_native_chinese_sample(32562, 678));
+        assert!(!is_native_chinese_sample(199, 0), "样本太少不下结论");
+        assert!(!is_native_chinese_sample(1000, 400), "日文 CP932 的非 GB2312 字节多");
+    }
+
+    #[test]
+    fn overlay_dir_picks_cn_subdir_with_group_archives_only() {
+        let root = std::env::temp_dir().join(format!("minori-overlay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("r18_cn")).unwrap();
+        std::fs::create_dir_all(root.join("docs_cn")).unwrap();
+        std::fs::create_dir_all(root.join("extra")).unwrap();
+        std::fs::write(root.join("r18_cn").join("scr.paz"), b"x").unwrap();
+        std::fs::write(root.join("extra").join("scr.paz"), b"x").unwrap();
+        assert_eq!(overlay_dir(&root), Some(root.join("r18_cn")));
+        std::fs::remove_file(root.join("r18_cn").join("scr.paz")).unwrap();
+        assert_eq!(overlay_dir(&root), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn byte_lru_evicts_oldest_over_budget() {

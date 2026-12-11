@@ -556,6 +556,46 @@ pub struct Movie {
     pub x: Option<Arg>,
     pub y: Option<Arg>,
 }
+/// 部分作品（如 ef - the first tale）在同一份脚本里用 `[e]` / `[j]` 行前缀区分版本相关指令
+/// （转场时长、等待、控制开关等）。按所选版本去掉前缀，另一版本的行换成空行以保持行号；
+/// 前缀后可跟一个 `:`（如 `[j]:.wait 200`），同样去掉。没有前缀的行原样保留。
+pub fn select_edition_lines(bytes: &[u8], edition: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for (index, line) in bytes.split(|b| *b == b'\n').enumerate() {
+        if index > 0 {
+            out.push(b'\n');
+        }
+        let tagged = line.len() >= 3 && line[0] == b'[' && line[2] == b']' && matches!(line[1], b'e' | b'j');
+        if !tagged {
+            out.extend_from_slice(line);
+        } else if line[1] == edition {
+            let rest = &line[3..];
+            out.extend_from_slice(rest.strip_prefix(b":").unwrap_or(rest));
+        } else if line.ends_with(b"\r") {
+            out.push(b'\r');
+        }
+    }
+    out
+}
+/// 统计脚本字节里的 GB2312 双字节字数与其它非 ASCII 字节数，用于判断原生简体中文版的脚本编码。
+/// 日文 CP932 文本里假名与多数汉字的尾字节会落到 GB2312 范围之外，很难全是 GB2312 双字节。
+pub fn gb2312_pair_stats(bytes: &[u8]) -> (usize, usize) {
+    let (mut pairs, mut other) = (0usize, 0usize);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            i += 1;
+        } else if (0xa1..=0xfe).contains(&b) && bytes.get(i + 1).is_some_and(|t| (0xa1..=0xfe).contains(t)) {
+            pairs += 1;
+            i += 2;
+        } else {
+            other += 1;
+            i += 1;
+        }
+    }
+    (pairs, other)
+}
 fn is_pure_gb2312_or_ascii(bytes: &[u8]) -> bool {
     let mut i = 0;
     let mut has_non_ascii = false;
@@ -996,6 +1036,14 @@ fn parse_line(line: &str) -> NodeKind {
         return NodeKind::Char(CharCmd::Named { command, source: line.to_owned() });
     }
     if let Some(rest) = line.strip_prefix('.') {
+        // 部分作品（如 ef - the latter tale）的指令行用 Tab 分隔参数，与空格同义。
+        let normalized;
+        let rest = if rest.contains('\t') {
+            normalized = rest.replace('\t', " ");
+            normalized.as_str()
+        } else {
+            rest
+        };
         let (tag, args_str) = match rest.find(' ') {
             Some(i) => (&rest[..i], &rest[i + 1..]),
             None => (rest, ""),
@@ -1575,6 +1623,40 @@ mod generic_command_tests {
         assert!(matches!(&ir.nodes[5].kind, NodeKind::ScrollXf(xf) if xf.bg_x1 == 1280 && xf.duration == 1200));
         assert!(matches!(&ir.nodes[6].kind, NodeKind::Effect2(e) if e.name == Arg::Word("SnowH".into())));
         assert!(matches!(&ir.nodes[7].kind, NodeKind::Effect2(e) if e.name == Arg::Word("fadeout".into())));
+    }
+    #[test]
+    fn select_edition_lines_keeps_selected_edition_and_blanks_the_other() {
+        let src = b".label a\r\n[e].transition 0 * 20\r\n[j].transition 0 * 10\r\n[j]:.wait 200\r\n[e]:.wait 100\r\n.end";
+        let out = select_edition_lines(src, b'e');
+        assert_eq!(out, b".label a\r\n.transition 0 * 20\r\n\r\n\r\n.wait 100\r\n.end".to_vec());
+        let ir = ScriptIr::parse(&String::from_utf8(out).unwrap());
+        assert_eq!(ir.nodes.len(), 6);
+    }
+    #[test]
+    fn gb2312_pair_stats_separates_simplified_chinese_from_japanese() {
+        let (gbk, _, _) = encoding_rs::GBK.encode("我强行把话说了出来，然后一切都变得不同了。");
+        let (pairs, other) = gb2312_pair_stats(&gbk);
+        assert!(pairs >= 15 && other == 0, "{pairs} {other}");
+        let (sjis, _, _) = encoding_rs::SHIFT_JIS.encode("私はそれからしばらく、くだらない話をしながら続けた。");
+        let (pairs, other) = gb2312_pair_stats(&sjis);
+        assert!(other > pairs, "{pairs} {other}");
+    }
+    #[test]
+    fn tab_separated_command_lines_parse_like_space_separated() {
+        let src = ".stage\t* synthetic_bg.png\t0 0\n\
+.message\t100\t\t\t合成旁白\n\
+.message\t570\tsynthetic-0001\t合成角色\t合成台词 带空格\n\
+.wait\t10\n";
+        let ir = ScriptIr::parse(src);
+        assert_eq!(ir.stats().raw, 0, "Tab 分隔的指令不应落入 Raw");
+        let NodeKind::Stage(st) = &ir.nodes[0].kind else { panic!("stage") };
+        assert_eq!(st.file, Arg::Word("synthetic_bg.png".into()));
+        let NodeKind::Message(narration) = &ir.nodes[1].kind else { panic!("message") };
+        assert!(narration.voice.is_none() && narration.speaker.is_none());
+        let NodeKind::Message(line) = &ir.nodes[2].kind else { panic!("message") };
+        assert_eq!(line.no, 570);
+        assert_eq!(line.voice.as_ref().map(|v| v.name.as_str()), Some("synthetic-0001"));
+        assert_eq!(line.speaker.as_ref().map(|s| s.text.as_str()), Some("合成角色"));
     }
     #[test]
     fn parses_extended_named_layers_char_subcommands_and_bare_panel() {

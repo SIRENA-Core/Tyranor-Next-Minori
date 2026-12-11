@@ -1198,6 +1198,10 @@ impl Engine {
                 self.return_to_memories_on_end = true;
                 self.vm = None;
                 self.restart_vm("memOp.sc");
+                // 没有 memOp.sc 的作品（如 ef 系列）用游戏自带的 movie.sc 播片头，不再假定有 op.avi。
+                if self.vm.is_none() && self.resources.script("movie.sc").is_some() {
+                    self.restart_vm("movie.sc");
+                }
                 if self.vm.is_none() {
                     let (w, h) = (self.logical_w as i32, self.logical_h as i32);
                     let synthetic = eden_formats::ScriptIr::parse(&format!(

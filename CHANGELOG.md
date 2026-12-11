@@ -1,5 +1,15 @@
 # 变更记录
 
+## 未发布
+
+ef 两部作品的兼容摸底（`dev/ef-compat`）。MuMu x86_64 上做过启动与核心流程摸底，TYN（origin/main 构建）扫描识别为 Minori 且能启动；latter tale 的文字不显示、汉化包读不开等问题还在，**不算已验证样本**：
+
+- 脚本里用 Tab 分隔参数的指令行（如 `.stage\t* bg.png 0 0`、`.message\t100\t\t\t文本`）按空格分隔处理。此前 ef - the latter tale 的原版脚本约 3.7 万条指令因此落入未识别。
+- 收录 `ef - the first tale` 的封包方案。它不在 GARbro 库里，密钥和口令来自游戏自带 exe 的密钥表。
+- 原生简体中文版：根目录脚本本身是 GBK 时按中文版处理；名字以 `_cn` 结尾、内含同名 PAZ 的一级子目录（如 `r18_cn`）作附加内容覆盖层；脚本里的 `[e]` / `[j]` 行前缀取 `[e]` 一侧。
+- 「影片鉴赏」在没有 `memOp.sc` 的作品里改用 `movie.sc` 播片头，不再假定有 `op.avi`。
+- 新作品进「已验证样本」前，须先在 TYN 里确认能识别、能启动（见 `AGENTS.md` 与 `docs/validation.md`）。
+
 ## 0.3.0（versionCode 3）
 
 首个正式版：给 Tyranor Next 用的 Minori 引擎外置宿主 APK。宿主没有桌面入口，只接受 TYN 按标准协议拉起；游戏目录只读，存档写在宿主私有目录。

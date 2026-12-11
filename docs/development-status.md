@@ -19,6 +19,16 @@ CI 在 Windows 上跑 Java 契约测试和 `cargo test`，并编译 WASM 与 And
 
 正式 APK 在 MuMu Android 15 / `x86_64` 上通过了 TYN 1.77 Debug 冒烟检查。TYN 扫描并识别四个样本目录，启动《夏空的英仙座》进入汉化开场，并在关闭单游戏屏上快捷栏后重启游戏并应用该设置。
 
+## 开发中（`dev/ef-compat`，未发布）
+
+ef - the first tale / the latter tale 的摸底：Tab 分隔指令、first tale 的封包方案、原生简体中文版与 `*_cn` 附加目录已接上。MuMu Android 15 / x86_64 实测（debug 宿主）：
+
+- first tale（原生中文版）：能进标题、开始游戏、文字与立绘、语音和 BGM、存读档、设置、影片鉴赏（`ef_first_sound.avi`）。画布是 800x600 却按 1024x640 处理，画面被拉伸，标题没有游戏自带美术。
+- latter tale（日文原版）：能进标题并进入剧情、CG 与立绘能显示，但消息文字看不到，`movie2`（带独立 ogg 音轨的影片）未实现；存读档、设置没有测通。汉化包 `scr1_cn.paz` 等是另一种加密，当前解不开，宿主会静默按日文运行。
+- TYN（`origin/main` debug 构建）扫描：两部都识别为 Minori，`r18_cn` 子目录和汉化补丁目录没有产生多余条目，从 TYN 启动均能进游戏。
+
+两部都没有走完整流程，不算已验证样本，README 样本表不收录。
+
 ## 未验证与限制
 
 - `arm64-v8a` 真机。
