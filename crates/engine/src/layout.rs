@@ -115,6 +115,31 @@ pub fn classic_message_boxes(mode: i64, panel_h: f32) -> (TextBox, Option<TextBo
     }
 }
 
+/// 800x600 设置页 FONT 区上下箭头（实心三角）内部各取一块 8x8 的点。
+pub const CLASSIC_FONT_ARROWS: [(u32, u32); 2] = [(246, 437), (246, 460)];
+
+/// 800x600 设置页底图上有没有字体切换箭头。有的汉化底图把 FONT 区换成了
+/// 别的内容（如 STAFF 名单），这时宿主不画字体预览，也不响应箭头点击。
+pub fn has_font_arrows(rgba: &[u8], width: u32, height: u32) -> bool {
+    CLASSIC_FONT_ARROWS.iter().all(|&(x, y)| is_solid_block(rgba, width, height, x, y, 8))
+}
+
+/// `(x, y)` 起的 `side`x`side` 方块几乎全是亮色（文字笔画填不满）。
+fn is_solid_block(rgba: &[u8], width: u32, height: u32, x: u32, y: u32, side: u32) -> bool {
+    if x + side > width || y + side > height {
+        return false;
+    }
+    let bright = (y..y + side)
+        .flat_map(|py| (x..x + side).map(move |px| (px, py)))
+        .filter(|&(px, py)| {
+            let i = ((py * width + px) * 4) as usize;
+            rgba.get(i..i + 3)
+                .is_some_and(|p| (p[0] as u32 + p[1] as u32 + p[2] as u32) > 3 * 128)
+        })
+        .count() as u32;
+    bright * 10 >= side * side * 9
+}
+
 /// 设置页底图上的勾选框是深底上的亮色细框。用它判断某一格有没有开关
 /// （各作品的角色语音个数不同）。`(x, y)` 是 14x14 方框的左上角。
 pub fn has_checkbox(rgba: &[u8], width: u32, height: u32, x: u32, y: u32) -> bool {
@@ -216,5 +241,31 @@ mod tests {
         // 实心亮块不是方框。
         let solid = vec![240u8; (w * h * 4) as usize];
         assert!(!has_checkbox(&solid, w, h, 8, 8));
+    }
+
+    #[test]
+    fn font_arrows_need_solid_blocks_at_both_positions() {
+        let (w, h) = (800u32, 600u32);
+        let mut rgba = vec![20u8; (w * h * 4) as usize];
+        let fill = |rgba: &mut Vec<u8>, x0: u32, y0: u32, x1: u32, y1: u32| {
+            for py in y0..y1 {
+                for px in x0..x1 {
+                    let at = ((py * w + px) * 4) as usize;
+                    rgba[at..at + 3].fill(240);
+                }
+            }
+        };
+        assert!(!has_font_arrows(&rgba, w, h));
+        // 只有一个箭头不算。
+        fill(&mut rgba, 240, 430, 260, 446);
+        assert!(!has_font_arrows(&rgba, w, h));
+        fill(&mut rgba, 240, 458, 260, 470);
+        assert!(has_font_arrows(&rgba, w, h));
+        // 同一位置只有细笔画（隔行的横线）时不算。
+        let mut strokes = vec![20u8; (w * h * 4) as usize];
+        for y in (430..470).step_by(2) {
+            fill(&mut strokes, 236, y, 264, y + 1);
+        }
+        assert!(!has_font_arrows(&strokes, w, h));
     }
 }
