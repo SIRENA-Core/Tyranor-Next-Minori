@@ -139,11 +139,135 @@ pub const CHECKS_HD: &[(u8, f32, f32)] = &[
     (15, 318.0, 490.0),
     (16, 318.0, 586.0),
 ];
+/// 800x600 `configBase.png`：与 eden 同一设计，整体偏移约 (105, 16)；
+/// OK / CANCEL 间距不同，角色语音开关最多五行。
+pub const WIDGETS_CLASSIC: &[(f32, f32, f32, f32, u8)] = &[
+    (28.0, 84.0, 252.0, 120.0, 1),
+    (28.0, 160.0, 252.0, 196.0, 2),
+    (28.0, 232.0, 252.0, 276.0, 3),
+    (236.0, 424.0, 264.0, 452.0, 4),
+    (236.0, 452.0, 264.0, 480.0, 5),
+    (28.0, 516.0, 128.0, 550.0, 6),
+    (28.0, 550.0, 128.0, 584.0, 7),
+    (300.0, 48.0, 516.0, 92.0, 8),
+    (300.0, 92.0, 516.0, 132.0, 9),
+    (300.0, 176.0, 516.0, 220.0, 10),
+    (300.0, 220.0, 516.0, 264.0, 11),
+    (300.0, 264.0, 516.0, 304.0, 12),
+    (300.0, 304.0, 516.0, 344.0, 13),
+    (300.0, 392.0, 516.0, 443.0, 14),
+    (300.0, 448.0, 516.0, 492.0, 15),
+    (300.0, 540.0, 516.0, 584.0, 16),
+    (564.0, 80.0, 784.0, 120.0, 17),
+    (564.0, 156.0, 784.0, 196.0, 18),
+    (564.0, 232.0, 784.0, 272.0, 19),
+    (728.0, 54.0, 772.0, 76.0, 23),
+    (728.0, 130.0, 772.0, 152.0, 24),
+    (728.0, 202.0, 772.0, 224.0, 25),
+    (672.0, 54.0, 728.0, 76.0, 20),
+    (672.0, 130.0, 728.0, 152.0, 21),
+    (672.0, 202.0, 728.0, 224.0, 22),
+    (560.0, 360.0, 676.0, 398.0, 26),
+    (680.0, 360.0, 796.0, 398.0, 27),
+    (560.0, 398.0, 676.0, 436.0, 28),
+    (680.0, 398.0, 796.0, 436.0, 29),
+    (560.0, 436.0, 676.0, 474.0, 30),
+    (680.0, 436.0, 796.0, 474.0, 31),
+    (560.0, 474.0, 676.0, 512.0, 32),
+    (680.0, 474.0, 796.0, 512.0, 33),
+    (560.0, 512.0, 676.0, 550.0, 34),
+    (680.0, 512.0, 796.0, 550.0, 35),
+    (586.0, 548.0, 648.0, 592.0, 100),
+    (662.0, 548.0, 758.0, 592.0, 101),
+];
+pub const SLIDERS_CLASSIC: &[(u8, f32, f32, f32)] = &[
+    (1, 28.0, 33.0, 96.0),
+    (2, 28.0, 33.0, 171.0),
+    (3, 28.0, 33.0, 246.0),
+    (17, 564.0, 569.0, 92.0),
+    (18, 564.0, 569.0, 167.0),
+    (19, 564.0, 569.0, 242.0),
+];
+pub const MUTE_CHECKS_CLASSIC: [(f32, f32); 3] = [(676.0, 46.0), (676.0, 122.0), (676.0, 194.0)];
+pub const VOICE_CHECKS_CLASSIC: [(f32, f32); 10] = [
+    (566.0, 360.0),
+    (687.0, 360.0),
+    (566.0, 398.0),
+    (687.0, 398.0),
+    (566.0, 436.0),
+    (687.0, 436.0),
+    (566.0, 474.0),
+    (687.0, 474.0),
+    (566.0, 513.0),
+    (687.0, 513.0),
+];
+pub const CHECKS_CLASSIC: &[(u8, f32, f32)] = &[
+    (6, 31.0, 518.0),
+    (7, 31.0, 552.0),
+    (10, 310.0, 181.0),
+    (11, 310.0, 224.0),
+    (12, 310.0, 268.0),
+    (13, 310.0, 308.0),
+    (14, 310.0, 397.0),
+    (15, 310.0, 452.0),
+    (16, 310.0, 545.0),
+];
+
+/// 整页底图式设置页（标准、HD、800x600）的绘制坐标。
+pub struct ArtGeometry {
+    pub sliders: &'static [(u8, f32, f32, f32)],
+    pub mute_checks: &'static [(f32, f32)],
+    pub voice_checks: &'static [(f32, f32)],
+    pub checks: &'static [(u8, f32, f32)],
+    /// OK、CANCEL 的悬停圈左上角。
+    pub hover: [(f32, f32); 2],
+    /// 屏幕模式勾选：窗口、全屏。
+    pub screen: [(f32, f32); 2],
+    pub face_box: [f32; 4],
+    pub sample_box: [f32; 4],
+}
+
+pub fn art_geometry(layout: ConfigLayout) -> ArtGeometry {
+    match layout {
+        ConfigLayout::Hd => ArtGeometry {
+            sliders: SLIDERS_HD,
+            mute_checks: &MUTE_CHECKS_HD,
+            voice_checks: &VOICE_CHECKS_HD,
+            checks: CHECKS_HD,
+            hover: [(584.0, 594.0), (700.0, 594.0)],
+            screen: [(318.0, 168.0), (318.0, 122.0)],
+            face_box: [42.0, 422.0, 270.0, 466.0],
+            sample_box: [48.0, 470.0, 240.0, 542.0],
+        },
+        ConfigLayout::Classic => ArtGeometry {
+            sliders: SLIDERS_CLASSIC,
+            mute_checks: &MUTE_CHECKS_CLASSIC,
+            voice_checks: &VOICE_CHECKS_CLASSIC,
+            checks: CHECKS_CLASSIC,
+            hover: [(579.0, 541.0), (673.0, 541.0)],
+            screen: [(310.0, 96.0), (310.0, 52.0)],
+            face_box: [24.0, 358.0, 256.0, 406.0],
+            sample_box: [40.0, 402.0, 218.0, 484.0],
+        },
+        ConfigLayout::Standard | ConfigLayout::Subdir => ArtGeometry {
+            sliders: SLIDERS,
+            mute_checks: &MUTE_CHECKS,
+            voice_checks: &VOICE_CHECKS,
+            checks: CHECKS,
+            hover: [(679.0, 541.0), (803.0, 541.0)],
+            screen: [(415.0, 112.0), (415.0, 68.0)],
+            face_box: [129.0, 374.0, 361.0, 422.0],
+            sample_box: [145.0, 418.0, 323.0, 500.0],
+        },
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigLayout {
     Standard,
     Hd,
     Subdir,
+    Classic,
 }
 /// Layout for subdirectory-packaged `config/configBase.png` (1280x720 three-column UI).
 pub const WIDGETS_SUBDIR: &[(f32, f32, f32, f32, u8)] = &[
@@ -230,6 +354,7 @@ pub fn hit_layout(layout: ConfigLayout, x: f32, y: f32) -> Option<u8> {
         ConfigLayout::Standard => WIDGETS,
         ConfigLayout::Hd => WIDGETS_HD,
         ConfigLayout::Subdir => WIDGETS_SUBDIR,
+        ConfigLayout::Classic => WIDGETS_CLASSIC,
     };
     list.iter()
         .find(|&&(x0, y0, x1, y1, _)| x >= x0 && x < x1 && y >= y0 && y < y1)
@@ -246,6 +371,7 @@ pub fn slider_value_layout(layout: ConfigLayout, cmd: u8, x: f32) -> i64 {
         ConfigLayout::Standard => (SLIDERS, 11.0, 200.0),
         ConfigLayout::Hd => (SLIDERS_HD, 0.0, 200.0),
         ConfigLayout::Subdir => (SLIDERS_SUBDIR, 12.0, 201.0),
+        ConfigLayout::Classic => (SLIDERS_CLASSIC, 11.0, 200.0),
     };
     let x0 = list.iter().find(|s| s.0 == cmd).map(|s| s.1).unwrap_or(0.0);
     let v = (x - x0 - pad).clamp(0.0, span);
@@ -315,6 +441,25 @@ impl ConfigState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classic_config_widgets_fit_800x600_and_cancel_is_reachable() {
+        for &(x0, y0, x1, y1, cmd) in WIDGETS_CLASSIC {
+            assert!(x0 >= 0.0 && y0 >= 0.0 && x1 <= 800.0 && y1 <= 600.0, "cmd {cmd}");
+        }
+        // 底图上 OK、CANCEL 的文字中心。
+        assert_eq!(hit_layout(ConfigLayout::Classic, 616.0, 570.0), Some(100));
+        assert_eq!(hit_layout(ConfigLayout::Classic, 710.0, 570.0), Some(101));
+        assert_eq!(slider_value_layout(ConfigLayout::Classic, 1, 39.0), 0);
+        assert_eq!(slider_value_layout(ConfigLayout::Classic, 17, 775.0), 100);
+        // 勾选标记落在底图方框内（方框左上角偏 (1, 12)）。
+        for (cmd, x, y) in [(6, 32.0, 530.0), (13, 311.0, 320.0), (16, 311.0, 555.0)] {
+            assert_eq!(hit_layout(ConfigLayout::Classic, x + 7.0, y + 7.0), Some(cmd));
+        }
+        for (i, &(x, y)) in VOICE_CHECKS_CLASSIC.iter().enumerate() {
+            assert_eq!(hit_layout(ConfigLayout::Classic, x + 8.0, y + 19.0), Some(26 + i as u8));
+        }
+    }
 
     #[test]
     fn subdir_config_hits_core_widgets_and_maps_sliders() {

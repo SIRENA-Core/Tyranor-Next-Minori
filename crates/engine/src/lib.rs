@@ -10,6 +10,7 @@ pub mod gamemenu;
 pub mod host;
 pub mod input;
 pub mod layer_video;
+pub mod layout;
 mod localization;
 mod fuyinpak;
 pub mod music;

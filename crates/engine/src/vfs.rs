@@ -484,15 +484,11 @@ impl Vfs {
             images: RefCell::new(ByteLru::new(IMAGE_CACHE_BUDGET)),
             anis: RefCell::new(ByteLru::new(ANI_CACHE_BUDGET)),
         };
-        if let Some(title) = vfs
-            .image("topMenu0.png")
-            .or_else(|| vfs.image("topmenu/TopMenuA.png"))
-            .or_else(|| vfs.image("topmenu/topMenuMemories.png"))
-            .or_else(|| vfs.image("topmenu/topmenu.png"))
+        if let Some(canvas) =
+            crate::layout::detect_canvas(|name| vfs.image(name).map(|image| (image.w, image.h)))
         {
-            if (640..=3840).contains(&title.w) && (480..=2160).contains(&title.h) {
-                vfs.profile.canvas = [title.w, title.h];
-            }
+            vfs.profile.canvas = canvas;
+            log::info!("Minori 画布 {}x{}", canvas[0], canvas[1]);
         }
         Ok(vfs)
     }

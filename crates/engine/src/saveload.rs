@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::SystemTime;
+use crate::layout::UiFamily;
 use crate::storage::StorageBackend;
 pub const SLOT_RECTS: [[f32; 4]; 10] = [
     [144.0, 48.0, 488.0, 147.0],
@@ -28,11 +29,69 @@ pub const SLOT_RECTS_HD: [[f32; 4]; 10] = [
 ];
 pub const DELETE_BTN_RECT: [f32; 4] = [20.0, 584.0, 140.0, 626.0];
 pub const DELETE_BTN_RECT_HD: [f32; 4] = [290.0, 638.0, 420.0, 682.0];
-pub fn slot_rects(hd: bool) -> &'static [[f32; 4]; 10] {
-    if hd { &SLOT_RECTS_HD } else { &SLOT_RECTS }
+pub const SLOT_RECTS_CLASSIC: [[f32; 4]; 10] = [
+    [32.0, 29.0, 376.0, 126.0],
+    [32.0, 135.0, 376.0, 232.0],
+    [32.0, 241.0, 376.0, 338.0],
+    [32.0, 347.0, 376.0, 444.0],
+    [32.0, 453.0, 376.0, 550.0],
+    [426.0, 29.0, 770.0, 126.0],
+    [426.0, 135.0, 770.0, 232.0],
+    [426.0, 241.0, 770.0, 338.0],
+    [426.0, 347.0, 770.0, 444.0],
+    [426.0, 453.0, 770.0, 550.0],
+];
+
+/// 整页底图 `saveloadBase.png` 式界面（HD、800x600）的几何。
+pub struct SheetGeometry {
+    /// 上一页、下一页、返回的热区。
+    pub controls: [[f32; 4]; 3],
+    /// 标题图、页码图、按钮条的 [x, y, w, h]。
+    pub title: [f32; 4],
+    pub page: [f32; 4],
+    pub buttons: [f32; 4],
 }
-pub fn delete_btn_rect(hd: bool) -> [f32; 4] {
-    if hd { DELETE_BTN_RECT_HD } else { DELETE_BTN_RECT }
+
+pub fn sheet_geometry(family: UiFamily) -> SheetGeometry {
+    match family {
+        UiFamily::Classic => SheetGeometry {
+            controls: [
+                [428.0, 556.0, 546.0, 595.0],
+                [546.0, 556.0, 666.0, 595.0],
+                [666.0, 556.0, 768.0, 595.0],
+            ],
+            title: [32.0, 553.0, 216.0, 42.0],
+            page: [250.0, 565.0, 60.0, 20.0],
+            buttons: [428.0, 562.0, 340.0, 27.0],
+        },
+        _ => SheetGeometry {
+            controls: [
+                [440.0, 628.0, 562.0, 692.0],
+                [562.0, 628.0, 682.0, 692.0],
+                [682.0, 628.0, 810.0, 692.0],
+            ],
+            title: [65.0, 20.0, 352.0, 48.0],
+            page: [65.0, 636.0, 208.0, 48.0],
+            buttons: [444.0, 636.0, 356.0, 48.0],
+        },
+    }
+}
+
+pub const DELETE_BTN_RECT_CLASSIC: [f32; 4] = [350.0, 558.0, 422.0, 594.0];
+
+pub fn slot_rects(family: UiFamily) -> &'static [[f32; 4]; 10] {
+    match family {
+        UiFamily::Standard => &SLOT_RECTS,
+        UiFamily::Hd => &SLOT_RECTS_HD,
+        UiFamily::Classic => &SLOT_RECTS_CLASSIC,
+    }
+}
+pub fn delete_btn_rect(family: UiFamily) -> [f32; 4] {
+    match family {
+        UiFamily::Standard => DELETE_BTN_RECT,
+        UiFamily::Hd => DELETE_BTN_RECT_HD,
+        UiFamily::Classic => DELETE_BTN_RECT_CLASSIC,
+    }
 }
 const NAV_RIGHT: [i32; 10] = [5, 6, 7, 8, 9, 1, 2, 3, 4, 0];
 const NAV_LEFT: [i32; 10] = [9, 5, 6, 7, 8, 0, 1, 2, 3, 4];
@@ -52,26 +111,22 @@ fn nav_hit(x: f32, y: f32) -> u8 {
     }
 }
 pub fn hit_cmd(x: f32, y: f32) -> u8 {
-    hit_cmd_for(false, x, y)
+    hit_cmd_for(UiFamily::Standard, x, y)
 }
-pub fn hit_cmd_for(hd: bool, x: f32, y: f32) -> u8 {
-    if hd {
-        for (i, r) in SLOT_RECTS_HD.iter().enumerate() {
-            if x >= r[0] && x < r[2] && y >= r[1] && y < r[3] {
-                return 100 + i as u8;
-            }
+pub fn hit_cmd_for(family: UiFamily, x: f32, y: f32) -> u8 {
+    if family != UiFamily::Standard {
+        let inside = |r: &[f32; 4]| x >= r[0] && x < r[2] && y >= r[1] && y < r[3];
+        if let Some(i) = slot_rects(family).iter().position(inside) {
+            return 100 + i as u8;
         }
-        if x >= DELETE_BTN_RECT_HD[0] && x < DELETE_BTN_RECT_HD[2]
-            && y >= DELETE_BTN_RECT_HD[1] && y < DELETE_BTN_RECT_HD[3]
-        {
+        if inside(&delete_btn_rect(family)) {
             return 5;
         }
-        if (628.0..692.0).contains(&y) {
-            if (440.0..562.0).contains(&x) { return 2; }
-            if (562.0..682.0).contains(&x) { return 3; }
-            if (682.0..810.0).contains(&x) { return 4; }
-        }
-        return 0;
+        return sheet_geometry(family)
+            .controls
+            .iter()
+            .position(inside)
+            .map_or(0, |i| 2 + i as u8);
     }
     let col = if (143.0..487.0).contains(&x) {
         0
@@ -160,7 +215,7 @@ pub struct SaveLoadMenu {
     fade: u8,
     pub pending: Option<usize>,
     pub pending_delete: Option<usize>,
-    pub hd: bool,
+    pub family: UiFamily,
     save_comment_request: Option<usize>,
     awaiting_save_comment: bool,
     pub pending_comment: Option<String>,
@@ -229,7 +284,7 @@ impl SaveLoadMenu {
             fade: 0,
             pending: None,
             pending_delete: None,
-            hd: false,
+            family: UiFamily::Standard,
             save_comment_request: None,
             awaiting_save_comment: false,
             pending_comment: None,
@@ -418,3 +473,31 @@ impl SaveLoadMenu {
     }
 }
 
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn classic_sheet_hits_slots_and_buttons_inside_800x600() {
+        for (i, r) in SLOT_RECTS_CLASSIC.iter().enumerate() {
+            assert_eq!(hit_cmd_for(UiFamily::Classic, r[0] + 1.0, r[1] + 1.0), 100 + i as u8);
+            assert!(r[2] <= 800.0 && r[3] <= 600.0);
+        }
+        let geometry = sheet_geometry(UiFamily::Classic);
+        for (i, r) in geometry.controls.iter().enumerate() {
+            assert!(r[2] <= 800.0 && r[3] <= 600.0);
+            assert_eq!(hit_cmd_for(UiFamily::Classic, r[0] + 4.0, r[1] + 4.0), 2 + i as u8);
+        }
+        let delete = DELETE_BTN_RECT_CLASSIC;
+        assert_eq!(hit_cmd_for(UiFamily::Classic, delete[0] + 1.0, delete[1] + 1.0), 5);
+        assert!(delete[2] <= geometry.controls[0][0]);
+    }
+
+    #[test]
+    fn hd_hit_regions_are_unchanged() {
+        assert_eq!(hit_cmd_for(UiFamily::Hd, 70.0, 90.0), 100);
+        assert_eq!(hit_cmd_for(UiFamily::Hd, 450.0, 650.0), 2);
+        assert_eq!(hit_cmd_for(UiFamily::Hd, 700.0, 650.0), 4);
+        assert_eq!(hit_cmd_for(UiFamily::Hd, 300.0, 650.0), 5);
+    }
+}
