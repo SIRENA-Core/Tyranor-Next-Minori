@@ -40,10 +40,14 @@ MuMu Android 15 / x86_64 实测（本机构建的 debug 签名测试包）：
 
 CG 鉴赏原来是空的：宿主只认 `cgthumb\` 下的缩略图，ef 两部分别用 `thumb\` 和 `th_` 前缀，前奏诗用 `memories\cg\thumb\`。现在按“缩略图在 bg 里有同名原图”统一识别，同组差分点开后依次查看。latter（汉化）实测 713 张、缩略图不拉伸、差分能翻看；夏空仍是 173 张、原生界面不变；前奏诗 337 张。
 
+通关判断（决定 800x600 标题换不换成带 Memories 的底图，以及鉴赏是否全开）：原程序查的是脚本写下的全局标记，latter 是结局剧本 `800_01.sc` 末尾的 `ef_800_01`，first 是 `ef_clear`。宿主现在除了 `*_CLEAR`（不含 `OP_CLEAR`）外，还认“结局标记”：每一处非零写入都在不再 `.chain`、并且放片尾（`.movie` / `.movie2` / `.endScroll`）的脚本里的全局。bad end 剧本不放片尾，章节里也写的变量（如 `EYE_SEQ_DEFAULT`）被排除。按这条规则逐部核对：first 只认 `ef_clear`、夏空只认四条 `*_CLEAR`、前奏诗只认 `ALL_CLEAR`、序曲没有新增，与原来一致；latter 新认出 `ef_800_01`。脚本只在需要时扫一遍，MuMu 上 94 个脚本约 40～55 ms。实现见 `crates/engine/src/completion.rs`。
+
+MuMu 实测（latter 汉化，测试包写入进度）：全新进度和写到 `ef_609_01`（只差结局）的存档都显示 `title1.png`，没有 Memories，点原位置无反应；加上 `ef_800_01` 后显示 `title5.png`，能进 Memories。宿主自绘的 CG 鉴赏在 800x600 下把格子整体下移，标题不再压住第一行，点击区域跟着移动；音乐鉴赏和 Memories 回退菜单本来就不重叠，未改。夏空、前奏诗的标题、Memories、CG 鉴赏截图与改动前逐像素一致。
+
 ef 两部仍缺：
 
-- latter tale 的标题在原程序里按章节已读标记换图，读完 `800_01` 后才换成带 Memories 的 `title5.png`；宿主只认 `*_CLEAR` 结尾的通关标记，latter 没有这种变量，所以实际进不了 Memories（上面的鉴赏实测是给测试包写了进度标记才进去的）；
-- 原生的 Memories / CG / 音乐鉴赏界面（现用宿主回退界面），800x600 画布上回退界面的标题与第一格缩略图重叠；
+- latter tale 标题的中间阶段：原程序按 `pre001`、`ef_321_01`、`ef_415_01`、`ef_609_01` 依次换 `title1`～`title4`，宿主在通关前一直用 `title1.png`；
+- 原生的 Memories / CG / 音乐鉴赏界面（现用宿主回退界面）；
 - 部分 `screen` / `overlay` 类特效指令和 `shakeScreen` 的个别模式；
 - 单角色语音开关只保存不生效（按语音文件名前缀匹配，目前只认 eden\* 的角色前缀）；
 - first tale 设置页的“初版演出脚本 / 优化演出脚本”两项。
