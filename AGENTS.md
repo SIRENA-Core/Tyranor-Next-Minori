@@ -5,6 +5,7 @@
 ## 当前状态（先读）
 
 - Android 宿主已实现；已有 MuMu Android 15 / x86_64 的核心流程实测，范围见 `docs/validation.md`。完整通关、结尾视频、二周目跳过与 ARM64 真机仍待验证。
+- 标准启动协议（`PROTOCOL_VERSION=1`）与 `SETTINGS_JSON` 设置下发已在 MuMu x86_64 上实测，范围与未覆盖项见 `docs/validation.md` 第五阶段。
 - 只报告实际执行过的构建、单测与运行检查；不得把已实现或已编译等同于兼容性验证，也不得把局部通过宣传为完整兼容。
 - 运行结论必须注明模拟器或真机、语言与推进范围；没有证据就写「待验证」。
 
@@ -15,15 +16,21 @@
 | 包名 | `com.tyranor.next.minori` |
 | 入口组件 | `.MinoriLaunchActivity`（唯一 exported 组件，无 LAUNCHER 入口） |
 | action | `com.tyranor.next.minori.action.RUN` |
-| extras | `com.tyranor.next.minori.extra.GAME_DIR` / `GAME_KEY` / `TITLE` / `PROFILE` / `LANGUAGE` |
+| 标准 extras（versionCode ≥3） | `com.tyranor.next.extra.PROTOCOL_VERSION` / `ENGINE` / `GAME_ID` / `GAME_NAME` / `GAME_DIR` / `SETTINGS_JSON` / `LOCALE` |
+| 旧 extras（兼容 versionCode 2） | `com.tyranor.next.minori.extra.GAME_DIR` / `GAME_KEY` / `TITLE` / `PROFILE` / `LANGUAGE` |
+| PROTOCOL_VERSION | `1`；非 1 拒绝，高于 1 提示更新宿主；无任何标准键时走旧参数路径 |
+| ENGINE | 固定 `minori`，其它值拒绝启动 |
+| LOCALE | 主 App 界面语言（BCP 47），只用于宿主提示文案，与游戏语言无关 |
 | PROFILE | `auto`（默认）或具体配置标识；不以作品白名单拒绝未知标识 |
-| LANGUAGE | `auto` / `ja` / `zh-CN` |
-| minSdk / versionCode / versionName | 30 / 2 / `0.2.0-dev` |
+| LANGUAGE | `auto` / `ja` / `zh-CN`；标准协议下由 `SETTINGS_JSON.gameLanguage` 提供 |
+| minSdk / versionCode / versionName | 30 / 3 / `0.3.0-dev` |
 
-- `GAME_KEY = SHA-256(resolvedProfile + "\0" + canonicalPath)` 取前 12 字节，小写 hex（24 字符）。宿主必须用自己解析出的规范化路径重算并比对，不符即拒绝启动。
+- 标准协议存在时只读标准键，不读旧键；无任何标准键时走纯旧参数路径，行为与 versionCode 2 一致。只有协议版本、`ENGINE`、`GAME_DIR` 与身份不符才拒绝启动；`SETTINGS_JSON` 坏 JSON、字段类型/范围不对，以及 `GAME_ID` / `GAME_NAME` / `LOCALE` 缺失或非法，只记日志并按空值处理。
+- `SETTINGS_JSON` 只改出现且有效的项，缺省项保留宿主现值；速度按 `100 - x` 反向映射，指定音量时同时解除对应静音；数值超出 0..100 忽略而不夹取；无 `gameLanguage` 按 `auto`。
+- `GAME_KEY = SHA-256(resolvedProfile + "\0" + canonicalPath)` 取前 12 字节，小写 hex（24 字符）。标准协议下由宿主自行推导；旧参数路径传入时用自己解析出的规范化路径重算并比对，不符即拒绝启动。
 - `auto` 先按 PAZ 头解析 `resolvedProfile`；`eden_main` / `eden_PlusMosaic` 归一为 `eden`，故 eden 旧 GAME_KEY 和目录保持不变。未知显式标识接受尝试，缺密钥/缺入口/未实现指令须明确报错；接受启动不等于实测兼容。
 - 存档与用户数据只写 `filesDir/games/<GAME_KEY>/userdata`；**不得写游戏目录**，游戏目录一律只读。
-- 详细协议见 `docs/tyn-integration.md`。改动协议时同步本文档；主 App 本任务只读，接入改动由后续任务负责。
+- 详细协议与设置映射见 `docs/tyn-integration.md`。改动协议时同步本文档；主 App 仓库保持只读，以主 App 的《Minori 宿主启动协议》为上游约定，宿主侧实现与文档在本仓库同步。
 
 ## 许可与来源
 

@@ -121,3 +121,21 @@ MuMu 模拟器，Android 15，x86_64。最终使用实例 0；最初曾在实例
   - 四作完整通关至结局（本阶段仅做必要功能与界面实测，不跑剧情）。
   - 真实 PAZ v0 游戏包实机验证（当前仅有合成数据单测）。
   - 其它未实测 Minori 作品的实机兼容。
+
+## 第五阶段：标准启动协议与设置下发（`dev/tyn-settings`，versionCode 3）
+
+- 环境：MuMu 模拟器实例 0（Android 15 / `x86_64`，1920×1080 横屏），debug APK；用 `am start` 按协议带参启动，未经 TYN 主 App 联调；游戏副本只读。测试后已还原各游戏的 `settings.tsv`。
+- 自动验证：`cargo test --workspace --exclude eden-web` 106 项通过（含设置解析的完整、部分、非法、仅旧参数、写入失败用例）；Java `MinoriProfileTest` 39 项与 `MinoriLaunchRequestTest` 通过；`arm64-v8a` / `x86_64` 原生库与 debug / 未签名 release APK 构建通过。
+- 实测：
+
+| 项目 | 结果 |
+| --- | --- |
+| `gameLanguage` | `eden*` `ja` / `zh-CN` 切换后设置页分别为日文、汉化界面；《夏空的英仙座》`zh-CN` 走汉化 MYS；前奏诗 `zh-CN` / `ja` 正常；BugBug 序章 `auto` 走汉化 |
+| 速度与音量 | `eden*`、英仙座、前奏诗的 `settings.tsv` 与设置页游标和下发值一致 |
+| 缺省保留现值 | 只下发语言时其余项不变；游戏内手动改过的速度，旧参数启动后保留 |
+| 布尔项 | `screenEffects`、`spriteAnimation`、`stopVoiceOnAdvance` 在设置页勾选状态一致；`quickBar` 关闭时首句画面无把手、开启时出现 |
+| 非法值 | 越界、类型错的字段逐个记日志忽略；坏 JSON 记日志后照常启动 |
+| 协议版本 | `PROTOCOL_VERSION=2` 弹出「更新宿主」提示（`LOCALE=ja` 为日文） |
+
+- 期间发现并修正：子目录布局的消息速度滑块左慢右快，此前按左快右慢绘制，手动拖向「快」实际变慢。
+- 仍待验证 / 已知限制：与主 App 联调；`arm64-v8a` 真机；速度与音量只核对了写入值与界面，没有计时或测量响度；游戏仍在后台时再次启动不会应用新设置；BugBug 序章设置页的三行音量标注（语音 / 效果音 / H 场景效果音）与引擎的 BGM / 语音 / 音效接法不一致（原有问题，本次未改）。

@@ -18,6 +18,7 @@
 - Windows 桌面端运行时的 `.char movie` 动态播放人工观测（已完成编译与单测，仅在 Android 端完成实机帧变化验证）。
 - 其它未实测 Minori 作品的运行时兼容（详见 `paz-compatibility.md`）。
 - 正式签名密钥与 Release 发布（本阶段不授权）。
+- 标准启动协议与 `SETTINGS_JSON` 设置下发：尚未与 TYN 主 App 联调，实测用 `am start` 模拟下发（范围见[验收记录](validation.md)第五阶段）。
 
 ## 通用兼容性推进二期（`dev/compat-2`）
 
