@@ -199,9 +199,7 @@ impl Host for EngineHost {
                 scene.char_moveofs(*id, *dx, *dy, *duration, *target_alpha)
             }
             CharCmd::Movie { target, file } => {
-                // Layer-embedded videos are paired with a still PNG loaded via `@load`;
-                // keep the static layer image rendered instead of stalling playback.
-                log::info!("图层内嵌视频降级为静态图层显示：target={target} file={file}");
+                scene.char_movie(target, file);
             }
             CharCmd::Other { subcmd, .. } => {
                 log::warn!("跳过未实现的 .char 子命令: {subcmd}");

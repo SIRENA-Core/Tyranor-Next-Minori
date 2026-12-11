@@ -424,7 +424,12 @@ impl Vfs {
             images: RefCell::new(ByteLru::new(IMAGE_CACHE_BUDGET)),
             anis: RefCell::new(ByteLru::new(ANI_CACHE_BUDGET)),
         };
-        if let Some(title) = vfs.image("topMenu0.png").or_else(|| vfs.image("topmenu/topmenu.png")) {
+        if let Some(title) = vfs
+            .image("topMenu0.png")
+            .or_else(|| vfs.image("topmenu/TopMenuA.png"))
+            .or_else(|| vfs.image("topmenu/topMenuMemories.png"))
+            .or_else(|| vfs.image("topmenu/topmenu.png"))
+        {
             if (640..=3840).contains(&title.w) && (480..=2160).contains(&title.h) {
                 vfs.profile.canvas = [title.w, title.h];
             }

@@ -16,6 +16,8 @@ pub struct SceneStand {
     pub alpha: u8,
     #[serde(default = "default_true")]
     pub visible: bool,
+    #[serde(default)]
+    pub movie: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingChar {
@@ -25,6 +27,7 @@ pub struct PendingChar {
     pub z_override: Option<i64>,
     pub alpha: u8,
     pub visible: bool,
+    pub movie: Option<String>,
 }
 impl Default for PendingChar {
     fn default() -> Self {
@@ -35,6 +38,7 @@ impl Default for PendingChar {
             z_override: None,
             alpha: 255,
             visible: true,
+            movie: None,
         }
     }
 }
@@ -69,7 +73,12 @@ impl NamedLayers {
     }
 
     fn commit(&mut self) {
-        self.visible = self.pending.values().filter(|layer| !layer.resource.is_empty()).cloned().collect();
+        self.visible = self
+            .pending
+            .values()
+            .filter(|layer| !layer.resource.is_empty() || layer.movie.is_some())
+            .cloned()
+            .collect();
     }
 }
 
@@ -817,6 +826,7 @@ impl Scene {
                 z: idx as i64,
                 alpha: 255,
                 visible: true,
+                movie: None,
             })
             .collect();
         let mut fg_layers = Vec::new();
@@ -857,14 +867,15 @@ impl Scene {
         let pending = std::mem::take(&mut self.pending_chars);
         let mut new_active = std::collections::BTreeMap::new();
         for (id, pc) in pending {
-            if let Some(resource) = pc.resource {
+            if pc.resource.is_some() || pc.movie.is_some() {
                 let stand = SceneStand {
-                    resource,
+                    resource: pc.resource.unwrap_or_default(),
                     x: pc.x,
                     y_off: pc.y_off,
                     z: pc.z_override.unwrap_or(id),
                     alpha: pc.alpha,
                     visible: pc.visible,
+                    movie: pc.movie,
                 };
                 new_active.insert(id, stand.clone());
                 stands.push(stand);
@@ -932,6 +943,7 @@ impl Scene {
                     z: *z,
                     alpha: 255,
                     visible: true,
+                    movie: None,
                 });
             }
             Load { name, file, position } => {
@@ -940,6 +952,7 @@ impl Scene {
                     return;
                 };
                 layer.resource = if file == "*" { String::new() } else { file.clone() };
+                layer.movie = None;
                 if let Some([x, y]) = position {
                     layer.x = *x;
                     layer.y_off = y.saturating_neg();
@@ -996,6 +1009,7 @@ impl Scene {
         let key = id.abs();
         let entry = self.pending_chars.entry(key).or_default();
         entry.resource = (file != "*").then(|| file.to_string());
+        entry.movie = None;
         if let Some([x, y]) = position {
             entry.x = x;
             entry.y_off = y.saturating_neg();
@@ -1013,12 +1027,13 @@ impl Scene {
             self.pending_chars.insert(
                 key,
                 PendingChar {
-                    resource: Some(active.resource),
+                    resource: (!active.resource.is_empty()).then_some(active.resource),
                     x: active.x,
                     y_off: active.y_off,
                     z_override: Some(active.z),
                     alpha: active.alpha,
                     visible: active.visible,
+                    movie: active.movie,
                 },
             );
         }
@@ -1034,17 +1049,36 @@ impl Scene {
     pub fn char_available(&mut self, id: i64) {
         let key = id.abs();
         if let Some(pc) = self.pending_chars.get(&key).cloned() {
-            if let Some(resource) = pc.resource {
+            if pc.resource.is_some() || pc.movie.is_some() {
                 let stand = SceneStand {
-                    resource,
+                    resource: pc.resource.unwrap_or_default(),
                     x: pc.x,
                     y_off: pc.y_off,
                     z: pc.z_override.unwrap_or(key),
                     alpha: pc.alpha,
                     visible: pc.visible,
+                    movie: pc.movie,
                 };
                 self.active_chars.insert(key, stand);
             }
+        }
+    }
+    pub fn char_movie(&mut self, target: &str, file: &str) {
+        let movie = (!file.is_empty() && file != "*").then(|| file.to_string());
+        if let Some(name) = target.strip_prefix("@@").or_else(|| target.strip_prefix('@')) {
+            if let Some(layer) = self.named_layers.pending.get_mut(name) {
+                layer.movie = movie;
+            } else {
+                log::warn!("图层内嵌视频目标未定义：{target} ({file})");
+            }
+        } else if let Ok(id) = target.parse::<i64>() {
+            let key = id.abs();
+            self.pending_chars.entry(key).or_default().movie = movie.clone();
+            if let Some(active) = self.active_chars.get_mut(&key) {
+                active.movie = movie;
+            }
+        } else {
+            log::warn!("无法识别的图层内嵌视频目标：{target} ({file})");
         }
     }
     pub fn char_blendrate(&mut self, target: &str, rate: u8) {
@@ -1639,6 +1673,46 @@ mod compat_scene_tests {
         let active = scene.active_chars.get(&2000).unwrap();
         assert_eq!(active.z, 1000000);
         assert_eq!(active.alpha, 255);
+    }
+
+    #[test]
+    fn char_movie_binds_to_named_layer_and_clears_on_reload_or_finish() {
+        let mut scene = Scene::default();
+        scene.named_layer(&NamedLayerCommand::Define {
+            name: "train".into(),
+            z: 100,
+            position: [640, 0],
+            keep_x: false,
+        });
+        scene.named_layer(&NamedLayerCommand::Load {
+            name: "train".into(),
+            file: "bg.png".into(),
+            position: None,
+        });
+        scene.char_movie("@@train", "train_loop.avi");
+        scene.stage("BLACK.png", 0, 0);
+        let stands = scene.visible_stands();
+        assert_eq!(stands.len(), 1);
+        assert_eq!(stands[0].resource, "bg.png");
+        assert_eq!(stands[0].movie.as_deref(), Some("train_loop.avi"));
+        assert_eq!(stands[0].z, 100);
+
+        // Reloading a static image clears the previously bound movie.
+        scene.named_layer(&NamedLayerCommand::Load {
+            name: "train".into(),
+            file: "still.png".into(),
+            position: None,
+        });
+        scene.named_layer(&NamedLayerCommand::Update);
+        assert_eq!(scene.visible_stands()[0].movie, None);
+
+        // Re-bind movie and finish layer.
+        scene.char_movie("@@train", "train_loop.avi");
+        scene.named_layer(&NamedLayerCommand::Update);
+        assert_eq!(scene.visible_stands()[0].movie.as_deref(), Some("train_loop.avi"));
+        scene.named_layer(&NamedLayerCommand::Finish { name: "train".into() });
+        scene.named_layer(&NamedLayerCommand::Update);
+        assert!(scene.visible_stands().is_empty());
     }
 }
 

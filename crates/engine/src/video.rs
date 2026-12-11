@@ -45,6 +45,11 @@ pub struct MovieTarget {
     pub width: i32,
     pub height: i32,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VideoPlayOptions {
+    pub looping: bool,
+    pub muted: bool,
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MovieStatus {
     Idle,
@@ -62,9 +67,33 @@ pub trait VideoBackend {
         target: MovieTarget,
         audio: &mut dyn AudioBackend,
     );
+    fn play_with_options(
+        &mut self,
+        source: MovieSource,
+        target: MovieTarget,
+        audio: &mut dyn AudioBackend,
+        options: VideoPlayOptions,
+    ) {
+        let _ = options;
+        self.play(source, target, audio);
+    }
     fn poll(&mut self, audio: &mut dyn AudioBackend, volume: i64) -> MovieStatus;
     fn current_frame(&self) -> Option<MovieFrame>;
     fn cleanup(&mut self, audio: &mut dyn AudioBackend);
+}
+pub fn create_layer_video_backend() -> Option<Box<dyn VideoBackend>> {
+    #[cfg(windows)]
+    {
+        return Some(Box::new(NativeVideoBackend::new()));
+    }
+    #[cfg(target_os = "android")]
+    {
+        return Some(Box::new(crate::android_video::AndroidVideoBackend::new()));
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
+    {
+        None
+    }
 }
 #[derive(Debug)]
 struct DecodedFrame {
@@ -90,12 +119,16 @@ struct MovieSession {
     audio_format: Option<AudioFormat>,
     audio_started: bool,
     audio_output: bool,
+    muted: bool,
     fallback_clock: Option<Instant>,
+    paused_at: Option<Instant>,
+    paused_total: Duration,
     current_frame: Option<MovieFrame>,
     target: MovieTarget,
     decoder_ready: bool,
     decoder_finished: bool,
     failed: bool,
+    error: Option<String>,
     latest_end_pts: Duration,
 }
 impl MovieSession {
@@ -103,13 +136,29 @@ impl MovieSession {
         if self.audio_output {
             self.audio_stream.position()
         } else {
-            self.fallback_clock.map(|started| started.elapsed()).unwrap_or_default()
+            self.fallback_clock
+                .map(|started| {
+                    let now = self.paused_at.unwrap_or_else(Instant::now);
+                    now.saturating_duration_since(started).saturating_sub(self.paused_total)
+                })
+                .unwrap_or_default()
+        }
+    }
+    fn set_paused(&mut self, paused: bool) {
+        if paused {
+            if self.paused_at.is_none() {
+                self.paused_at = Some(Instant::now());
+            }
+        } else if let Some(since) = self.paused_at.take() {
+            self.paused_total = self.paused_total.saturating_add(since.elapsed());
         }
     }
     fn stop(self, audio: &mut dyn AudioBackend) {
         self.cancel.store(true, Ordering::Release);
         self.audio_stream.discard();
-        audio.stop_movie_audio();
+        if !self.muted {
+            audio.stop_movie_audio();
+        }
     }
 }
 pub struct NativeVideoBackend {
@@ -129,12 +178,28 @@ impl NativeVideoBackend {
         target: MovieTarget,
         audio: &mut dyn AudioBackend,
     ) {
+        self.play_with_options(source, target, audio, VideoPlayOptions::default());
+    }
+    pub(crate) fn play_with_options(
+        &mut self,
+        source: MovieSource,
+        target: MovieTarget,
+        audio: &mut dyn AudioBackend,
+        options: VideoPlayOptions,
+    ) {
         self.cleanup(audio);
         let cancel = Arc::new(AtomicBool::new(false));
         let audio_stream = MovieAudioStream::new();
         let (event_tx, event_rx) = mpsc::channel();
         let (frame_tx, frame_rx) = mpsc::sync_channel(VIDEO_CHANNEL_CAPACITY);
-        spawn_decoder(source, cancel.clone(), audio_stream.clone(), event_tx, frame_tx);
+        spawn_decoder(
+            source,
+            options,
+            cancel.clone(),
+            audio_stream.clone(),
+            event_tx,
+            frame_tx,
+        );
         self.session = Some(MovieSession {
             cancel,
             event_rx,
@@ -145,12 +210,16 @@ impl NativeVideoBackend {
             audio_format: None,
             audio_started: false,
             audio_output: false,
+            muted: options.muted,
             fallback_clock: None,
+            paused_at: None,
+            paused_total: Duration::ZERO,
             current_frame: None,
             target,
             decoder_ready: false,
             decoder_finished: false,
             failed: false,
+            error: None,
             latest_end_pts: Duration::ZERO,
         });
     }
@@ -180,6 +249,7 @@ impl NativeVideoBackend {
                 DecoderEvent::Failed(error) => {
                     log::error!("电影解码失败: {error}");
                     session.failed = true;
+                    session.error = Some(error);
                     session.decoder_finished = true;
                     session.audio_stream.finish();
                 }
@@ -200,24 +270,30 @@ impl NativeVideoBackend {
             }
         }
         if !session.audio_started {
-            if let Some(format) = session.audio_format {
-                let prebuffer_frames = (format.sample_rate as f64
-                    * AUDIO_PREBUFFER.as_secs_f64()) as usize;
-                if session.audio_stream.available_frames() >= prebuffer_frames
-                    || session.decoder_finished
-                {
-                    session.audio_started = true;
-                    session.audio_output = audio
-                        .start_movie_audio(
-                            session.audio_stream.clone(),
-                            volume.clamp(0, 100),
-                        );
-                    if !session.audio_output {
-                        session.audio_stream.discard();
-                        session.fallback_clock = Some(Instant::now());
+            if !session.muted {
+                if let Some(format) = session.audio_format {
+                    let prebuffer_frames = (format.sample_rate as f64
+                        * AUDIO_PREBUFFER.as_secs_f64()) as usize;
+                    if session.audio_stream.available_frames() >= prebuffer_frames
+                        || session.decoder_finished
+                    {
+                        session.audio_started = true;
+                        session.audio_output = audio
+                            .start_movie_audio(
+                                session.audio_stream.clone(),
+                                volume.clamp(0, 100),
+                            );
+                        if !session.audio_output {
+                            session.audio_stream.discard();
+                            session.fallback_clock = Some(Instant::now());
+                        }
                     }
+                } else if session.decoder_ready {
+                    session.audio_started = true;
+                    session.fallback_clock.get_or_insert_with(Instant::now);
                 }
             } else if session.decoder_ready {
+                session.audio_started = true;
                 session.fallback_clock.get_or_insert_with(Instant::now);
             }
         }
@@ -292,6 +368,14 @@ impl Default for NativeVideoBackend {
     }
 }
 impl VideoBackend for NativeVideoBackend {
+    fn set_paused(&mut self, paused: bool) {
+        if let Some(session) = self.session.as_mut() {
+            session.set_paused(paused);
+        }
+    }
+    fn take_error(&mut self) -> Option<String> {
+        self.session.as_mut().and_then(|s| s.error.take())
+    }
     fn play(
         &mut self,
         source: MovieSource,
@@ -299,6 +383,15 @@ impl VideoBackend for NativeVideoBackend {
         audio: &mut dyn AudioBackend,
     ) {
         NativeVideoBackend::play(self, source, target, audio);
+    }
+    fn play_with_options(
+        &mut self,
+        source: MovieSource,
+        target: MovieTarget,
+        audio: &mut dyn AudioBackend,
+        options: VideoPlayOptions,
+    ) {
+        NativeVideoBackend::play_with_options(self, source, target, audio, options);
     }
     fn poll(&mut self, audio: &mut dyn AudioBackend, volume: i64) -> MovieStatus {
         NativeVideoBackend::poll(self, audio, volume)
@@ -360,6 +453,7 @@ impl VideoBackend for NullVideoBackend {
 }
 fn spawn_decoder(
     source: MovieSource,
+    options: VideoPlayOptions,
     cancel: Arc<AtomicBool>,
     audio_stream: MovieAudioStream,
     event_tx: mpsc::Sender<DecoderEvent>,
@@ -372,7 +466,14 @@ fn spawn_decoder(
             let result = source
                 .materialize()
                 .and_then(|path| {
-                    platform::decode(&path, &cancel, &audio_stream, &event_tx, &frame_tx)
+                    platform::decode(
+                        &path,
+                        options,
+                        &cancel,
+                        &audio_stream,
+                        &event_tx,
+                        &frame_tx,
+                    )
                 });
             if let Err(error) = result {
                 audio_stream.finish();
@@ -448,6 +549,7 @@ mod platform {
     }
     pub(super) fn decode(
         path: &Path,
+        options: VideoPlayOptions,
         cancel: &AtomicBool,
         audio_stream: &MovieAudioStream,
         event_tx: &mpsc::Sender<DecoderEvent>,
@@ -455,145 +557,173 @@ mod platform {
     ) -> Result<(), String> {
         unsafe {
             let _guard = MediaFoundationGuard::start()?;
-            let mut attributes = None;
-            MFCreateAttributes(&mut attributes, 3)
-                .map_err(|error| format!("MFCreateAttributes: {error}"))?;
-            let attributes = attributes.ok_or("MFCreateAttributes returned null")?;
-            attributes
-                .SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
-                .map_err(|error| format!("enable video processing: {error}"))?;
-            attributes
-                .SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)
-                .map_err(|error| format!("enable hardware transforms: {error}"))?;
             let wide_path: Vec<u16> = path
                 .as_os_str()
                 .encode_wide()
                 .chain(std::iter::once(0))
                 .collect();
-            let reader = MFCreateSourceReaderFromURL(
-                    PCWSTR(wide_path.as_ptr()),
-                    Some(&attributes),
-                )
-                .map_err(|error| format!("open {}: {error}", path.display()))?;
-            reader
-                .SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
-                .map_err(|error| format!("deselect streams: {error}"))?;
-            let (video_stream, audio_stream_index) = discover_streams(&reader)?;
-            let mut video = configure_video(&reader, video_stream)?;
-            let mut audio = audio_stream_index
-                .map(|stream| configure_audio(&reader, stream))
-                .transpose()?;
-            if let Some(info) = &audio {
-                audio_stream.configure(info.format.sample_rate);
-            }
-            event_tx
-                .send(DecoderEvent::Ready {
-                    width: video.width,
-                    height: video.height,
-                    audio: audio.as_ref().map(|info| info.format),
-                })
-                .map_err(|_| {
-                    "movie session closed before decoder was ready".to_owned()
-                })?;
-            let mut end_pts = Duration::ZERO;
-            let mut reordered_frames = Vec::with_capacity(VIDEO_REORDER_DEPTH + 1);
+            let mut ready_sent = false;
+            let mut loop_offset = Duration::ZERO;
+            let mut total_end_pts = Duration::ZERO;
             loop {
                 if cancel.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                let mut actual_stream = 0;
-                let mut flags = 0;
-                let mut timestamp_hns = 0i64;
-                let mut sample = None;
-                reader
-                    .ReadSample(
-                        MF_SOURCE_READER_ANY_STREAM.0 as u32,
-                        0,
-                        Some(&mut actual_stream),
-                        Some(&mut flags),
-                        Some(&mut timestamp_hns),
-                        Some(&mut sample),
+                let mut attributes = None;
+                MFCreateAttributes(&mut attributes, 3)
+                    .map_err(|error| format!("MFCreateAttributes: {error}"))?;
+                let attributes = attributes.ok_or("MFCreateAttributes returned null")?;
+                attributes
+                    .SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
+                    .map_err(|error| format!("enable video processing: {error}"))?;
+                attributes
+                    .SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)
+                    .map_err(|error| format!("enable hardware transforms: {error}"))?;
+                let reader = MFCreateSourceReaderFromURL(
+                        PCWSTR(wide_path.as_ptr()),
+                        Some(&attributes),
                     )
-                    .map_err(|error| format!("ReadSample: {error}"))?;
-                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                    .map_err(|error| format!("open {}: {error}", path.display()))?;
+                reader
+                    .SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
+                    .map_err(|error| format!("deselect streams: {error}"))?;
+                let (video_stream, audio_stream_index) = discover_streams(&reader)?;
+                let mut video = configure_video(&reader, video_stream)?;
+                let mut audio = if options.muted {
+                    None
+                } else {
+                    audio_stream_index
+                        .map(|stream| configure_audio(&reader, stream))
+                        .transpose()?
+                };
+                if !ready_sent {
+                    if let Some(info) = &audio {
+                        audio_stream.configure(info.format.sample_rate);
+                    }
+                    event_tx
+                        .send(DecoderEvent::Ready {
+                            width: video.width,
+                            height: video.height,
+                            audio: audio.as_ref().map(|info| info.format),
+                        })
+                        .map_err(|_| {
+                            "movie session closed before decoder was ready".to_owned()
+                        })?;
+                    ready_sent = true;
+                }
+                let mut pass_end_pts = Duration::ZERO;
+                let mut pass_video_frames = 0usize;
+                let mut reordered_frames = Vec::with_capacity(VIDEO_REORDER_DEPTH + 1);
+                loop {
+                    if cancel.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    let mut actual_stream = 0;
+                    let mut flags = 0;
+                    let mut timestamp_hns = 0i64;
+                    let mut sample = None;
+                    reader
+                        .ReadSample(
+                            MF_SOURCE_READER_ANY_STREAM.0 as u32,
+                            0,
+                            Some(&mut actual_stream),
+                            Some(&mut flags),
+                            Some(&mut timestamp_hns),
+                            Some(&mut sample),
+                        )
+                        .map_err(|error| format!("ReadSample: {error}"))?;
+                    if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                        break;
+                    }
+                    if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+                        return Err(
+                            format!(
+                                "source reader reported an error on stream {actual_stream}"
+                            ),
+                        );
+                    }
+                    if flags & MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED.0 as u32 != 0 {
+                        if actual_stream == video.stream {
+                            video = configure_video(&reader, video.stream)?;
+                        } else if audio
+                            .as_ref()
+                            .is_some_and(|info| actual_stream == info.stream)
+                        {
+                            let current = configure_audio(&reader, actual_stream)?;
+                            ensure_stable_audio_format(audio.as_ref(), &current)?;
+                            audio = Some(current);
+                        }
+                    } else if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0
+                    {
+                        if actual_stream == video.stream {
+                            video = query_video_info(&reader, video.stream)?;
+                        } else if audio
+                            .as_ref()
+                            .is_some_and(|info| actual_stream == info.stream)
+                        {
+                            let current = query_audio_info(&reader, actual_stream)?;
+                            ensure_stable_audio_format(audio.as_ref(), &current)?;
+                            audio = Some(current);
+                        }
+                    }
+                    let Some(sample) = sample else {
+                        continue;
+                    };
+                    let raw_pts = hns_to_duration(timestamp_hns);
+                    let duration = sample
+                        .GetSampleDuration()
+                        .ok()
+                        .map(hns_to_duration)
+                        .unwrap_or_default();
+                    let pts = loop_offset.saturating_add(raw_pts);
+                    let end = pts.saturating_add(duration);
+                    pass_end_pts = pass_end_pts.max(raw_pts.saturating_add(duration));
+                    total_end_pts = total_end_pts.max(end);
+                    if actual_stream == video.stream {
+                        pass_video_frames += 1;
+                        let frame = DecodedFrame {
+                            pts,
+                            end_pts: end,
+                            width: video.width,
+                            height: video.height,
+                            pixels: copy_video_sample(&sample, &video)?,
+                        };
+                        let insertion = reordered_frames
+                            .partition_point(|queued: &DecodedFrame| {
+                                queued.pts <= frame.pts
+                            });
+                        reordered_frames.insert(insertion, frame);
+                        if reordered_frames.len() > VIDEO_REORDER_DEPTH {
+                            let frame = reordered_frames.remove(0);
+                            if frame_tx.send(frame).is_err() {
+                                return Ok(());
+                            }
+                        }
+                    } else if let Some(info) = &audio {
+                        if actual_stream == info.stream {
+                            let samples = copy_audio_sample_stereo(&sample, info)?;
+                            if !audio_stream.push_stereo(&samples, cancel) {
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                for frame in reordered_frames {
+                    if cancel.load(Ordering::Acquire) || frame_tx.send(frame).is_err() {
+                        return Ok(());
+                    }
+                }
+                if !options.looping {
                     break;
                 }
-                if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
-                    return Err(
-                        format!(
-                            "source reader reported an error on stream {actual_stream}"
-                        ),
-                    );
+                if pass_video_frames == 0 {
+                    return Err("looping movie produced zero frames".into());
                 }
-                if flags & MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED.0 as u32 != 0 {
-                    if actual_stream == video.stream {
-                        video = configure_video(&reader, video.stream)?;
-                    } else if audio
-                        .as_ref()
-                        .is_some_and(|info| actual_stream == info.stream)
-                    {
-                        let current = configure_audio(&reader, actual_stream)?;
-                        ensure_stable_audio_format(audio.as_ref(), &current)?;
-                        audio = Some(current);
-                    }
-                } else if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0
-                {
-                    if actual_stream == video.stream {
-                        video = query_video_info(&reader, video.stream)?;
-                    } else if audio
-                        .as_ref()
-                        .is_some_and(|info| actual_stream == info.stream)
-                    {
-                        let current = query_audio_info(&reader, actual_stream)?;
-                        ensure_stable_audio_format(audio.as_ref(), &current)?;
-                        audio = Some(current);
-                    }
-                }
-                let Some(sample) = sample else {
-                    continue;
-                };
-                let pts = hns_to_duration(timestamp_hns);
-                let duration = sample
-                    .GetSampleDuration()
-                    .ok()
-                    .map(hns_to_duration)
-                    .unwrap_or_default();
-                end_pts = end_pts.max(pts + duration);
-                if actual_stream == video.stream {
-                    let frame = DecodedFrame {
-                        pts,
-                        end_pts: pts + duration,
-                        width: video.width,
-                        height: video.height,
-                        pixels: copy_video_sample(&sample, &video)?,
-                    };
-                    let insertion = reordered_frames
-                        .partition_point(|queued: &DecodedFrame| {
-                            queued.pts <= frame.pts
-                        });
-                    reordered_frames.insert(insertion, frame);
-                    if reordered_frames.len() > VIDEO_REORDER_DEPTH {
-                        let frame = reordered_frames.remove(0);
-                        if frame_tx.send(frame).is_err() {
-                            return Ok(());
-                        }
-                    }
-                } else if let Some(info) = &audio {
-                    if actual_stream == info.stream {
-                        let samples = copy_audio_sample_stereo(&sample, info)?;
-                        if !audio_stream.push_stereo(&samples, cancel) {
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-            for frame in reordered_frames {
-                if cancel.load(Ordering::Acquire) || frame_tx.send(frame).is_err() {
-                    return Ok(());
-                }
+                loop_offset = loop_offset
+                    .saturating_add(pass_end_pts.max(Duration::from_millis(40)));
             }
             audio_stream.finish();
-            let _ = event_tx.send(DecoderEvent::Finished { end_pts });
+            let _ = event_tx.send(DecoderEvent::Finished { end_pts: total_end_pts });
             Ok(())
         }
     }
@@ -987,6 +1117,7 @@ mod platform {
     use super::*;
     pub(super) fn decode(
         _path: &Path,
+        _options: VideoPlayOptions,
         _cancel: &AtomicBool,
         _audio_stream: &MovieAudioStream,
         _event_tx: &mpsc::Sender<DecoderEvent>,
