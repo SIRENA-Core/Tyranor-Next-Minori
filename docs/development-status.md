@@ -21,7 +21,7 @@ CI 在 Windows 上跑 Java 契约测试和 `cargo test`，并编译 WASM 与 And
 
 ## 开发中（未发布）
 
-ef - the first tale / the latter tale：Tab 分隔指令、first tale 的封包方案、原生简体中文版与 `*_cn` 附加目录、800x600 画布版式已接上。
+ef - the first tale / the latter tale：Tab 分隔指令、first tale 的封包方案、原生简体中文版与 `*_cn` 附加目录、800x600 画布版式、latter tale 汉化包（编号补丁包 `{group}1_cn.paz` 等、明文 PAZ、外层整文件加密）已接上。汉化包的分析见 [PAZ 兼容性](paz-compatibility.md#ef---the-latter-tale-汉化包)。
 
 画布按游戏自带的整屏界面素材尺寸决定，不看作品名。800x600 的作品使用单独的版式（标题、设置、存读档、消息窗、游戏内菜单）；宿主自绘的回退界面在小于 1024x640 的画布上整体缩小居中。eden\*、《夏空的英仙座》、《永不落幕的前奏诗》和序曲的画布不变。
 
@@ -29,17 +29,17 @@ MuMu Android 15 / x86_64 实测（本机构建的 debug 签名测试包）：
 
 - first tale（原生中文版）：标题用游戏美术，4:3 两侧黑边、不拉伸；剧情文字、屏上快捷栏、存读档（带缩略图）、设置页勾选与 CANCEL 正常。
 - latter tale（日文原版）：标题、剧情文字、屏上快捷栏、存读档、设置页正常。开场 `pre001.sc` 约 7 分钟是禁用操作的纯语音演出，没有对话框和快捷栏；按脚本推断是原版演出方式，未与原版程序对照。其中的 `movie2` 片头未实现，会跳过。
+- latter tale（汉化版，`gameLanguage` 为 `auto`）：默认进汉化版，标题与设置页用汉化素材；开场 `pre001.sc` 被汉化脚本改成了带中文字幕的字幕条（`.panel 3`），正篇 `300_01.sc` 中文正文、说话人名（CP932）、语音、屏上快捷栏、存读档（带缩略图）、设置页勾选与 CANCEL 正常。改 `ja` 后回到日文原版，读同一个存档显示日文原文。
 - eden\*、《夏空的英仙座》、《永不落幕的前奏诗》：启动、标题和设置页正常。
 
 ef 两部仍缺：
 
 - 原生的 Memories / CG / 音乐鉴赏界面（现用宿主回退界面），CG 鉴赏没有缩略图条目；
 - `movie2`（带独立 ogg 音轨的影片）、部分 `screen` / `overlay` 类特效指令和 `shakeScreen` 的个别模式；
-- latter tale 汉化包（`scr1_cn.paz` 等）是另一种加密，当前解不开，宿主会静默按日文运行；
 - 单角色语音开关只保存不生效（按语音文件名前缀匹配，目前只认 eden\* 的角色前缀）；
 - first tale 设置页的“初版演出脚本 / 优化演出脚本”两项。
 
-TYN（`origin/main` debug 构建）扫描：两部都识别为 Minori，`r18_cn` 子目录和汉化补丁目录没有产生多余条目，从 TYN 启动均能进游戏。两部都没有走完整流程，不算已验证样本，README 样本表不收录。
+TYN（`origin/main` debug 构建）扫描：两部都识别为 Minori，`r18_cn` 子目录和汉化补丁目录没有产生多余条目，从 TYN 启动均能进游戏。TYN 拉起的是已安装的正式宿主，latter 汉化版的默认中文是用本机构建的并存测试包、按 TYN 相同的标准参数（`gameLanguage` 为 `auto`）`am start` 验证的，没有经 TYN 拉起新宿主。两部都没有走完整流程，不算已验证样本，README 样本表不收录。
 
 ## 未验证与限制
 
