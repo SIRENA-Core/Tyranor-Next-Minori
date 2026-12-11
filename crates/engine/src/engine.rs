@@ -255,6 +255,8 @@ pub struct Engine {
     cg_ani: Option<Rc<eden_formats::Ani>>,
     shake_snapshot: Option<ShakeSnapshot>,
     progress: std::collections::BTreeMap<String, String>,
+    /// 结局标记（见 `completion`），第一次需要时扫一遍脚本得出。
+    ending_flags: std::cell::OnceCell<std::collections::BTreeSet<String>>,
     cg_seen: Rc<RefCell<CgSeen>>,
     read_history: Rc<RefCell<crate::read_history::ReadHistory>>,
     pub settings: Rc<RefCell<Settings>>,
@@ -466,6 +468,7 @@ impl Engine {
             cg_ani: None,
             shake_snapshot: None,
             progress,
+            ending_flags: std::cell::OnceCell::new(),
             cg_seen,
             read_history,
             settings,
@@ -582,8 +585,32 @@ impl Engine {
         if self.eden_ui {
             global_flag(&self.progress, "eden_D001")
         } else {
-            has_any_route_clear(&self.progress)
+            crate::completion::has_route_clear(&self.progress)
+                || (crate::completion::has_any_flag(&self.progress)
+                    && crate::completion::has_ending_flag(&self.progress, self.ending_flags()))
         }
+    }
+    fn ending_flags(&self) -> &std::collections::BTreeSet<String> {
+        self.ending_flags.get_or_init(|| {
+            let Some(vfs) = self.native_vfs.as_ref() else {
+                return Default::default();
+            };
+            let started = std::time::Instant::now();
+            let facts: Vec<_> = vfs
+                .script_names()
+                .iter()
+                .filter_map(|name| vfs.script_uncached(name))
+                .map(|ir| crate::completion::script_facts(&ir))
+                .collect();
+            let flags = crate::completion::ending_flags(&facts);
+            log::info!(
+                "通关判断：扫描 {} 个脚本，结局标记 {:?}，用时 {} ms",
+                facts.len(),
+                flags,
+                started.elapsed().as_millis()
+            );
+            flags
+        })
     }
     fn has_op_seen(&self) -> bool {
         if self.eden_ui {
@@ -5480,14 +5507,6 @@ fn queue_exit(
     }
     *pending_exit = true;
     requests.push_back(PlatformRequest::QueryWindowGeometry);
-}
-fn has_any_route_clear(progress: &std::collections::BTreeMap<String, String>) -> bool {
-    progress.iter().any(|(k, v)| {
-        let up = k.to_ascii_uppercase();
-        up.ends_with("_CLEAR")
-            && up != "OP_CLEAR"
-            && v.trim().parse::<i64>().map_or(false, |n| n != 0)
-    })
 }
 fn select_choice_rect(logical_w: f32, logical_h: f32, count: usize, index: usize) -> [f32; 4] {
     let bw = 800.0_f32.min(logical_w - 80.0);

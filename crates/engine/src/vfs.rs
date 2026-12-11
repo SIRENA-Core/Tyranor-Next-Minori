@@ -778,6 +778,14 @@ impl Vfs {
         self.scripts.borrow_mut().insert(key, ir.clone());
         ir
     }
+    /// 读脚本但不放进缓存，供一次性全量扫描用（已缓存的直接复用）。
+    pub fn script_uncached(&self, name: &str) -> Option<Rc<ScriptIr>> {
+        let key = canonical_resource_name(name)?;
+        if let Some(Some(hit)) = self.scripts.borrow().get(&key) {
+            return Some(Rc::clone(hit));
+        }
+        self.script_raw(&key).map(Rc::new)
+    }
     fn script_raw(&self, name: &str) -> Option<ScriptIr> {
         let key = canonical_resource_name(name)?;
         if let Some(bytes) = self.read_override("scr", &key) {
