@@ -39,8 +39,8 @@
 | Soreyori no Prologue [BugBug] | 2 | 已验证 |
 | Haru no Ashioto | 0 | 只收录，未实测 |
 | Sakura no Sakukoro | 0 | 只收录，未实测 |
-| ef - the first tale | 1 | 只收录，未实测；密钥与口令来自游戏自带 exe 的密钥表，不在 GARbro 库里 |
-| ef - the latter tale | 1 | 只收录，未实测 |
+| ef - the first tale | 1 | MuMu x86_64 摸底（原生中文版），未走完整流程；密钥与口令来自游戏自带 exe 的密钥表，不在 GARbro 库里 |
+| ef - the latter tale | 1 | MuMu x86_64 摸底（日文原版），未走完整流程；汉化封包解不开 |
 | eden\* PLUS+MOSAIC | 1 | 只收录，未实测 |
 | Mashiro Iro Symphony | 1 | 只收录，未实测 |
 | Riddle Garden | 1 | 只收录，未实测 |
