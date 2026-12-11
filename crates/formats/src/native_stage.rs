@@ -96,6 +96,10 @@ pub fn parse(tokens: &[String]) -> anyhow::Result<NativeStage> {
     cursor += 3;
     let mut stands = Vec::new();
     while cursor < tokens.len() {
+        if tokens[cursor] == "*" && tokens.get(cursor + 1).is_some_and(|spec| spec == "0") {
+            cursor += 2;
+            continue;
+        }
         let resource = resource(&tokens[cursor])?
             .ok_or_else(|| anyhow::anyhow!("stage 站位 {cursor} 缺少资源名"))?;
         let spec = tokens

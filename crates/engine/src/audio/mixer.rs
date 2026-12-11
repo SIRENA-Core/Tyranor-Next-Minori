@@ -117,7 +117,7 @@ fn pan_gains(p: i32) -> (f32, f32) {
     let mag = 10f32.powf(VOLUME_CB[(100 - p.unsigned_abs()) as usize] as f32 / 2000.0);
     if p > 0 { (mag, 1.0) } else { (1.0, mag) }
 }
-pub const STREAM_SLOTS: usize = 10;
+pub const STREAM_SLOTS: usize = 11;
 pub const AUX_SLOTS: usize = 5;
 pub const SLOTS: usize = STREAM_SLOTS + AUX_SLOTS;
 pub const AUX_UI: usize = STREAM_SLOTS;
@@ -365,6 +365,31 @@ impl MixerShared {
             interval_frames,
         });
     }
+    pub fn ramp_millis(&self, slot: usize, percent: i64, millis: i64, stop: bool) {
+        let mut slots = self.slots.lock().unwrap();
+        let state = &mut slots[slot];
+        if state.pipe.is_none() {
+            return;
+        }
+        let target = percent.clamp(0, 100);
+        let distance = (target - state.volume).unsigned_abs();
+        if stop { state.stopping = true; }
+        if !stop && (millis <= 0 || distance == 0) {
+            state.volume = target;
+            state.fade = None;
+            return;
+        }
+        let interval_frames = if distance == 0 { 1.0 } else {
+            (millis as f64 * self.device_rate as f64 / 1000.0 / distance as f64).max(1.0)
+        };
+        state.fade = Some(FadeState {
+            target,
+            step: if target > state.volume { 1 } else { -1 },
+            frames_to_step: interval_frames,
+            interval_frames,
+        });
+    }
+
     pub fn stop_all(&self, tx: &Sender<LoaderCmd>) {
         for slot in 0..SLOTS {
             self.stop(tx, slot);

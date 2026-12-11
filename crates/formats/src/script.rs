@@ -18,6 +18,7 @@ pub const KNOWN_TAGS: &[&str] = &[
     "wait",
     "message",
     "playBGM",
+    "playBGM2",
     "playSE",
     "playSE2",
     "playSE3",
@@ -408,10 +409,18 @@ pub struct Wait {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlayBgm {
+    #[serde(default)]
+    pub secondary: bool,
     pub file: Arg,
     pub rest: Vec<Arg>,
 }
 impl PlayBgm {
+    pub fn command_tag(&self) -> &'static str {
+        if self.secondary { "playBGM2" } else { "playBGM" }
+    }
+    pub fn state_prefix(&self) -> &'static str {
+        if self.secondary { "bgm2" } else { "bgm" }
+    }
     pub fn fade_in(&self) -> i64 {
         self.rest.first().map_or(1, |a| a.script_int(2))
     }
@@ -479,6 +488,8 @@ pub struct Scroll3 {
     pub x: Arg,
     pub y: Option<Arg>,
     pub n: Option<Arg>,
+    #[serde(default)]
+    pub flag: Option<Arg>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlayVoice {
@@ -692,7 +703,7 @@ impl NodeKind {
             NodeKind::Select(_) => "select",
             NodeKind::Transition(_) => "transition",
             NodeKind::Wait(_) => "wait",
-            NodeKind::PlayBgm(_) => "playBGM",
+            NodeKind::PlayBgm(p) => p.command_tag(),
             NodeKind::PlaySe(se) => se.command_tag(),
             NodeKind::Panel(_) => "panel",
             NodeKind::Pragma(_) => "pragma",
@@ -814,7 +825,7 @@ impl NodeKind {
             NodeKind::PlayBgm(p) => {
                 let mut parts = vec![p.file.to_string()];
                 parts.extend(p.rest.iter().map(|a| a.to_string()));
-                join(".playBGM", &parts)
+                join(&format!(".{}", p.command_tag()), &parts)
             }
             NodeKind::PlaySe(p) => {
                 let mut parts = vec![p.file.to_string()];
@@ -846,6 +857,7 @@ impl NodeKind {
                 let mut parts = vec![s.x.to_string()];
                 parts.extend(s.y.iter().map(|a| a.to_string()));
                 parts.extend(s.n.iter().map(|a| a.to_string()));
+                parts.extend(s.flag.iter().map(|a| a.to_string()));
                 join(".scroll", &parts)
             }
             NodeKind::ScrollXf(s) => {
@@ -1076,12 +1088,13 @@ fn parse_command(tag: &str, args_str: &str) -> Option<NodeKind> {
             (args.len() == 1)
                 .then(|| { NodeKind::Wait(Wait { frames: args[0].clone() }) })
         }
-        "playBGM" => {
+        "playBGM" | "playBGM2" => {
             (!args.is_empty())
                 .then(|| {
                     let mut it = args.into_iter();
                     let file = it.next().unwrap();
                     NodeKind::PlayBgm(PlayBgm {
+                        secondary: tag == "playBGM2",
                         file,
                         rest: it.collect(),
                     })
@@ -1128,12 +1141,16 @@ fn parse_command(tag: &str, args_str: &str) -> Option<NodeKind> {
                 })
         }
         "scroll" => {
-            ((1..=3).contains(&args.len()))
+            // Observed four-operand scripts use an explicit false flag.
+            // Leave active/unknown flags unsupported until their effect is established.
+            ((1..=3).contains(&args.len())
+                || (args.len() == 4 && args[3].as_flag() == Some(false)))
                 .then(|| {
                     NodeKind::Scroll(Scroll3 {
                         x: args[0].clone(),
                         y: args.get(1).cloned(),
                         n: args.get(2).cloned(),
+                        flag: args.get(3).cloned(),
                     })
                 })
         }

@@ -13,7 +13,8 @@ const ACTIVE_BGM: usize = 0;
 const ACTIVE_VOICE: usize = 1;
 /// SE channels start after BGM and the voice line: SE channel `n` is `SE_BASE + n`.
 const SE_BASE: usize = 2;
-const ACTIVE_CHANNELS: usize = SE_BASE + MAX_SE_CHANNELS;
+const ACTIVE_BGM2: usize = SE_BASE + MAX_SE_CHANNELS;
+const ACTIVE_CHANNELS: usize = ACTIVE_BGM2 + 1;
 pub struct CpalAudio {
     shared: Arc<MixerShared>,
     tx: Sender<LoaderCmd>,
@@ -165,6 +166,38 @@ mod tests {
         }
     }
 }
+impl CpalAudio {
+    fn play_bgm_channel(
+        &mut self, channel: usize, name: &str, volume: i64, pan: i32, looping: bool,
+        fade_in: FadeTicks, fade_out: FadeTicks, muted: bool,
+    ) {
+        let volume = if muted { 0 } else { volume };
+        let fade_in_ms = fade_in.unwrap_or(0);
+        if let Some(slot) = self.same_active_name(channel, name) {
+            self.shared.ramp_millis(slot, volume, fade_in_ms, false);
+            self.shared.set_pan(slot, pan);
+            return;
+        }
+        self.stop_bgm_channel(channel, fade_out);
+        if muted {
+            return;
+        }
+        let initial_volume = if fade_in_ms > 0 { 0 } else { volume };
+        if let Some(slot) = self.start_stream("bgm", name, initial_volume, pan, looping, None, SlotKind::Bgm) {
+            self.shared.ramp_millis(slot, volume, fade_in_ms, false);
+            self.active.borrow_mut()[channel] = Some(slot);
+        }
+    }
+
+    fn stop_bgm_channel(&mut self, channel: usize, fade_ms: FadeTicks) {
+        let Some(slot) = self.active.borrow_mut()[channel].take() else { return };
+        if let Some(millis) = fade_ms.filter(|n| *n > 0) {
+            self.shared.ramp_millis(slot, 0, millis, true);
+        } else {
+            self.shared.stop(&self.tx, slot);
+        }
+    }
+}
 impl AudioBackend for CpalAudio {
     fn set_paused(&mut self, paused: bool) {
         if paused == self.paused { return; }
@@ -189,23 +222,19 @@ impl AudioBackend for CpalAudio {
         fade_out: FadeTicks,
         muted: bool,
     ) {
-        if let Some(slot) = self.same_active_name(ACTIVE_BGM, name) {
-            self.shared.fade_volume(slot, volume, fade_in);
-            self.shared.set_pan(slot, pan);
-            return;
-        }
-        self.stop_active(ACTIVE_BGM, fade_out);
-        if muted {
-            return;
-        }
-        if let Some(slot) = self
-            .start_stream("bgm", name, volume, pan, looping, fade_in, SlotKind::Bgm)
-        {
-            self.active.borrow_mut()[ACTIVE_BGM] = Some(slot);
-        }
+        self.play_bgm_channel(ACTIVE_BGM, name, volume, pan, looping, fade_in, fade_out, muted);
     }
     fn stop_bgm(&mut self, fade: FadeTicks) {
-        self.stop_active(ACTIVE_BGM, fade);
+        self.stop_bgm_channel(ACTIVE_BGM, fade);
+    }
+    fn play_bgm2(
+        &mut self, name: &str, volume: i64, pan: i32,
+        fade_in: FadeTicks, fade_out: FadeTicks, muted: bool,
+    ) {
+        self.play_bgm_channel(ACTIVE_BGM2, name, volume, pan, true, fade_in, fade_out, muted);
+    }
+    fn stop_bgm2(&mut self, fade: FadeTicks) {
+        self.stop_bgm_channel(ACTIVE_BGM2, fade);
     }
     fn play_se(
         &mut self,

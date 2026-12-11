@@ -246,16 +246,20 @@ impl Host for EngineHost {
         let fade_in = positive_ticks(p.fade_in());
         let fade_out = positive_ticks(p.fade_out());
         if p.file == Arg::Star {
-            self.audio.borrow_mut().stop_bgm(fade_out);
+            let mut audio = self.audio.borrow_mut();
+            if p.secondary { audio.stop_bgm2(fade_out); } else { audio.stop_bgm(fade_out); }
         } else {
             let s = self.settings.borrow();
             let (name, _, pan) = parse_vol_pan(&p.file.to_string(), 100);
             let vol = p.volume() * s.volume_bgm / 100;
             let mute = s.mute_bgm;
             drop(s);
-            self.audio
-                .borrow_mut()
-                .play_bgm(&name, vol, pan, true, fade_in, fade_out, mute);
+            let mut audio = self.audio.borrow_mut();
+            if p.secondary {
+                audio.play_bgm2(&name, vol, pan, fade_in, fade_out, mute);
+            } else {
+                audio.play_bgm(&name, vol, pan, true, fade_in, fade_out, mute);
+            }
         }
     }
     fn play_se(&mut self, p: &PlaySe) {
