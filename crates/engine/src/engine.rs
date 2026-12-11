@@ -1372,6 +1372,11 @@ impl Engine {
         }
         self.persist_progress();
     }
+    /// Writes global flags set since the last script change, so ending a backgrounded process
+    /// does not lose them. Saves, read history, unlocks and settings are already on disk.
+    pub fn flush_progress(&mut self) {
+        self.snapshot_progress();
+    }
     fn title_activate(&mut self, item: usize) {
         self.menu_press = None;
         match TITLE_MENU[item].0 {
@@ -4253,8 +4258,12 @@ impl Engine {
                     .ready()
                     .map(|i| i.logical_size())
                     .unwrap_or((25.0, 24.0));
-                for (i, &(_cmd, _hit_x0, base_x, y)) in crate::config::SLIDERS_SUBDIR.iter().enumerate() {
-                    let v = vals[i].clamp(0, 100);
+                for (i, &(cmd, _hit_x0, base_x, y)) in crate::config::SLIDERS_SUBDIR.iter().enumerate() {
+                    let v = crate::config::slider_mirror(
+                        crate::config::ConfigLayout::Subdir,
+                        cmd,
+                        vals[i].clamp(0, 100),
+                    );
                     let x = base_x + (201.0 * v as f32 / 100.0);
                     sprites2.push(SpriteDraw {
                         image: "config/knob.png".into(),

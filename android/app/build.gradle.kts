@@ -24,8 +24,8 @@ android {
         applicationId = "com.tyranor.next.minori"
         minSdk = 30
         targetSdk = 36
-        versionCode = 2
-        versionName = "0.2.0-dev"
+        versionCode = 3
+        versionName = "0.3.0-dev"
         ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
     }
     buildTypes { release { isMinifyEnabled = false } }

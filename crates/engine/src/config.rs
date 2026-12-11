@@ -249,7 +249,17 @@ pub fn slider_value_layout(layout: ConfigLayout, cmd: u8, x: f32) -> i64 {
     };
     let x0 = list.iter().find(|s| s.0 == cmd).map(|s| s.1).unwrap_or(0.0);
     let v = (x - x0 - pad).clamp(0.0, span);
-    (v * 100.0 / span).round() as i64
+    slider_mirror(layout, cmd, (v * 100.0 / span).round() as i64)
+}
+/// Converts between a slider's stored value and its knob position (the mapping is its own inverse).
+/// Message speeds are stored as wait times, while the subdirectory UI labels those tracks
+/// slow → fast, so their knobs run the other way there.
+pub fn slider_mirror(layout: ConfigLayout, cmd: u8, value: i64) -> i64 {
+    if layout == ConfigLayout::Subdir && (1..=3).contains(&cmd) {
+        100 - value
+    } else {
+        value
+    }
 }
 pub struct ConfigState {
     fade_in: u32,
@@ -314,8 +324,12 @@ mod tests {
         assert_eq!(hit_layout(ConfigLayout::Subdir, 630.0, 520.0), Some(101));
         assert_eq!(hit_layout(ConfigLayout::Subdir, 274.0, 393.0), Some(6));
         assert_eq!(hit_layout(ConfigLayout::Subdir, 390.0, 520.0), Some(8));
-        assert_eq!(slider_value_layout(ConfigLayout::Subdir, 1, 252.0), 0);
-        assert_eq!(slider_value_layout(ConfigLayout::Subdir, 1, 478.0), 100);
+        // 左端是「慢」（等待时间最长），右端是「快」。
+        assert_eq!(slider_value_layout(ConfigLayout::Subdir, 1, 252.0), 100);
+        assert_eq!(slider_value_layout(ConfigLayout::Subdir, 1, 478.0), 0);
+        assert_eq!(slider_mirror(ConfigLayout::Subdir, 3, 25), 75);
+        assert_eq!(slider_mirror(ConfigLayout::Subdir, 17, 25), 25);
+        assert_eq!(slider_mirror(ConfigLayout::Standard, 1, 25), 25);
         assert_eq!(slider_value_layout(ConfigLayout::Subdir, 17, 1001.0), 0);
         assert_eq!(slider_value_layout(ConfigLayout::Subdir, 17, 1227.0), 100);
     }

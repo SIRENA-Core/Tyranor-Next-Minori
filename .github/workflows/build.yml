@@ -15,14 +15,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Profile contract synthetic checks
+      - name: Android launch contract synthetic checks
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force target/profile-tests | Out-Null
-          & "$env:JAVA_HOME/bin/javac.exe" -encoding UTF-8 -d target/profile-tests -sourcepath android/app/src/main/java android/tests/MinoriProfileTest.java
-          if ($LASTEXITCODE -ne 0) { throw 'profile test compilation failed' }
+          & "$env:JAVA_HOME/bin/javac.exe" -encoding UTF-8 -d target/profile-tests -sourcepath android/app/src/main/java android/tests/MinoriProfileTest.java android/tests/MinoriLaunchRequestTest.java
+          if ($LASTEXITCODE -ne 0) { throw 'launch contract test compilation failed' }
           & "$env:JAVA_HOME/bin/java.exe" -cp target/profile-tests MinoriProfileTest target/profile-fixtures
           if ($LASTEXITCODE -ne 0) { throw 'profile contract checks failed' }
+          & "$env:JAVA_HOME/bin/java.exe" -cp target/profile-tests com.tyranor.next.minori.MinoriLaunchRequestTest
+          if ($LASTEXITCODE -ne 0) { throw 'launch request checks failed' }
       - run: cargo test --workspace --locked -j 2
       - run: cargo build -p eden --locked -j 2
   wasm:
