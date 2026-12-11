@@ -88,6 +88,125 @@ impl LocalizationMount {
     pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>> { self.archive.read(name) }
 }
 
+/// Static speaker table used by Chinese PAZ patches. The first string is
+/// the original CP932 token and the second is its GBK replacement.
+pub(crate) struct SpeakerPatch(std::collections::HashMap<String, String>);
+
+impl SpeakerPatch {
+    pub(crate) fn open(path: &Path) -> Result<Option<Self>> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let file = fs::File::open(path)?;
+        let mut bytes = Vec::new();
+        file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= 1024 * 1024, "ACR 姓名表过大");
+        Self::parse(&bytes).map(Some)
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        const HEADER: usize = 16;
+        const RECORD: usize = 20;
+        ensure!(bytes.len() >= HEADER, "ACR 姓名表缺少头部");
+        let field = |bytes: &[u8], at| {
+            u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize
+        };
+        let count = field(bytes, 0);
+        let end = HEADER + count.min(4096) * RECORD;
+        ensure!(count <= 4096 && end <= bytes.len(), "ACR 姓名表索引越界");
+        ensure!(
+            field(bytes, 8) == bytes.len() - HEADER && field(bytes, 12) == bytes.len() - HEADER,
+            "ACR 姓名表长度无效"
+        );
+        let string = |record: &[u8], at| -> Result<&[u8]> {
+            let start = field(record, at);
+            let size = field(record, at + 4);
+            ensure!(start >= end && (1..=256).contains(&size), "ACR 姓名表字符串无效");
+            let stop = start.checked_add(size).context("ACR 姓名表偏移溢出")?;
+            bytes.get(start..stop).context("ACR 姓名表字符串越界")
+        };
+        let mut names = std::collections::HashMap::new();
+        for record in bytes[HEADER..end].chunks_exact(RECORD) {
+            let source = encoding_rs::SHIFT_JIS.decode_without_bom_handling_and_without_replacement(
+                string(record, 4)?,
+            ).context("ACR 原版姓名编码无效")?;
+            let target = encoding_rs::GBK.decode_without_bom_handling_and_without_replacement(
+                string(record, 12)?,
+            ).context("ACR 汉化姓名编码无效")?;
+            let prefix = |text: &str| text.chars().next().filter(|c| matches!(c, '@' | '#'));
+            ensure!(
+                prefix(&source) == prefix(&target)
+                    && !source.chars().any(char::is_control) && !target.chars().any(char::is_control),
+                "ACR 姓名表控制标记无效"
+            );
+            ensure!(
+                names.get(source.as_ref()).is_none_or(|previous: &String| previous == &*target),
+                "ACR 姓名表存在冲突译名"
+            );
+            names.insert(source.into_owned(), target.into_owned());
+        }
+        log::info!("汉化 ACR 姓名表已验证：{} 个映射", names.len());
+        Ok(Self(names))
+    }
+
+    pub(crate) fn apply(&self, ir: &mut eden_formats::ScriptIr) {
+        for node in &mut ir.nodes {
+            let eden_formats::NodeKind::Message(message) = &mut node.kind else { continue };
+            let Some(speaker) = &mut message.speaker else { continue };
+            if let Some(name) = self.0.get(&speaker.token()) {
+                let start = usize::from(speaker.sep.is_some());
+                speaker.text = name[start..].to_owned();
+            }
+        }
+    }
+}
+
+const PANEL_HIDE: &str = ".panel 0";
+
+fn attached_panel_hide(node: &mut eden_formats::Node) -> Option<(&mut String, u32)> {
+    use eden_formats::{script::BodyToken, NodeKind};
+    let NodeKind::Message(message) = &mut node.kind else { return None };
+    let BodyToken::Text(text) = message.body.last_mut()? else { return None };
+    text.ends_with(PANEL_HIDE).then_some((text, message.no))
+}
+
+/// A translated line can lose the newline before a native command. Restore
+/// the split only when the unmodified script confirms the command at that
+/// same message and the localized script lacks the separate command.
+pub(crate) fn restore_panel_lines(ir: &mut eden_formats::ScriptIr, original: impl FnOnce() -> Option<eden_formats::ScriptIr>) {
+    use eden_formats::{Node, NodeKind};
+    if !ir.nodes.iter_mut().any(|node| attached_panel_hide(node).is_some()) {
+        return;
+    }
+    let Some(original) = original() else { return };
+    let is_hide = |node: &Node| matches!(&node.kind, NodeKind::Panel(panel) if panel.args.as_slice() == [eden_formats::script::Arg::Int(0)]);
+    let mut original_hides = std::collections::HashSet::new();
+    for pair in original.nodes.windows(2) {
+        if let NodeKind::Message(message) = &pair[0].kind {
+            if is_hide(&pair[1]) {
+                original_hides.insert(message.no);
+            }
+        }
+    }
+    let mut nodes = std::mem::take(&mut ir.nodes).into_iter().peekable();
+    while let Some(mut node) = nodes.next() {
+        let mut restored = false;
+        if let Some((text, no)) = attached_panel_hide(&mut node) {
+            if original_hides.contains(&no) && !nodes.peek().is_some_and(is_hide) {
+                text.truncate(text.len() - PANEL_HIDE.len());
+                restored = true;
+            }
+        }
+        node.line = ir.nodes.len() as u32 + 1;
+        ir.nodes.push(node);
+        if restored {
+            let line = ir.nodes.len() as u32 + 1;
+            use eden_formats::script::{Arg, Panel};
+            ir.nodes.push(Node { line, kind: NodeKind::Panel(Panel { args: vec![Arg::Int(0)] }) });
+        }
+    }
+}
+
 /// Raw BI_RGB localization bitmaps retain their reserved alpha. A zero bfSize
 /// identifies a bytewise XOR delta against the original PAZ texture.
 /// Reference: ShinkiEMU common/molebox.luau and common/perseus.luau (MIT).
@@ -133,6 +252,21 @@ mod tests {
         b[..2].copy_from_slice(b"BM");
         for (at, value) in [(2, size), (10, 54), (14, 40), (18, 1), (22, 1)] { b[at..at+4].copy_from_slice(&value.to_le_bytes()); }
         b[26] = 1; b[28] = 32; b[54..].copy_from_slice(&[3, 2, 1, 0]); b
+    }
+    #[test]
+    fn attached_panel_hide_requires_the_native_command() {
+        use eden_formats::{NodeKind, ScriptIr};
+        let mut translated = ScriptIr::parse(
+            ".message 1   Simplified text.panel 0\n.message 2   Literal text.panel 0\n.end",
+        );
+        restore_panel_lines(&mut translated, || Some(ScriptIr::parse(
+            ".message 1   Original text\n.panel 0\n.message 2   Literal text\n.end",
+        )));
+        let NodeKind::Message(first) = &translated.nodes[0].kind else { panic!("message missing") };
+        let NodeKind::Message(second) = &translated.nodes[2].kind else { panic!("message missing") };
+        assert_eq!(first.body_text(), "Simplified text");
+        assert!(matches!(&translated.nodes[1].kind, NodeKind::Panel(_)));
+        assert_eq!(second.body_text(), "Literal text.panel 0");
     }
     #[test]
     fn full_and_xor_keep_reserved_alpha() {

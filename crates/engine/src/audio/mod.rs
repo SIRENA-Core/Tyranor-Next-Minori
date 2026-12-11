@@ -60,6 +60,13 @@ pub trait AudioBackend {
         muted: bool,
     );
     fn stop_bgm(&mut self, fade: FadeTicks);
+    fn play_bgm2(
+        &mut self, _name: &str, _volume: i64, _pan: i32,
+        _fade_in: FadeTicks, _fade_out: FadeTicks, _muted: bool,
+    ) {
+        log::warn!("当前音频后端不支持第二路 BGM");
+    }
+    fn stop_bgm2(&mut self, _fade: FadeTicks) {}
     fn play_se(
         &mut self,
         name: &str,
@@ -87,6 +94,7 @@ pub trait AudioBackend {
 #[derive(Default)]
 pub struct NullAudio {
     pub last_bgm: Option<String>,
+    pub last_bgm2: Option<String>,
     pub last_se: [Option<String>; MAX_SE_CHANNELS],
     pub last_voice: Option<String>,
 }
@@ -106,6 +114,15 @@ impl AudioBackend for NullAudio {
     }
     fn stop_bgm(&mut self, _fade: FadeTicks) {
         self.last_bgm = None;
+    }
+    fn play_bgm2(
+        &mut self, name: &str, _volume: i64, _pan: i32,
+        _fade_in: FadeTicks, _fade_out: FadeTicks, _muted: bool,
+    ) {
+        self.last_bgm2 = Some(name.to_owned());
+    }
+    fn stop_bgm2(&mut self, _fade: FadeTicks) {
+        self.last_bgm2 = None;
     }
     fn play_se(
         &mut self,
@@ -144,6 +161,7 @@ impl AudioBackend for NullAudio {
     }
     fn stop_all(&mut self) {
         self.last_bgm = None;
+        self.last_bgm2 = None;
         self.last_se = Default::default();
         self.last_voice = None;
     }

@@ -11,7 +11,7 @@
 
 | 版本 | GARbro 的格式语义 | 当前阶段 |
 | --- | --- | --- |
-| v0 | 开头即索引长度；Blowfish；视频使用 256 字节替换表 | 尚未实现，不能把 v1/v2 解析器用于早期版本 |
+| v0 | 开头即索引长度；Blowfish；视频使用 256 字节替换表 | 已实现档案层解析、zlib 与 256 字节逆替换表分段视频读取，通过合成数据单测；尚无实物 v0 游戏验证 |
 | v1 | 32 字节前缀、XOR、Blowfish 索引/数据、按资源名和类型派生 RC4；视频循环 64 KiB 密钥流 | eden 原有实现保留，扩展到表内方案 |
 | v2 | 延续 v1；普通未压缩资源 RC4 按密钥字符串 CRC32 派生跳过次数；视频沿用 v1 流规则 | 已实现档案层，夏空脚本 89/89 校验通过 |
 
@@ -21,25 +21,27 @@
 
 ## 覆盖范围
 
-- 实测可玩：eden*，既有 MuMu 验收范围见 development-status.md；本阶段未重做设备测试。
-- 已验证数据层：夏空的英仙座（Natsuzora no Perseus），PAZ v2，前缀 `perseus`，XOR 0x87，89 个脚本可解密；最后一卷 bg.pazJ 的 PNG 抽样解码为 1280×720（没有执行完整背景校验）；已在 MuMu 进入通用标题与日文开场，但 playSE3 暂未实现，不能继续至完整可玩。入口 `k01.sc`（test.sc 链接到该脚本），视频脚本指定 1280×720，路线片尾为不同视频。
-- 已收录但未实测：下表全部方案除上述两款的数据层外，没有本机实物验证。收录密钥不代表已支持其指令、界面或存档。
+- 实测可玩（核心流程与必要界面，非完整通关）：
+  - `eden*`（PAZ v1，前缀 `eden_main`）：MuMu Android 15 / `x86_64` 原版与汉化实测通过。
+  - 《夏空的英仙座》（`Natsuzora no Perseus`，PAZ v2，前缀 `perseus`）：MuMu Android 15 / `x86_64` 原版与 `perseus_chs.mys` 汉化实测通过（含 `.select` 分支、Memories 场景回想与外挂 `.ass` 影片字幕）。
+  - 《永不落幕的前奏诗》（`Soreyori no Prologue`，PAZ v2，前缀 `yorino`）及其 BugBug 序章（`yorino_bugbug`）：MuMu Android 15 / `x86_64` 原版与 `cn*` PAZ + FUYINPAK + `name.acr` 汉化实测通过（含宿主回退菜单、场景回想与 `op.avi` 兜底播放；图层内嵌 `.char movie` 走静态图安全降级）。
+- 已收录但未实测：下表其余方案均无本机实物验证。收录密钥和提供优雅降级兜底不代表已验证其全部指令、界面或存档。
 
 | 作品/版本标识 | PAZ 版本 | 运行状态 |
 | --- | --- | --- |
-| Haru no Ashioto | 0 | 已知不支持：v0 档案待实现 |
-| Sakura no Sakukoro | 0 | 已知不支持：v0 档案待实现 |
+| Haru no Ashioto | 0 | 档案层与密钥已实现（合成单测通过），无实物验证 |
+| Sakura no Sakukoro | 0 | 档案层与密钥已实现（合成单测通过），无实物验证 |
 | Tsumi no Hikari Rendezvous | 2 | 档案密钥已收录，未实测 |
 | ef - the latter tale | 1 | 档案密钥已收录，未实测 |
-| eden* | 1 | 档案密钥已收录，未实测 |
+| eden* | 1 | MuMu x86_64 原版/汉化实测通过（核心流程） |
 | Mashiro Iro Symphony | 1 | 档案密钥已收录，未实测 |
 | Riddle Garden | 1 | 档案密钥已收录，未实测 |
 | Steal My Heart ~Rhapsody of moonlight~ | 1 | 档案密钥已收录，未实测 |
 | Tenshi no Nichiyoubi “ef - a fairy tale of the two.” Pleasurable Box | 1 | 档案密钥已收录，未实测 |
 | Supipara Story #01 - Spring Has Come! | 2 | 档案密钥已收录，未实测 |
-| Natsuzora no Perseus | 2 | 档案密钥已收录，未实测 |
+| Natsuzora no Perseus | 2 | MuMu x86_64 原版/汉化实测通过（核心流程） |
 | 12 no Tsuki no Eve | 2 | 档案密钥已收录，未实测 |
-| Soreyori no Prologue | 2 | 档案密钥已收录，未实测 |
+| Soreyori no Prologue | 2 | MuMu x86_64 原版/汉化实测通过（核心流程；含 BugBug 序章） |
 | Trinoline | 2 | 档案密钥已收录，未实测 |
 | Trinoline [English] | 1 | 档案密钥已收录，未实测 |
 | Trinoline: Genesis | 2 | 档案密钥已收录，未实测 |
@@ -51,7 +53,7 @@
 
 - SQZ1 格式参考 GARbro `ArcFormats/Musica/ArcSQZ.cs`：索引解析、按帧 zlib 解码、BGRA→RGBA；单帧 64 MiB 上限，不预展开全动画。
 - 夏空实际抽样 `st_ayame_ani01_morning_fg.sqz`：1280×760、24 帧；第 0 与 23 帧均解出 3,891,200 RGBA 字节。仅解码验证，尚未接通动画播放和角色图层。
-- `minori-probe` 为本地只读诊断工具，输出入口、语法统计及可选 SQZ 首末帧检查，不输出正文或导出资源。
+- `minori-probe` 为本地只读诊断工具，提供入口、语法统计、可选 SQZ 首末帧检查及 `coverage` 全脚本指令覆盖统计，不输出正文或导出游戏资源。
 
 ## 尚待完成
 

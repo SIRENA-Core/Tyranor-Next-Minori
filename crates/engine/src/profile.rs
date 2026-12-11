@@ -19,6 +19,7 @@ const FALLBACKS: &[Fallback] = &[
 impl GameProfile {
     pub fn infer(prefix: &str, requested: &str, scripts: &[String]) -> anyhow::Result<Self> {
         let automatic = match prefix.to_ascii_lowercase().as_str() {
+            "" => "paz-v0".to_owned(),
             "eden_main" | "eden_plusmosaic" => "eden".to_owned(),
             other => other.to_owned(),
         };

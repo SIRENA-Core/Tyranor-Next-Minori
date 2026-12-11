@@ -1,4 +1,5 @@
 pub mod ani;
+pub mod ass;
 pub mod blowfish;
 pub mod blowfish_consts;
 pub mod encoding;

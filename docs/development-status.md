@@ -13,10 +13,24 @@
 
 待验证 / 未进行：
 - `arm64-v8a` 真机实测（仅在 `x86_64` 模拟器验证）。
-- 两款游戏的完整通关至结局（本阶段验证所有必要功能与界面，不跑完整通关）。
-- 夏空外挂 `.ass` 视频字幕渲染与 Memories 场景回想（Flashbacks）入口。
+- 四款实测作品的完整通关至结局（本阶段验证必要功能与界面，不跑完整通关）。
+- PAZ v0 实物游戏验证（当前仅有合成数据单测覆盖）。
 - 其它未实测 Minori 作品的运行时兼容（详见 `paz-compatibility.md`）。
 - 正式签名密钥与 Release 发布（本阶段不授权）。
+
+## 通用兼容性推进（`dev/yorino`）
+
+面向“未测过的 Minori 作品与汉化补丁也能尽量可玩”的目标，在 `dev/yorino` 完成以下能力与遗留修复：
+
+- **脚本指令静态覆盖工具（`minori-probe coverage`）**：对给定游戏目录只读展开全部原版/汉化脚本，按命令及参数形态统计已实现、部分实现与未实现项。针对 `eden*`、《夏空的英仙座》、《永不落幕的前奏诗》及其 BugBug 序章四作双语扫描后，已补齐全部未实现命令（`@define` 3 参及后缀 z、`@moveofs`、`.char` 的 `load` 坐标/`order2`/`available`/`blendrate`/`visible`/`moveofs`/`movie`、无参 `.panel`、`effect WScroll2`、`playVoice` 多参、`\x` 控制符等），四作原版与汉化未实现指令均降至 0；仅保留前奏诗中 70 处图层内嵌 `.char movie` 作为静态图安全降级。
+- **优雅降级与严格模式开关**：默认模式下，未知/未实现指令、缺失资源、局部汉化图片解码失败及影片解码失败记录 `WARN` 日志并跳过或回退原版/宿主控件，不再直接阻断进程；可通过环境变量 `MINORI_STRICT=1` 恢复严格阻断模式用于调试排查。缺入口、缺密钥、损坏索引及缺失 `.chain` 目标等无法继续的致命错误仍显式报错。
+- **遗留问题修复与新增通用界面**：
+  - 修复《夏空的英仙座》日文设置页字体预览长文本与 Play Mode 标签重叠。
+  - 新增通用外挂 `.ass` 影片字幕解析（`crates/formats/src/ass.rs`）与按语言渲染叠加（汉化模式加载中文 `.ass`，日文模式跳过汉化 `.ass`），调整渲染顺序使字幕位于视频帧上方。
+  - 新增通用 Memories 场景回想（`crates/engine/src/flashback.rs`，扫描 `fb_*.sc` / `mem*.sc` 与可选缩略图，3×4 分页），并为缺失菜单美术资源的作品提供宿主按钮回退及无 `memOp.sc` 时的 `op.avi` 兜底回放；非 `eden` 作品标题页默认解锁 Memories 入口。
+  - 查明并修复 `eden*` 日文开场黑屏问题：原版 `A001.sc` 第 9–65 行本就不开 `.panel 1`（纯语音独白 + 黑屏闪回）且首通带 `.pragma disable_control`，而汉化版 `scr_cn.paz` 手动提前插入了 `.panel 1`；引擎侧修复了过渡期（`active_tr`）不暂停 VM 导致相邻 `ev001.png -> BLACK.png` 闪回在 0ms 内被吞的问题，并按正向帧数执行过渡时长。
+  - 新增 PAZ v0 档案识别与读取（4 字节索引头、Blowfish 索引/数据/zlib、256 字节逆替换表视频流与 `PazMovieReader` 分段读取），通过合成数据单测验证。
+- **自动检查与实测**：workspace `cargo test` 94 项通过、Java `MinoriProfileTest` 39 项通过、Windows / WASM / Android（`arm64-v8a` + `x86_64`）debug 与未签名 release APK 全部构建通过；已在 MuMu 实例 0（Android 15 / `x86_64`）完成各项修复验收与四款作品原版/汉化快速回归，详情见 [验收记录](validation.md)。
 
 ## 屏上快捷栏（`dev/quickbar`）
 

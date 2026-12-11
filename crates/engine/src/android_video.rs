@@ -39,6 +39,7 @@ struct Api {
     stop: unsafe extern "C" fn(P),
     pause: unsafe extern "C" fn(P, i32),
     state: unsafe extern "C" fn(P) -> i32,
+    get_time: Option<unsafe extern "C" fn(P) -> i64>,
     video: unsafe extern "C" fn(P, Lock, Option<Unlock>, Option<Display>, P),
     format: unsafe extern "C" fn(P, Format, Option<Close>),
     audio: unsafe extern "C" fn(
@@ -68,6 +69,7 @@ impl Api {
             stop: get(lib, b"libvlc_media_player_stop\0")?,
             pause: get(lib, b"libvlc_media_player_set_pause\0")?,
             state: get(lib, b"libvlc_media_player_get_state\0")?,
+            get_time: get(lib, b"libvlc_media_player_get_time\0").ok(),
             video: get(lib, b"libvlc_video_set_callbacks\0")?,
             format: get(lib, b"libvlc_video_set_format_callbacks\0")?,
             audio: get(lib, b"libvlc_audio_set_callbacks\0")?,
@@ -204,8 +206,12 @@ unsafe extern "C" fn display(data: P, _picture: P) {
         pixel[3] = 255;
     }
     let t = ctx.target;
+    let revision = ctx.revision.fetch_add(1, Ordering::Relaxed);
+    if revision == 1 {
+        log::info!("影片首帧：{}x{}", pic.width, pic.height);
+    }
     let frame = MovieFrame {
-        revision: ctx.revision.fetch_add(1, Ordering::Relaxed),
+        revision,
         width: pic.width,
         height: pic.height,
         pixels: MoviePixels::Rgba8(Arc::new(pixels)),
@@ -234,8 +240,15 @@ unsafe extern "C" fn audio_play(data: P, samples: *const c_void, count: u32, _pt
     if samples.is_null() || count == 0 {
         return;
     }
-    let samples = std::slice::from_raw_parts(samples.cast::<f32>(), count as usize * 2);
-    ctx.audio.push_stereo(samples, &ctx.cancel);
+    // The bundled LibVLC amem module delivers native-endian signed 16-bit PCM.
+    let samples = std::slice::from_raw_parts(samples.cast::<i16>(), count as usize * 2);
+    let mut converted = [0.0; 2048];
+    for chunk in samples.chunks(converted.len()) {
+        for (out, &sample) in converted.iter_mut().zip(chunk) {
+            *out = f32::from(sample) / 32768.0;
+        }
+        ctx.audio.push_stereo(&converted[..chunk.len()], &ctx.cancel);
+    }
 }
 unsafe extern "C" fn audio_drain(data: P) {
     (&*(data as *const Context)).audio.finish();
@@ -294,7 +307,7 @@ impl Session {
             Some(audio_drain),
             opaque,
         );
-        (api.audio_format)(player, b"FL32\0".as_ptr().cast(), 44100, 2);
+        (api.audio_format)(player, b"S16N\0".as_ptr().cast(), 44100, 2);
         let session = Self {
             api,
             instance,
@@ -377,6 +390,16 @@ impl VideoBackend for AndroidVideoBackend {
     }
     fn current_frame(&self) -> Option<MovieFrame> {
         self.session.as_ref()?.ctx.current.lock().ok()?.clone()
+    }
+    fn position(&self) -> Option<std::time::Duration> {
+        let s = self.session.as_ref()?;
+        if let Some(get_time) = s.api.get_time {
+            let ms = unsafe { get_time(s.player) };
+            if ms >= 0 {
+                return Some(std::time::Duration::from_millis(ms as u64));
+            }
+        }
+        Some(s.ctx.audio.position())
     }
     fn cleanup(&mut self, audio: &mut dyn AudioBackend) {
         self.session = None;

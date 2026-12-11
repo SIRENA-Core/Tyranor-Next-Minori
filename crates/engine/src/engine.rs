@@ -22,7 +22,7 @@ use crate::render::text::{
     NAME_BOX_HD, NAME_BOX_HD_FULL, NAME_BOX_PANEL1,
 };
 use crate::render::Viewport;
-use crate::resource::ResourceStore;
+use crate::resource::{ResourceState, ResourceStore};
 use crate::saveload::SaveLoadMenu;
 use crate::scene::Scene;
 use crate::settings::Settings;
@@ -109,7 +109,7 @@ const MEMORIES_MENU: &[(&str, bool)] = &[
     ("Snaps", true),
     ("Movie", true),
     ("Music", true),
-    ("Scene", false),
+    ("Scene", true),
     ("Return", true),
 ];
 const MEMORIES_HIT: [[f32; 4]; 5] = [
@@ -155,6 +155,7 @@ pub enum Phase {
     Memories { hover: Option<usize> },
     CgGallery(Box<CgGallery>),
     MusicMenu(Box<MusicMenu>),
+    FlashbackMenu(Box<crate::flashback::FlashbackMenu>),
     Config(Box<crate::config::ConfigState>, Box<Phase>),
 }
 struct ShakeSnapshot {
@@ -238,6 +239,8 @@ pub struct Engine {
     audio: Rc<RefCell<dyn crate::audio::AudioBackend>>,
     storage: Rc<dyn StorageBackend>,
     movie: Rc<RefCell<dyn VideoBackend>>,
+    movie_subtitle: Option<eden_formats::ass::AssSubtitle>,
+    return_to_memories_on_end: bool,
     movie_key_armed: bool,
     left_pointer_held: bool,
     menu_press: Option<usize>,
@@ -444,6 +447,8 @@ impl Engine {
             audio,
             storage,
             movie: video,
+            movie_subtitle: None,
+            return_to_memories_on_end: false,
             movie_key_armed: false,
             left_pointer_held: false,
             menu_press: None,
@@ -625,6 +630,7 @@ impl Engine {
                 }
             }
             if skip {
+                self.scene.borrow_mut().finish_transition();
                 self.scene.borrow_mut().finish_scroll();
                 self.scene.borrow_mut().finish_shake();
             }
@@ -667,6 +673,9 @@ impl Engine {
             let mut chained = false;
             let mut ended = false;
             while matches!(vm.state(), RunState::Running) {
+                if self.scene.borrow().active_tr.is_some() {
+                    break;
+                }
                 guard += 1;
                 if guard > 10_000 {
                     log::warn!("单 tick 步数超限（疑似死循环脚本）");
@@ -712,8 +721,9 @@ impl Engine {
                             .cloned()
                     })
                     .unwrap_or_default();
-                if !efe.is_empty() && efe != "0" {
+                if self.return_to_memories_on_end || (!efe.is_empty() && efe != "0") {
                     log::info!("脚本终止 → Memories（exitFromEvent={efe}）");
+                    self.return_to_memories_on_end = false;
                     self.progress.remove("exitFromEvent");
                     self.persist_progress();
                     self.audio.borrow_mut().stop_all();
@@ -858,6 +868,14 @@ impl Engine {
         if music_dead {
             self.to_memories();
         }
+        let mut flashback_dead = false;
+        if let Phase::FlashbackMenu(fb) = &mut self.phase {
+            fb.tick();
+            flashback_dead = fb.dead;
+        }
+        if flashback_dead {
+            self.to_memories();
+        }
     }
     fn resource_barrier_pending(&self) -> bool {
         let mut names = Vec::<String>::new();
@@ -873,7 +891,7 @@ impl Engine {
                 let scene = self.scene.borrow();
                 names.extend(scene.bg.iter().map(|bg| bg.name.clone()));
                 names.extend(scene.prev_bg.iter().map(|bg| bg.name.clone()));
-                names.extend(scene.stands.iter().map(|s| s.resource.clone()));
+                names.extend(scene.visible_stands().into_iter().map(|s| s.resource));
                 names.extend(scene.fg_layers.iter().cloned());
                 names.extend(scene.fg_prefix.iter().cloned());
                 if let Some(mask) = scene
@@ -932,6 +950,15 @@ impl Engine {
                 width: request.width,
                 height: request.height,
             };
+            self.movie_subtitle = self
+                .native_vfs
+                .as_ref()
+                .and_then(|vfs| vfs.movie_subtitle(&request.file))
+                .map(|bytes| {
+                    let sub = eden_formats::ass::AssSubtitle::parse_bytes(&bytes);
+                    log::info!("加载外挂影片字幕：{}（{} 条）", request.file, sub.cues.len());
+                    sub
+                });
             self.movie.borrow_mut().play(source, target, &mut *self.audio.borrow_mut());
             self.scene.borrow_mut().movie = Some(
                 crate::scene::MovieState::Playing(request),
@@ -945,13 +972,18 @@ impl Engine {
             if settings.mute_bgm { 0 } else { settings.volume_bgm }
         };
         let status = self.movie.borrow_mut().poll(&mut *self.audio.borrow_mut(), volume);
-        if matches!(status, MovieStatus::Finished | MovieStatus::Failed) {
+        if matches!(status, MovieStatus::Failed) && !crate::host::strict_mode_from_env() {
+            let detail = self.movie.borrow_mut().take_error().unwrap_or_else(|| "未知错误".into());
+            log::warn!("影片播放失败（优雅降级，跳过继续）：{detail}");
+            self.finish_movie_wait();
+        } else if matches!(status, MovieStatus::Finished | MovieStatus::Failed) {
             self.finish_movie_wait();
         }
     }
     fn stop_movie_playback(&mut self) {
         self.movie.borrow_mut().cleanup(&mut *self.audio.borrow_mut());
         self.scene.borrow_mut().movie = None;
+        self.movie_subtitle = None;
     }
     fn finish_movie_wait(&mut self) {
         self.stop_movie_playback();
@@ -1077,22 +1109,61 @@ impl Engine {
                     self.phase = Phase::MusicMenu(Box::new(MusicMenu::open_dynamic(tracks, hd)));
                 }
             }
+            "Scene" => {
+                let entries = self.discover_flashbacks();
+                if entries.is_empty() {
+                    log::info!("Memories Scene：当前游戏未发现场景回想脚本");
+                    return;
+                }
+                self.audio.borrow_mut().stop_all();
+                let hd = self.is_hd_ui();
+                self.phase = Phase::FlashbackMenu(Box::new(
+                    crate::flashback::FlashbackMenu::open(entries, hd),
+                ));
+            }
             "Movie" => {
                 self.phase = Phase::Game;
                 *self.scene.borrow_mut() = Scene::default();
+                self.return_to_memories_on_end = true;
+                self.vm = None;
                 self.restart_vm("memOp.sc");
                 if self.vm.is_none() {
-                    log::error!("memOp.sc 缺失");
-                    self.to_title();
+                    let (w, h) = (self.logical_w as i32, self.logical_h as i32);
+                    let synthetic = eden_formats::ScriptIr::parse(&format!(
+                        ".movie 0 op.avi {w} {h} t\n.end\n"
+                    ));
+                    let host = EngineHost::with_read_history(
+                        Rc::clone(&self.resources),
+                        Rc::clone(&self.scene),
+                        Rc::clone(&self.audio),
+                        Rc::clone(&self.cg_seen),
+                        Rc::clone(&self.settings),
+                        Rc::clone(&self.read_history),
+                        Rc::clone(&self.storage),
+                    );
+                    let mut vm = Vm::new(host, "memOp.sc", synthetic);
+                    vm.seed_globals(&self.progress);
+                    self.vm = Some(vm);
                 }
             }
             "Return" => self.to_title(),
             other => {
                 log::info!(
-                    "Memories {other}：场景回想暂未开放"
+                    "Memories {other}：未定义条目"
                 )
             }
         }
+    }
+    fn discover_flashbacks(&self) -> Vec<crate::flashback::FlashbackEntry> {
+        let Some(vfs) = self.native_vfs.as_ref() else {
+            return Vec::new();
+        };
+        let scripts = vfs.script_names();
+        let sys_entries = vfs.entry_names("sys");
+        crate::flashback::discover_flashbacks(&scripts, &sys_entries)
+    }
+    fn has_flashbacks(&self) -> bool {
+        !self.discover_flashbacks().is_empty()
     }
     fn to_memories(&mut self) {
         self.stop_movie_playback();
@@ -1134,9 +1205,12 @@ impl Engine {
         let entry = self.entry_script.clone();
         self.restart_vm(&entry);
     }
+    fn memories_unlocked(&self) -> bool {
+        !self.eden_ui || self.has_progress()
+    }
     fn title_item_enabled(&self, item: usize) -> bool {
         match TITLE_MENU[item].0 {
-            "Memories" => self.has_progress(),
+            "Memories" => self.memories_unlocked(),
             "Mosaic" => false,
             _ => true,
         }
@@ -1212,6 +1286,16 @@ impl Engine {
         } else {
             audio.stop_bgm(None);
         }
+        if let Some(name) = snapshot.get("bgm2_Filename")
+            .filter(|name| !name.is_empty() && name.as_str() != "*")
+        {
+            let volume = snapshot.get("bgm2_Volume")
+                .and_then(|value| value.parse::<i64>().ok()).unwrap_or(100);
+            let (resolved, _, pan) = parse_vol_pan(name, 100);
+            audio.play_bgm2(&resolved, volume * s.volume_bgm / 100, pan, None, None, s.mute_bgm);
+        } else {
+            audio.stop_bgm2(None);
+        }
         for channel in 0..crate::audio::MAX_SE_CHANNELS {
             let key = format!("se{}_Filename", channel + 1);
             if let Some(name) = snapshot
@@ -1242,15 +1326,20 @@ impl Engine {
         if self.scene.borrow().movie.is_some() {
             return;
         }
-        let (scrolling, shaking, shake_click_skippable, panel_fading) = {
+        let (transitioning, scrolling, shaking, shake_click_skippable, panel_fading) = {
             let scene = self.scene.borrow();
             (
+                scene.active_tr.is_some(),
                 scene.scroll.is_some(),
                 scene.shake.is_some(),
                 scene.shake_click_skippable(),
                 scene.panel_tr.is_some(),
             )
         };
+        if transitioning {
+            self.scene.borrow_mut().finish_transition();
+            return;
+        }
         if scrolling {
             let mut scene = self.scene.borrow_mut();
             scene.finish_scroll();
@@ -1340,6 +1429,7 @@ impl Engine {
                 {
                     let mut a = self.audio.borrow_mut();
                     a.stop_bgm(None);
+                    a.stop_bgm2(None);
                     for channel in 0..crate::audio::MAX_SE_CHANNELS { a.stop_se(channel, None); }
                     a.stop_voice();
                 }
@@ -1533,6 +1623,7 @@ impl Engine {
         let enabled: Vec<bool> = (0..TITLE_MENU.len())
             .map(|i| self.title_item_enabled(i))
             .collect();
+        let has_fb = self.has_flashbacks();
         match (&mut self.phase, input) {
             (Phase::Title { selection, hover }, Action::Up) => {
                 loop {
@@ -1671,12 +1762,13 @@ impl Engine {
             }
             (Phase::Memories { hover }, Action::MouseMove { x, y }) => {
                 self.cursor = Some((x, y));
-                *hover = memories_hit_test_for(hd_ui, x, y);
+                *hover = memories_hit_test_for(hd_ui, x, y).filter(|&i| i != 3 || has_fb);
             }
             (Phase::Memories { hover }, Action::Click { .. }) => {
                 self.menu_press = self
                     .cursor
                     .and_then(|(x, y)| memories_hit_test_for(hd_ui, x, y))
+                    .filter(|&i| i != 3 || has_fb)
                     .or(*hover);
                 if let Some(i) = self.menu_press {
                     *hover = Some(i);
@@ -1687,6 +1779,7 @@ impl Engine {
                 let released = self
                     .cursor
                     .and_then(|(x, y)| memories_hit_test_for(hd_ui, x, y))
+                    .filter(|&i| i != 3 || has_fb)
                     .or(*hover);
                 if let Some(i) = menu_release_commit(pressed, released) {
                     self.memories_activate(i);
@@ -1694,6 +1787,49 @@ impl Engine {
             }
             (Phase::Memories { .. }, Action::Cancel | Action::Advance) => {
                 self.to_title();
+            }
+            (Phase::FlashbackMenu(fb), Action::MouseMove { x, y }) => {
+                self.cursor = Some((x, y));
+                fb.hover = match crate::flashback::hit_test(lw, lh, x, y) {
+                    crate::flashback::FlashbackHit::Cell(c) if fb.page_entry(c).is_some() => Some(c),
+                    _ => None,
+                };
+            }
+            (Phase::FlashbackMenu(fb), Action::Click { .. }) => {
+                if let Some((x, y)) = self.cursor {
+                    match crate::flashback::hit_test(lw, lh, x, y) {
+                        crate::flashback::FlashbackHit::Cell(c) => {
+                            if let Some(script) = fb.page_entry(c).map(|e| e.script.clone()) {
+                                self.audio.borrow_mut().stop_all();
+                                self.phase = Phase::Game;
+                                *self.scene.borrow_mut() = Scene::default();
+                                self.return_to_memories_on_end = true;
+                                self.restart_vm(&script);
+                                if self.vm.is_none() {
+                                    self.to_memories();
+                                }
+                            }
+                        }
+                        crate::flashback::FlashbackHit::Prev => fb.prev_page(),
+                        crate::flashback::FlashbackHit::Next => fb.next_page(),
+                        crate::flashback::FlashbackHit::Return => fb.close(),
+                        crate::flashback::FlashbackHit::None => {}
+                    }
+                }
+            }
+            (Phase::FlashbackMenu(fb), Action::PageUp | Action::Left) => fb.prev_page(),
+            (Phase::FlashbackMenu(fb), Action::PageDown | Action::Right) => fb.next_page(),
+            (Phase::FlashbackMenu(fb), Action::Cancel) => fb.close(),
+            (Phase::FlashbackMenu(fb), Action::Advance) => {
+                if let Some(c) = fb.hover {
+                    if let Some(script) = fb.page_entry(c).map(|e| e.script.clone()) {
+                        self.audio.borrow_mut().stop_all();
+                        self.phase = Phase::Game;
+                        *self.scene.borrow_mut() = Scene::default();
+                        self.return_to_memories_on_end = true;
+                        self.restart_vm(&script);
+                    }
+                }
             }
             (Phase::CgGallery(g), Action::MouseMove { x, y }) => {
                 self.cursor = Some((x, y));
@@ -2224,6 +2360,7 @@ impl Engine {
         self.menu_press = None;
         match &mut self.phase {
             Phase::Title { hover, .. } | Phase::Memories { hover } => *hover = None,
+            Phase::FlashbackMenu(fb) => fb.hover = None,
             Phase::Config(cfg, _) => cfg.hover = None,
             Phase::Game => self.game_menu.pointer_left(),
             _ => {}
@@ -2501,12 +2638,19 @@ impl Engine {
         let Some(vm) = &self.vm else {
             anyhow::bail!("VM 未运行");
         };
+        let mut body = vm.save_data();
+        let scene = self.scene.borrow();
+        body.variables.retain(|(key, _)| key != crate::scene::NamedLayers::SAVE_KEY);
+        if !scene.named_layers.is_empty() {
+            body.variables.push((crate::scene::NamedLayers::SAVE_KEY.into(), ron::to_string(&scene.named_layers)?));
+        }
+        drop(scene);
         let file = eden_formats::SaveFile {
             header: eden_formats::SaveHeader {
                 comment: comment.into(),
                 route: [0; 4],
             },
-            body: vm.save_data(),
+            body,
         };
         let bytes = if self
             .native_vfs
@@ -2674,7 +2818,7 @@ impl Engine {
                 self.next_auto = now + every;
                 if matches!(
                     self.phase, Phase::Title { .. } | Phase::SaveLoad(_) |
-                    Phase::Memories { .. } | Phase::CgGallery(_) | Phase::MusicMenu(_)
+                    Phase::Memories { .. } | Phase::CgGallery(_) | Phase::MusicMenu(_) | Phase::FlashbackMenu(_)
                 ) {
                     self.input(InputEvent::Key {
                         key: InputKey::Enter,
@@ -2780,7 +2924,7 @@ impl Engine {
         let alpha = scene.transition_alpha();
         let cur_stage = crate::scene::StageLayers {
             bg: scene.bg.clone(),
-            stands: scene.stands.clone(),
+            stands: scene.visible_stands(),
             fg_layers: scene.fg_layers.clone(),
             fg_prefix: scene.fg_prefix.clone(),
             fg_x: scene.fg_x,
@@ -2824,6 +2968,14 @@ impl Engine {
             }
         } else {
             self.push_stage_layers(&cur_stage, 1.0, sprites, scene.active_tr.is_none());
+        }
+        if let Some(effect) = &scene.cross_fade {
+            for (image, alpha) in effect.layers() {
+                let Some(image) = image.filter(|_| alpha > 0.0) else { continue };
+                sprites.push(self.bg_sprite_alpha(&crate::scene::BgSlot {
+                    name: image.to_owned(), win_x: 0, win_y: 0,
+                }, alpha));
+            }
         }
         if scene.movie.is_some() {
             sprites.push(SpriteDraw::full_sized("BLACK.png", self.logical_w, self.logical_h));
@@ -3147,9 +3299,11 @@ impl Engine {
         let (gm_dx, gm_dy) = self.game_menu_offset();
         let is_chinese = self.native_vfs.as_ref().is_some_and(|v| v.is_chinese());
         let has_prog = self.has_progress();
+        let mem_unlocked = self.memories_unlocked();
         let has_op = self.has_op_seen();
+        let has_fb = self.has_flashbacks();
         match &mut self.phase {
-            Phase::Title { selection: _, hover } => {
+            Phase::Title { selection, hover } => {
                 let idx = title_bg_index(has_prog, has_op);
                 let base_name = format!("topmenu{idx}.png");
                 let over_name = format!("topmenu{idx}over.png");
@@ -3161,7 +3315,8 @@ impl Engine {
                     vec![base_name.as_str()]
                 };
                 self.renderer.prefetch(self.resources.as_ref(), &names);
-                let has_base = self.resources.request_image(&base_name).ready().is_some();
+                let fallback = menu_asset_missing(&*self.resources, &base_name);
+                let base_name = if fallback { "~host-panel".into() } else { base_name };
                 sprites
                     .push(SpriteDraw {
                         image: base_name,
@@ -3171,7 +3326,7 @@ impl Engine {
                     });
                 if let Some(i) = item {
                     let r = if hd_ui { TITLE_HIT_HD[i] } else { TITLE_HIT[i] };
-                    if self.eden_ui {
+                    if self.eden_ui && !fallback {
                         sprites
                             .push(SpriteDraw {
                                 image: over_name,
@@ -3193,26 +3348,70 @@ impl Engine {
                         });
                     }
                 }
-                if !self.eden_ui && !has_base {
-                    sprites.push(SpriteDraw { image: "~host-panel".into(), rect: [lw - 240.0, 0.0, 240.0, lh], uv: [0.0, 0.0, 1.0, 1.0], color: [1.0; 4] });
+                if fallback {
                     let hits = if hd_ui { TITLE_HIT_HD } else { TITLE_HIT };
-                    for (index, label) in [(0, "开始游戏"), (1, "读取存档"), (2, "设置"), (3, "鉴赏"), (5, "退出")] {
-                        let r = hits[index];
-                        let enabled = index != 3 || has_prog;
-                        let color = if !enabled { [0.4, 0.4, 0.4, 1.0] } else if item == Some(index) { [0.5, 0.8, 1.0, 1.0] } else { [1.0; 4] };
-                        let text = layout_ex(&mut self.atlas, vp, label,
-                            &TextBox { ox: 0.0, oy: 0.0, rect: r }, 20.0, 0.0, color, false, 0, None);
-                        glyphs.extend(text.quads);
+                    let labels = if is_chinese {
+                        ["开始游戏", "读取存档", "设置", "鉴赏", "", "退出"]
+                    } else {
+                        ["はじめから", "ロード", "設定", "おまけ", "", "終了"]
+                    };
+                    for (i, label) in labels.into_iter().enumerate() {
+                        if label.is_empty() || hits[i][2] <= hits[i][0] { continue; }
+                        let enabled = i != 3 || mem_unlocked;
+                        menu_button(&mut self.atlas, vp, &mut sprites, &mut glyphs,
+                            hits[i], label, item.unwrap_or(*selection) == i && enabled,
+                            if enabled { alpha } else { alpha * 0.45 });
                     }
+                }
+            }
+            Phase::SaveLoad(menu) if menu_asset_missing(&*self.resources, save_load_base(menu)) => {
+                let a = menu.alpha();
+                let ac = [a; 4];
+                sprites2.push(menu_rect([0.0, 0.0, lw, lh], "~host-panel", a));
+                let labels = if is_chinese {
+                    ["保存", "读档", "空存档", "上一页", "下一页", "返回", "删除"]
+                } else {
+                    ["セーブ", "ロード", "空き", "前へ", "次へ", "戻る", "削除"]
+                };
+                let title = format!("{}  ·  {}/10", labels[usize::from(menu.mode != 0)], menu.page + 1);
+                menu_label(&mut self.atlas, vp, &mut glyphs2, [65.0, 10.0, lw, 43.0], &title, a);
+                for (i, slot) in menu.slots.iter().enumerate() {
+                    let mut rect = crate::saveload::slot_rects(menu.hd)[i];
+                    if !menu.hd { rect[1] -= 21.0; rect[3] -= 21.0; }
+                    let label = format!("{:02}  {}", menu.page * 10 + i + 1,
+                        if slot.exists { &slot.comment } else { labels[2] });
+                    menu_button(&mut self.atlas, vp, &mut sprites2, &mut glyphs2,
+                        rect, if slot.exists { "" } else { &label }, menu.selection == i as i32, a);
+                    if slot.exists {
+                        let text_rect = [rect[0], rect[1], rect[2] - 148.0, rect[3]];
+                        menu_label(&mut self.atlas, vp, &mut glyphs2, text_rect, &label, a);
+                        sprites2.push(SpriteDraw {
+                            image: slot.thumb.to_string_lossy().into_owned(),
+                            rect: [rect[2] - 142.0, rect[1] + 8.0, 128.0, 80.0],
+                            uv: [0.0, 0.0, 1.0, 1.0], color: ac,
+                        });
+                    }
+                }
+                let controls = if menu.hd {
+                    [[440.0, 628.0, 562.0, 692.0], [562.0, 628.0, 682.0, 692.0], [682.0, 628.0, 810.0, 692.0]]
+                } else {
+                    [[532.0, 580.0, 662.0, 612.0], [662.0, 580.0, 800.0, 612.0], [800.0, 580.0, 894.0, 612.0]]
+                };
+                for (rect, label) in controls.into_iter().zip(&labels[3..6]) {
+                    menu_button(&mut self.atlas, vp, &mut sprites2, &mut glyphs2, rect, label, false, a);
+                }
+                if menu.selection >= 0 && menu.slots[menu.selection as usize].exists {
+                    menu_button(&mut self.atlas, vp, &mut sprites2, &mut glyphs2,
+                        crate::saveload::delete_btn_rect(menu.hd), labels[6], false, a);
                 }
             }
             Phase::SaveLoad(menu) => {
                 let a = menu.alpha();
-                let ac = [a, a, a, a];
+                let ac = [a; 4];
                 let slot_rects = crate::saveload::slot_rects(menu.hd);
                 if menu.hd {
                     sprites2.push(SpriteDraw {
-                        image: "saveloadBase.png".into(),
+                        image: save_load_base(menu).into(),
                         rect: [0.0, 0.0, lw, lh],
                         uv: [0.0, 0.0, 1.0, 1.0],
                         color: ac,
@@ -3225,14 +3424,9 @@ impl Engine {
                         color: ac,
                     });
                 } else {
-                    let base = if menu.mode == 0 {
-                        "saveBase0.png"
-                    } else {
-                        "loadBase0.png"
-                    };
                     sprites2
                         .push(SpriteDraw {
-                            image: base.into(),
+                            image: save_load_base(menu).into(),
                             rect: [0.0, 0.0, lw, lh],
                             uv: [0.0, 0.0, 1.0, 1.0],
                             color: ac,
@@ -3369,36 +3563,117 @@ impl Engine {
                 }
             }
             Phase::Memories { hover } => {
+                let fallback = menu_asset_missing(&*self.resources, "memories.png");
                 sprites
                     .push(SpriteDraw {
-                        image: "memories.png".into(),
+                        image: if fallback { "~host-panel".into() } else { "memories.png".into() },
                         rect: [0.0, 0.0, lw, lh],
                         uv: [0.0, 0.0, 1.0, 1.0],
                         color: [1.0; 4],
                     });
-                for &i in hover.iter() {
-                    let r = if hd_ui { MEMORIES_HIT_HD[i] } else { MEMORIES_HIT[i] };
-                    if self.eden_ui {
-                        sprites
-                            .push(SpriteDraw {
-                                image: "memoriesOver.png".into(),
-                                rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]],
-                                uv: [
-                                    r[0] / lw,
-                                    r[1] / lh,
-                                    (r[2] - r[0]) / lw,
-                                    (r[3] - r[1]) / lh,
-                                ],
-                                color: [1.0; 4],
-                            });
+                if fallback {
+                    let labels = if is_chinese {
+                        ["CG 鉴赏", "影片鉴赏", "音乐鉴赏", "场景回想", "返回"]
                     } else {
-                        sprites.push(SpriteDraw {
-                            image: "~select-hover".into(),
-                            rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]],
-                            uv: [0.0, 0.0, 1.0, 1.0],
-                            color: [1.0, 1.0, 1.0, 0.35],
-                        });
+                        ["CG", "ムービー", "音楽", "回想", "戻る"]
+                    };
+                    for (i, label) in labels.into_iter().enumerate() {
+                        let enabled = i != 3 || has_fb;
+                        let r = if hd_ui { MEMORIES_HIT_HD[i] } else { MEMORIES_HIT[i] };
+                        menu_button(
+                            &mut self.atlas,
+                            vp,
+                            &mut sprites,
+                            &mut glyphs,
+                            r,
+                            label,
+                            *hover == Some(i) && enabled,
+                            if enabled { 1.0 } else { 0.4 },
+                        );
                     }
+                } else {
+                    for &i in hover.iter() {
+                        if i == 3 && !has_fb {
+                            continue;
+                        }
+                        let r = if hd_ui { MEMORIES_HIT_HD[i] } else { MEMORIES_HIT[i] };
+                        if self.eden_ui {
+                            sprites
+                                .push(SpriteDraw {
+                                    image: "memoriesOver.png".into(),
+                                    rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]],
+                                    uv: [
+                                        r[0] / lw,
+                                        r[1] / lh,
+                                        (r[2] - r[0]) / lw,
+                                        (r[3] - r[1]) / lh,
+                                    ],
+                                    color: [1.0; 4],
+                                });
+                        } else {
+                            sprites.push(SpriteDraw {
+                                image: "~select-hover".into(),
+                                rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]],
+                                uv: [0.0, 0.0, 1.0, 1.0],
+                                color: [1.0, 1.0, 1.0, 0.35],
+                            });
+                        }
+                    }
+                }
+            }
+            Phase::FlashbackMenu(fb) => {
+                let a = fb.alpha();
+                let bg = ["flash0.png", "memories\\recall\\recall.png", "memories.png"]
+                    .into_iter()
+                    .find(|name| !menu_asset_missing(&*self.resources, name))
+                    .unwrap_or("~host-panel");
+                sprites.push(SpriteDraw {
+                    image: bg.into(),
+                    rect: [0.0, 0.0, lw, lh],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [a, a, a, a],
+                });
+                sprites2.push(menu_rect([0.0, 0.0, lw, lh], "~host-panel", a * 0.72));
+                let title = if is_chinese {
+                    format!("场景回想  ·  {}/{}", fb.page + 1, fb.pages)
+                } else {
+                    format!("シーン回想  ·  {}/{}", fb.page + 1, fb.pages)
+                };
+                menu_label(&mut self.atlas, vp, &mut glyphs2, [lw * 0.08, lh * 0.04, lw * 0.92, lh * 0.12], &title, a);
+                let cells = crate::flashback::cell_rects(lw, lh);
+                for (i, rect) in cells.iter().enumerate() {
+                    let Some(entry) = fb.page_entry(i) else { continue; };
+                    menu_button(
+                        &mut self.atlas,
+                        vp,
+                        &mut sprites2,
+                        &mut glyphs2,
+                        *rect,
+                        &entry.label,
+                        fb.hover == Some(i),
+                        a,
+                    );
+                    if let Some(thumb) = &entry.thumb {
+                        if self.resources.request_image(thumb).ready().is_some() {
+                            let th = (rect[3] - rect[1] - 12.0).max(24.0);
+                            let tw = th * 1.6;
+                            sprites2.push(SpriteDraw {
+                                image: thumb.clone(),
+                                rect: [rect[2] - tw - 8.0, rect[1] + 6.0, tw, th],
+                                uv: [0.0, 0.0, 1.0, 1.0],
+                                color: [a; 4],
+                            });
+                        }
+                    }
+                }
+                let ctrls = crate::flashback::control_rects(lw, lh);
+                let labels = if is_chinese {
+                    ["上一页", "下一页", "返回"]
+                } else {
+                    ["前へ", "次へ", "戻る"]
+                };
+                for (i, rect) in ctrls.iter().enumerate() {
+                    menu_button(&mut self.atlas, vp, &mut sprites2, &mut glyphs2, *rect, labels[i], false, a);
                 }
             }
             Phase::CgGallery(g) => {
@@ -3430,7 +3705,8 @@ impl Engine {
                     let a = g.alpha();
                     let ac = [a, a, a, a];
                     let base = format!("cgmode{}.png", g.mode);
-                    if self.resources.request_image(&base).ready().is_some() {
+                    let cg_fallback = menu_asset_missing(&*self.resources, &base);
+                    if !cg_fallback {
                         sprites
                             .push(SpriteDraw {
                                 image: base,
@@ -3439,13 +3715,22 @@ impl Engine {
                                 color: ac,
                             });
                     } else {
-                        sprites
-                            .push(SpriteDraw {
-                                image: "BLACK.png".into(),
-                                rect: [0.0, 0.0, lw, lh],
-                                uv: [0.0, 0.0, 1.0, 1.0],
-                                color: [a, a, a, a],
-                            });
+                        sprites.push(menu_rect([0.0, 0.0, lw, lh], "~host-panel", a));
+                        let title = if is_chinese {
+                            format!("CG 鉴赏  ·  {}/{}", g.page + 1, g.pages)
+                        } else {
+                            format!("CG 鑑賞  ·  {}/{}", g.page + 1, g.pages)
+                        };
+                        menu_label(&mut self.atlas, vp, &mut glyphs2, [64.0, 24.0, lw - 64.0, 76.0], &title, a);
+                        let (b_back, b_next, b_ret) = if g.hd {
+                            (crate::cgmode::BTN_BACK_HD, crate::cgmode::BTN_NEXT_HD, crate::cgmode::BTN_RETURN_HD)
+                        } else {
+                            (crate::cgmode::BTN_BACK, crate::cgmode::BTN_NEXT, crate::cgmode::BTN_RETURN)
+                        };
+                        let labels = if is_chinese { ["上一页", "下一页", "返回"] } else { ["前へ", "次へ", "戻る"] };
+                        menu_button(&mut self.atlas, vp, &mut sprites2, &mut glyphs2, b_back, labels[0], false, a);
+                        menu_button(&mut self.atlas, vp, &mut sprites2, &mut glyphs2, b_next, labels[1], false, a);
+                        menu_button(&mut self.atlas, vp, &mut sprites2, &mut glyphs2, b_ret, labels[2], false, a);
                     }
                     let sheet = format!("cgmode{}box.png", g.mode);
                     let has_sheet = !g.hd
@@ -3553,7 +3838,8 @@ impl Engine {
                 let a = m.alpha();
                 let ac = [a, a, a, a];
                 let base = m.base();
-                if self.resources.request_image(&base).ready().is_some() {
+                let music_fallback = menu_asset_missing(&*self.resources, &base);
+                if !music_fallback {
                     sprites
                         .push(SpriteDraw {
                             image: base,
@@ -3561,6 +3847,38 @@ impl Engine {
                             uv: [0.0, 0.0, 1.0, 1.0],
                             color: ac,
                         });
+                } else {
+                    sprites.push(menu_rect([0.0, 0.0, lw, lh], "~host-panel", a));
+                    let title = if is_chinese {
+                        format!("音乐鉴赏  ·  {}/{}", m.mode + 1, m.page_count())
+                    } else {
+                        format!("音楽鑑賞  ·  {}/{}", m.mode + 1, m.page_count())
+                    };
+                    menu_label(&mut self.atlas, vp, &mut glyphs2, [96.0, 20.0, lw - 96.0, 64.0], &title, a);
+                    let track_hit = if m.hd { crate::music::TRACK_HIT_HD } else { crate::music::TRACK_HIT };
+                    for row in 0..crate::music::MODE_TRACKS {
+                        let abs = m.mode * crate::music::MODE_TRACKS + row;
+                        let Some(name) = m.track_at(abs) else { continue; };
+                        let y0 = track_hit[1] + crate::music::ROW_H * row as f32;
+                        menu_button(
+                            &mut self.atlas,
+                            vp,
+                            &mut sprites2,
+                            &mut glyphs2,
+                            [track_hit[0], y0, track_hit[2], y0 + crate::music::ROW_H - 2.0],
+                            &format!("{:02}  {name}", abs + 1),
+                            m.highlight == row as i32 || m.selected == row as i32,
+                            a,
+                        );
+                    }
+                    let (next_r, exit_r) = if m.hd {
+                        (crate::music::BTN_NEXTPAGE_HD, crate::music::BTN_EXIT_HD)
+                    } else {
+                        (crate::music::BTN_NEXTPAGE, crate::music::BTN_EXIT)
+                    };
+                    let (next_l, exit_l) = if is_chinese { ("下一页", "返回") } else { ("次へ", "戻る") };
+                    menu_button(&mut self.atlas, vp, &mut sprites2, &mut glyphs2, next_r, next_l, false, a);
+                    menu_button(&mut self.atlas, vp, &mut sprites2, &mut glyphs2, exit_r, exit_l, false, a);
                 }
                 if (0..16).contains(&m.highlight) {
                     let (nx, ny) = if m.hd {
@@ -3636,9 +3954,57 @@ impl Engine {
                     }
                 }
             }
+            Phase::Config(cfg, _) if menu_asset_missing(&*self.resources, "configBase.png") => {
+                let a = cfg.alpha();
+                sprites2.push(menu_rect([0.0, 0.0, lw, lh], "~host-panel", a));
+                let settings = self.settings.borrow();
+                let widgets = if hd_ui { crate::config::WIDGETS_HD } else { crate::config::WIDGETS };
+                let labels = if is_chinese {
+                    ["未读速度", "已读速度", "自动速度", "↑", "↓", "自动", "手动",
+                        "全屏", "窗口", "快进动画", "画面效果", "文字阴影", "立绘动画", "回看语音",
+                        "推进时停止语音", "后台推进", "BGM", "语音", "音效",
+                        "静音", "试听", "角色", "保存", "取消", "设置"]
+                } else {
+                    ["未読速度", "既読速度", "自動速度", "↑", "↓", "自動", "手動",
+                        "全画面", "ウィンドウ", "スキップ表示", "画面効果", "文字の影", "立ち絵演出",
+                        "履歴の音声", "送りで音声を停止", "背景で進行", "BGM", "音声", "効果音",
+                        "消音", "試聴", "音声", "保存", "取消", "設定"]
+                };
+                menu_label(&mut self.atlas, vp, &mut glyphs2, [40.0, 16.0, lw, 49.0], labels[24], a);
+                for &(x0, y0, x1, y1, cmd) in widgets {
+                    let (label, checked, value) = match cmd {
+                        1..=3 | 17..=19 => {
+                            let value = match cmd {
+                                1 => settings.message_speed_tbr,
+                                2 => settings.message_speed_read,
+                                3 => settings.message_speed_autoplay,
+                                17 => settings.volume_bgm,
+                                18 => settings.volume_voice,
+                                _ => settings.volume_se,
+                            };
+                            (labels[(cmd - 1) as usize], false, Some(value.clamp(0, 100)))
+                        }
+                        8 | 9 => (labels[(cmd - 1) as usize], cfg.screen_mode == i64::from(cmd == 8), None),
+                        20..=22 => (labels[19], [settings.mute_bgm, settings.mute_voice, settings.mute_se][(cmd - 20) as usize], None),
+                        23..=25 => (labels[20], false, None),
+                        26..=33 => (labels[21], settings.voice_chars[(cmd - 26) as usize], None),
+                        100 | 101 => (labels[(cmd - 78) as usize], cfg.hover == Some(cmd), None),
+                        _ => (labels[(cmd - 1) as usize], crate::config::check_state(&settings, cmd), None),
+                    };
+                    let label = if let Some(value) = value { format!("{label}  {value}%") }
+                        else if (26..=33).contains(&cmd) { format!("{label} {}", cmd - 25) }
+                        else { label.to_owned() };
+                    menu_button(&mut self.atlas, vp, &mut sprites2, &mut glyphs2,
+                        [x0, y0, x1, y1], &label, checked, a);
+                    if let Some(value) = value {
+                        let edge = x0 + (x1 - x0) * value as f32 / 100.0;
+                        sprites2.push(menu_rect([x0, y1 - 4.0, edge, y1], "~select-hover", a));
+                    }
+                }
+            }
             Phase::Config(cfg, _) => {
                 let a = cfg.alpha();
-                let ac = [a, a, a, a];
+                let ac = [a; 4];
                 sprites2
                     .push(SpriteDraw {
                         image: "configBase.png".into(),
@@ -3756,17 +4122,21 @@ impl Engine {
                         color: ac,
                     });
                 drop(s);
-                let (face_box, sample_box, sample_text) = if hd_ui {
+                let (face_box, sample_box, sample_text, sample_size, sample_ruby) = if hd_ui {
                     (
                         TextBox { ox: 0.0, oy: 0.0, rect: [42.0, 422.0, 270.0, 466.0] },
-                        TextBox { ox: 0.0, oy: 0.0, rect: [48.0, 476.0, 244.0, 550.0] },
-                        if is_chinese { "夏空的英仙座\\n　字体预览" } else { "夏空のペルセウス\\n　フォント表示" },
+                        TextBox { ox: 0.0, oy: 0.0, rect: [48.0, 470.0, 240.0, 542.0] },
+                        if is_chinese { "字体预览\\n　简体中文" } else { "フォント表示\\n　サンプル" },
+                        18.0,
+                        0.0,
                     )
                 } else {
                     (
                         TextBox { ox: 0.0, oy: 0.0, rect: [129.0, 374.0, 361.0, 422.0] },
                         TextBox { ox: 0.0, oy: 0.0, rect: [145.0, 418.0, 323.0, 500.0] },
                         "地球で最後の\\n　　　　恋物語",
+                        22.0,
+                        10.0,
                     )
                 };
                 glyphs2
@@ -3792,8 +4162,8 @@ impl Engine {
                                 vp,
                                 sample_text,
                                 &sample_box,
-                                22.0,
-                                10.0,
+                                sample_size,
+                                sample_ruby,
                                 [1.0, 1.0, 1.0, a],
                                 false,
                                 0,
@@ -3812,6 +4182,9 @@ impl Engine {
                     &mut mask_tr,
                     &mut effects,
                 );
+                if self.scene.borrow().movie.is_some() {
+                    self.push_movie_subtitles(vp, &mut sprites2, &mut glyphs2);
+                }
                 if self.backlog.is_none() && self.scene.borrow().movie.is_none() {
                     let play_mode = self.settings.borrow().play_mode;
                     if let Some((rect, a)) = self.game_menu.back_draw_offset(gm_dx, gm_dy) {
@@ -3895,6 +4268,126 @@ impl Engine {
             Phase::Memories { .. } => "Memories",
             Phase::CgGallery(_) => "CgGallery",
             Phase::MusicMenu(_) => "MusicMenu",
+            Phase::FlashbackMenu(_) => "FlashbackMenu",
+        }
+    }
+    fn push_movie_subtitles(
+        &mut self,
+        vp: &Viewport,
+        sprites2: &mut Vec<SpriteDraw>,
+        glyphs2: &mut Vec<GlyphQuad>,
+    ) {
+        let Some(sub) = self.movie_subtitle.as_ref() else {
+            return;
+        };
+        let Some(pos) = self.movie.borrow().position() else {
+            return;
+        };
+        let cues = sub.active_cues(pos.as_millis() as u64);
+        if cues.is_empty() {
+            return;
+        }
+        let (lw, lh) = (self.logical_w, self.logical_h);
+        let sx = lw / sub.play_res_x.max(1.0);
+        let sy = lh / sub.play_res_y.max(1.0);
+        let mut bottom_stack = 0.0f32;
+        let mut top_stack = 0.0f32;
+        for cue in cues {
+            let size = cue
+                .font_size
+                .map(|fs| (fs * sy).clamp(18.0, 36.0))
+                .unwrap_or_else(|| (lh * 0.04).clamp(20.0, 30.0));
+            let lines: Vec<&str> = cue.text.lines().collect();
+            if lines.is_empty() {
+                continue;
+            }
+            let line_h = size * 1.28;
+            let total_h = lines.len() as f32 * line_h;
+            let max_w = lines
+                .iter()
+                .map(|line| {
+                    line.chars()
+                        .map(|c| self.atlas.advance_logical(c, size, vp.scale))
+                        .sum::<f32>()
+                })
+                .fold(0.0f32, f32::max)
+                .min(lw * 0.9);
+            let pad_x = 14.0;
+            let pad_y = 6.0;
+            let (base_x, base_y) = if let Some((px, py)) = cue.pos {
+                let cx = (px * sx).clamp(max_w * 0.5 + pad_x, lw - max_w * 0.5 - pad_x);
+                let cy = (py * sy).clamp(pad_y, lh - total_h - pad_y);
+                (cx - max_w * 0.5, cy)
+            } else {
+                use eden_formats::ass::AssAlignment::*;
+                let x = match cue.alignment {
+                    BottomLeft | MiddleLeft | TopLeft => lw * 0.05,
+                    BottomRight | MiddleRight | TopRight => (lw * 0.95 - max_w).max(lw * 0.05),
+                    _ => ((lw - max_w) * 0.5).max(lw * 0.05),
+                };
+                let y = match cue.alignment {
+                    TopLeft | TopCenter | TopRight => {
+                        let y = 24.0 + top_stack;
+                        top_stack += total_h + pad_y * 2.0 + 6.0;
+                        y
+                    }
+                    MiddleLeft | MiddleCenter | MiddleRight => ((lh - total_h) * 0.5).max(20.0),
+                    _ => {
+                        let y = (lh - 34.0 - total_h - bottom_stack).max(20.0);
+                        bottom_stack += total_h + pad_y * 2.0 + 6.0;
+                        y
+                    }
+                };
+                (x, y)
+            };
+            sprites2.push(SpriteDraw {
+                image: "~host-panel".into(),
+                rect: [
+                    (base_x - pad_x).max(0.0),
+                    (base_y - pad_y).max(0.0),
+                    (max_w + pad_x * 2.0).min(lw),
+                    (total_h + pad_y * 2.0).min(lh),
+                ],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: [1.0, 1.0, 1.0, 0.55 * cue.color[3]],
+            });
+            for (li, line) in lines.iter().enumerate() {
+                let lw_line: f32 = line
+                    .chars()
+                    .map(|c| self.atlas.advance_logical(c, size, vp.scale))
+                    .sum();
+                let lx = match cue.alignment {
+                    eden_formats::ass::AssAlignment::BottomLeft
+                    | eden_formats::ass::AssAlignment::MiddleLeft
+                    | eden_formats::ass::AssAlignment::TopLeft => base_x,
+                    eden_formats::ass::AssAlignment::BottomRight
+                    | eden_formats::ass::AssAlignment::MiddleRight
+                    | eden_formats::ass::AssAlignment::TopRight => {
+                        base_x + (max_w - lw_line).max(0.0)
+                    }
+                    _ => base_x + ((max_w - lw_line) * 0.5).max(0.0),
+                };
+                let box_ = TextBox {
+                    ox: 0.0,
+                    oy: 0.0,
+                    rect: [lx, base_y + li as f32 * line_h, (lx + lw_line + 16.0).min(lw), lh],
+                };
+                glyphs2.extend(
+                    layout_ex(
+                        &mut self.atlas,
+                        vp,
+                        line,
+                        &box_,
+                        size,
+                        0.0,
+                        cue.color,
+                        true,
+                        0,
+                        None,
+                    )
+                    .quads,
+                );
+            }
         }
     }
     fn bg_sprite(&self, bg: &crate::scene::BgSlot) -> SpriteDraw {
@@ -3917,9 +4410,13 @@ impl Engine {
         }
         let (bg_x, bg_y) = stage.bg.as_ref().map(|b| (b.win_x as f32, b.win_y as f32)).unwrap_or((0.0, 0.0));
         for stand in &stage.stands {
+            if !stand.visible || stand.alpha == 0 {
+                continue;
+            }
             let Some(img) = self.resources.request_image(&stand.resource).ready() else {
                 continue;
             };
+            let sa = alpha * (stand.alpha as f32 / 255.0);
             let [ol, or, _ot, ob] = img.offsets;
             if ol == 0 && or == 0 && ob == 0 && stand.x == 0 && stand.y_off == 0 && img.logical_w >= lw {
                 let (tw, th) = img.logical_size();
@@ -3929,7 +4426,7 @@ impl Engine {
                     image: stand.resource.clone(),
                     rect: [0.0, 0.0, lw, lh],
                     uv: [sx / tw, sy / th, lw.min(tw) / tw, lh.min(th) / th],
-                    color: [alpha; 4],
+                    color: [sa; 4],
                 });
             } else {
                 let full_w = ol as f32 + img.logical_w + or as f32;
@@ -3939,7 +4436,7 @@ impl Engine {
                     image: stand.resource.clone(),
                     rect: [draw_x, draw_y, img.logical_w, img.logical_h],
                     uv: [0.0, 0.0, 1.0, 1.0],
-                    color: [alpha; 4],
+                    color: [sa; 4],
                 });
             }
         }
@@ -4051,6 +4548,53 @@ impl Engine {
         }
     }
 }
+fn save_load_base(menu: &SaveLoadMenu) -> &'static str {
+    match (menu.hd, menu.mode) {
+        (true, _) => "saveloadBase.png",
+        (false, 0) => "saveBase0.png",
+        (false, _) => "loadBase0.png",
+    }
+}
+
+fn menu_asset_missing(resources: &dyn ResourceStore, name: &str) -> bool {
+    matches!(resources.request_image(name), ResourceState::Missing | ResourceState::Failed(_))
+}
+
+fn menu_rect(r: [f32; 4], image: &str, alpha: f32) -> SpriteDraw {
+    SpriteDraw {
+        image: image.into(), rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]],
+        uv: [0.0, 0.0, 1.0, 1.0], color: [alpha; 4],
+    }
+}
+
+fn menu_label(atlas: &mut GlyphAtlas, vp: &Viewport, glyphs: &mut Vec<GlyphQuad>,
+    r: [f32; 4], label: &str, alpha: f32,
+) {
+    let width = (r[2] - r[0] - 10.0).max(1.0);
+    let height = r[3] - r[1];
+    let max_chars = ((width / 12.0) as usize).saturating_sub(1).max(1);
+    let mut text: String = label.lines().next().unwrap_or("").chars().take(max_chars).collect();
+    if label.lines().next().is_some_and(|line| line.chars().count() > max_chars) {
+        text.pop();
+        text.push('…');
+    }
+    // The dialogue line breaker reserves an additional character cell.
+    let size = (width / (text.chars().count() as f32 + 1.0)).min(20.0).min(height - 4.0);
+    let rect = [r[0] + 5.0, r[1] + (height - size) / 2.0, r[2] - 5.0, r[3]];
+    let textbox = TextBox { ox: 0.0, oy: 0.0, rect };
+    glyphs.extend(layout_ex(atlas, vp, &text, &textbox, size, 0.0,
+        [1.0, 1.0, 1.0, alpha], false, 0, None).quads);
+}
+
+fn menu_button(atlas: &mut GlyphAtlas, vp: &Viewport, sprites: &mut Vec<SpriteDraw>,
+    glyphs: &mut Vec<GlyphQuad>, mut r: [f32; 4], label: &str, selected: bool, alpha: f32,
+) {
+    r[2] -= 2.0;
+    r[3] -= 2.0;
+    sprites.push(menu_rect(r, if selected { "~select-hover" } else { "~select-bg" }, alpha));
+    menu_label(atlas, vp, glyphs, r, label, alpha);
+}
+
 fn scale_frame_draw(
     draw: &mut FrameDraw,
     mask: Option<&mut MaskTransitionDraw>,

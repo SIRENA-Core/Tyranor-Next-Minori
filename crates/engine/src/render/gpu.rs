@@ -1932,22 +1932,6 @@ impl Renderer {
                     rpass.draw(glyph_start as u32..glyph_end as u32, 0..1);
                 }
             }
-            if base_sprite_count < sprite_ranges.len() {
-                rpass.set_pipeline(&self.sprite_pipe);
-                for (range, name) in sprite_ranges.iter().skip(base_sprite_count) {
-                    if let Some(t) = self.textures.get(name) {
-                        rpass.set_bind_group(0, &t.bind, &[]);
-                        rpass.draw(range.start as u32..range.end as u32, 0..1);
-                    }
-                }
-            }
-            if !draw.glyphs2.is_empty() {
-                if let Some(bind) = &self.atlas_bind {
-                    rpass.set_pipeline(&self.glyph_pipe);
-                    rpass.set_bind_group(0, bind, &[]);
-                    rpass.draw(glyph2_start as u32..glyph2_end as u32, 0..1);
-                }
-            }
             if let (Some(range), Some(movie), Some(texture)) = (
                 movie_range,
                 draw.movie.as_ref(),
@@ -1972,6 +1956,22 @@ impl Renderer {
                     }
                 }
                 rpass.draw(range.start as u32..range.end as u32, 0..1);
+            }
+            if base_sprite_count < sprite_ranges.len() {
+                rpass.set_pipeline(&self.sprite_pipe);
+                for (range, name) in sprite_ranges.iter().skip(base_sprite_count) {
+                    if let Some(t) = self.textures.get(name) {
+                        rpass.set_bind_group(0, &t.bind, &[]);
+                        rpass.draw(range.start as u32..range.end as u32, 0..1);
+                    }
+                }
+            }
+            if !draw.glyphs2.is_empty() {
+                if let Some(bind) = &self.atlas_bind {
+                    rpass.set_pipeline(&self.glyph_pipe);
+                    rpass.set_bind_group(0, bind, &[]);
+                    rpass.draw(glyph2_start as u32..glyph2_end as u32, 0..1);
+                }
             }
         }
         self.queue.submit([enc.finish()]);
