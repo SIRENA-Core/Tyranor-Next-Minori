@@ -115,7 +115,8 @@ Scheme { title: "Soreyori no Prologue", version: 2, keys: [
 ([110, 164, 226, 46, 66, 0, 218, 20, 197, 82, 13, 66, 66, 208, 26, 38, 14, 77, 191, 150, 202, 95, 141, 48, 222, 94, 219, 225, 48, 231, 56, 156],[35, 250, 45, 210, 225, 142, 209, 157, 123, 177, 103, 40, 166, 246, 125, 5, 68, 111, 21, 248, 252, 126, 61, 181, 172, 197, 191, 147, 78, 219, 52, 207]),
 ([144, 143, 3, 126, 95, 252, 125, 10, 171, 60, 73, 52, 116, 250, 255, 155, 175, 204, 118, 83, 135, 48, 72, 191, 252, 99, 223, 43, 187, 220, 197, 249],[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
 ], passwords: ["yM25L9uG", "59nffxSW", "7Ufuc6pX", "DbF5Svdf"] },
-// Static archive parameters verified against the original BugBug executable;
+// Static archive parameters verified against the original executable of the prologue
+// (アペンドH, bundled with the July 2015 issue of BugBug);
 // select by decrypted index structure, exactly as for the database entries.
 Scheme { title: "Soreyori no Prologue [BugBug]", version: 2, keys: [
     ([17, 53, 134, 62, 152, 111, 193, 99, 124, 77, 131, 192, 191, 244, 25, 127, 100, 173, 96, 198, 47, 122, 82, 0, 78, 162, 52, 84, 17, 37, 68, 68], [216, 84, 2, 33, 79, 165, 53, 33, 212, 141, 102, 187, 32, 183, 99, 77, 102, 37, 185, 166, 142, 125, 150, 158, 14, 241, 83, 182, 166, 79, 177, 165]),
