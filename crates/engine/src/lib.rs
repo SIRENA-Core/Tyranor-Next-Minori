@@ -2,6 +2,7 @@ pub mod audio;
 pub mod backlog;
 pub mod cgdata;
 pub mod cgmode;
+pub mod completion;
 pub mod config;
 pub mod engine;
 pub mod flashback;

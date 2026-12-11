@@ -159,6 +159,8 @@ pub struct SaveState {
     pub system: BTreeMap<String, String>,
     pub backlog: Vec<BacklogEntry>,
 }
+/// 影片指令写入的脚本变量：开播时为 0，被玩家跳过时为 1。
+pub(crate) const MOVIE_INTERRUPTED: &str = "movieInterrupted";
 pub struct Vm<H: Host> {
     pub(super) host: H,
     script_name: String,
@@ -223,6 +225,10 @@ impl<H: Host> Vm<H> {
     }
     pub fn locals(&self) -> &BTreeMap<String, String> {
         &self.locals
+    }
+    /// 玩家跳过影片时调用：脚本里的 `movieInterrupted` 变为 1。
+    pub fn mark_movie_interrupted(&mut self) {
+        self.locals.insert(MOVIE_INTERRUPTED.into(), "1".into());
     }
     pub fn pragma_enabled(&self, name: &str) -> bool {
         self.pragmas.contains(name)

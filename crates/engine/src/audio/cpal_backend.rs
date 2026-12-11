@@ -14,7 +14,9 @@ const ACTIVE_VOICE: usize = 1;
 /// SE channels start after BGM and the voice line: SE channel `n` is `SE_BASE + n`.
 const SE_BASE: usize = 2;
 const ACTIVE_BGM2: usize = SE_BASE + MAX_SE_CHANNELS;
-const ACTIVE_CHANNELS: usize = ACTIVE_BGM2 + 1;
+/// `.movie2` 的独立音轨。
+const ACTIVE_MOVIE_TRACK: usize = ACTIVE_BGM2 + 1;
+const ACTIVE_CHANNELS: usize = ACTIVE_MOVIE_TRACK + 1;
 pub struct CpalAudio {
     shared: Arc<MixerShared>,
     tx: Sender<LoaderCmd>,
@@ -314,6 +316,25 @@ impl AudioBackend for CpalAudio {
     }
     fn stop_movie_audio(&mut self) {
         self.shared.stop(&self.tx, AUX_RESERVED);
+    }
+    fn play_movie_track(&mut self, name: &str, volume: i64) -> bool {
+        self.stop_active(ACTIVE_MOVIE_TRACK, None);
+        // 样本（ef - the latter tale）的音轨放在 bgm 封包里；找不到再看 se。
+        let Some(bytes) = ["bgm", "se"].into_iter().find_map(|group| self.fetch(group, name)) else {
+            log::warn!("影片音轨缺失：{name}");
+            return false;
+        };
+        let Some(slot) = self.shared.alloc_stream(&mut self.cursor) else {
+            log::warn!("音频动态流槽已满: {name}");
+            return false;
+        };
+        self.shared.start(&self.tx, slot, bytes, false, volume, 0, None, SlotKind::Other);
+        self.names.borrow_mut()[slot] = Some(name.to_string());
+        self.active.borrow_mut()[ACTIVE_MOVIE_TRACK] = Some(slot);
+        true
+    }
+    fn stop_movie_track(&mut self) {
+        self.stop_active(ACTIVE_MOVIE_TRACK, None);
     }
     fn bgm_elapsed_secs(&self) -> Option<f32> {
         let slot = self.active_slot(ACTIVE_BGM)?;

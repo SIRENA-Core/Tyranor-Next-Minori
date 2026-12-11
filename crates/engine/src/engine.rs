@@ -255,6 +255,8 @@ pub struct Engine {
     cg_ani: Option<Rc<eden_formats::Ani>>,
     shake_snapshot: Option<ShakeSnapshot>,
     progress: std::collections::BTreeMap<String, String>,
+    /// 结局标记（见 `completion`），第一次需要时扫一遍脚本得出。
+    ending_flags: std::cell::OnceCell<std::collections::BTreeSet<String>>,
     cg_seen: Rc<RefCell<CgSeen>>,
     read_history: Rc<RefCell<crate::read_history::ReadHistory>>,
     pub settings: Rc<RefCell<Settings>>,
@@ -272,6 +274,8 @@ pub struct Engine {
     movie: Rc<RefCell<dyn VideoBackend>>,
     layer_videos: crate::layer_video::LayerVideoManager,
     movie_subtitle: Option<eden_formats::ass::AssSubtitle>,
+    /// `.movie2` 的独立音轨：`Some((名字, 已开始))`。等第一帧画面出来再开声音，保持音画同步。
+    movie_track: Option<(String, bool)>,
     return_to_memories_on_end: bool,
     movie_key_armed: bool,
     left_pointer_held: bool,
@@ -464,6 +468,7 @@ impl Engine {
             cg_ani: None,
             shake_snapshot: None,
             progress,
+            ending_flags: std::cell::OnceCell::new(),
             cg_seen,
             read_history,
             settings,
@@ -481,6 +486,7 @@ impl Engine {
             movie: video,
             layer_videos: crate::layer_video::LayerVideoManager::new(),
             movie_subtitle: None,
+            movie_track: None,
             return_to_memories_on_end: false,
             movie_key_armed: false,
             left_pointer_held: false,
@@ -579,8 +585,32 @@ impl Engine {
         if self.eden_ui {
             global_flag(&self.progress, "eden_D001")
         } else {
-            has_any_route_clear(&self.progress)
+            crate::completion::has_route_clear(&self.progress)
+                || (crate::completion::has_any_flag(&self.progress)
+                    && crate::completion::has_ending_flag(&self.progress, self.ending_flags()))
         }
+    }
+    fn ending_flags(&self) -> &std::collections::BTreeSet<String> {
+        self.ending_flags.get_or_init(|| {
+            let Some(vfs) = self.native_vfs.as_ref() else {
+                return Default::default();
+            };
+            let started = std::time::Instant::now();
+            let facts: Vec<_> = vfs
+                .script_names()
+                .iter()
+                .filter_map(|name| vfs.script_uncached(name))
+                .map(|ir| crate::completion::script_facts(&ir))
+                .collect();
+            let flags = crate::completion::ending_flags(&facts);
+            log::info!(
+                "通关判断：扫描 {} 个脚本，结局标记 {:?}，用时 {} ms",
+                facts.len(),
+                flags,
+                started.elapsed().as_millis()
+            );
+            flags
+        })
     }
     fn has_op_seen(&self) -> bool {
         if self.eden_ui {
@@ -1018,6 +1048,10 @@ impl Engine {
                     sub
                 });
             self.movie.borrow_mut().play(source, target, &mut *self.audio.borrow_mut());
+            if let Some((_, true)) = self.movie_track.take() {
+                self.audio.borrow_mut().stop_movie_track();
+            }
+            self.movie_track = request.audio.clone().map(|name| (name, false));
             self.scene.borrow_mut().movie = Some(
                 crate::scene::MovieState::Playing(request),
             );
@@ -1029,6 +1063,15 @@ impl Engine {
             let settings = self.settings.borrow();
             if settings.mute_bgm { 0 } else { settings.volume_bgm }
         };
+        if let Some((name, started)) = self.movie_track.as_mut() {
+            if !*started && self.movie.borrow().current_frame().is_some() {
+                *started = true;
+                if volume > 0 {
+                    log::info!("影片音轨开始：{name}");
+                    self.audio.borrow_mut().play_movie_track(name, volume);
+                }
+            }
+        }
         let status = self.movie.borrow_mut().poll(&mut *self.audio.borrow_mut(), volume);
         if matches!(status, MovieStatus::Failed) && !crate::host::strict_mode_from_env() {
             let detail = self.movie.borrow_mut().take_error().unwrap_or_else(|| "未知错误".into());
@@ -1039,6 +1082,9 @@ impl Engine {
         }
     }
     fn stop_movie_playback(&mut self) {
+        if let Some((_, true)) = self.movie_track.take() {
+            self.audio.borrow_mut().stop_movie_track();
+        }
         self.movie.borrow_mut().cleanup(&mut *self.audio.borrow_mut());
         self.scene.borrow_mut().movie = None;
         self.movie_subtitle = None;
@@ -1152,29 +1198,23 @@ impl Engine {
                 if self.eden_ui {
                     self.phase = Phase::CgGallery(Box::new(CgGallery::open(&self.cg_seen)));
                 } else {
-                    let mut entries: Vec<String> = self
+                    let entries = self
                         .native_vfs
                         .as_ref()
                         .map(|v| {
-                            v.entry_names("sys")
-                                .into_iter()
-                                .filter_map(|n| {
-                                    let low = n.to_ascii_lowercase();
-                                    low.strip_prefix("cgthumb\\")
-                                        .or_else(|| low.strip_prefix("cgthumb/"))
-                                        .filter(|s| s.ends_with(".png"))
-                                        .map(str::to_string)
-                                })
-                                .collect()
+                            crate::cgmode::discover_dynamic_cgs(
+                                &v.entry_names("sys"),
+                                &v.entry_names("bg"),
+                            )
                         })
                         .unwrap_or_default();
-                    entries.sort();
-                    entries.dedup();
+                    log::info!("CG 鉴赏：发现 {} 张 CG", entries.len());
                     let unlock_all = self.has_progress();
                     let hd = self.is_hd_ui();
-                    self.phase = Phase::CgGallery(Box::new(CgGallery::open_dynamic(
-                        entries, unlock_all, hd,
-                    )));
+                    let mut gallery = CgGallery::open_dynamic(entries, unlock_all, hd);
+                    gallery.host_layout =
+                        !hd && menu_asset_missing(&*self.resources, &format!("cgmode{}.png", gallery.mode));
+                    self.phase = Phase::CgGallery(Box::new(gallery));
                 }
             }
             "Music" => {
@@ -2104,14 +2144,11 @@ impl Engine {
                     if (cx..cx + crate::cgmode::CELL_W).contains(&x)
                         && (cy..cy + crate::cgmode::CELL_H).contains(&y)
                     {
-                        if let Some(entry) = g.cell_entry(cell) {
-                            if g.unlock_all
-                                || self
-                                    .cg_seen
-                                    .borrow()
-                                    .contains(crate::cgmode::CgGallery::display_name(entry))
-                            {
-                                let names = g.viewer_names(cell);
+                        let seen = self.cg_seen.borrow();
+                        if g.cell_unlocked(cell, &seen) {
+                            let names = g.viewer_names(cell, &seen);
+                            drop(seen);
+                            if !names.is_empty() {
                                 g.viewer = Some(CgViewer::new(names));
                                 viewer_skip_missing(self.resources.as_ref(), g);
                             }
@@ -2606,6 +2643,9 @@ impl Engine {
             return false;
         };
         if skip_allowed {
+            if let Some(vm) = &mut self.vm {
+                vm.mark_movie_interrupted();
+            }
             self.finish_movie_wait();
         }
         true
@@ -4059,9 +4099,9 @@ impl Engine {
                             .is_some();
                     let seen = self.cg_seen.borrow();
                     for cell in 0..g.per_page() {
-                        let Some(entry) = g.cell_entry(cell) else {
+                        if g.cell_entry(cell).is_none() {
                             break;
-                        };
+                        }
                         let (x, y) = g.cell_xy(cell);
                         if has_sheet {
                             sprites
@@ -4077,18 +4117,19 @@ impl Engine {
                                     color: ac,
                                 });
                         }
-                        let name = crate::cgmode::CgGallery::display_name(entry);
-                        if g.unlock_all || seen.contains(name) {
-                            let thumb = format!("cgthumb\\{name}");
-                            if self.resources.request_image(&thumb).ready().is_some() {
+                        if g.cell_unlocked(cell, &seen) {
+                            let thumb = g.cell_thumb(cell).unwrap_or_default();
+                            if let Some(image) = self.resources.request_image(&thumb).ready() {
+                                // 缩略图按原比例放进格子（ef 的缩略图是 4:3），不拉伸。
+                                let (tw, th) = crate::cgmode::fit_thumb(image.w, image.h);
                                 sprites
                                     .push(SpriteDraw {
                                         image: thumb,
                                         rect: [
-                                            x,
-                                            y,
-                                            crate::cgmode::THUMB_W,
-                                            crate::cgmode::THUMB_H,
+                                            x + (crate::cgmode::THUMB_W - tw) * 0.5,
+                                            y + (crate::cgmode::THUMB_H - th) * 0.5,
+                                            tw,
+                                            th,
                                         ],
                                         uv: [0.0, 0.0, 1.0, 1.0],
                                         color: ac,
@@ -5467,14 +5508,6 @@ fn queue_exit(
     }
     *pending_exit = true;
     requests.push_back(PlatformRequest::QueryWindowGeometry);
-}
-fn has_any_route_clear(progress: &std::collections::BTreeMap<String, String>) -> bool {
-    progress.iter().any(|(k, v)| {
-        let up = k.to_ascii_uppercase();
-        up.ends_with("_CLEAR")
-            && up != "OP_CLEAR"
-            && v.trim().parse::<i64>().map_or(false, |n| n != 0)
-    })
 }
 fn select_choice_rect(logical_w: f32, logical_h: f32, count: usize, index: usize) -> [f32; 4] {
     let bw = 800.0_f32.min(logical_w - 80.0);

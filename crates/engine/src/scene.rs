@@ -434,6 +434,8 @@ pub struct MovieRequest {
     pub x: i32,
     pub y: i32,
     pub skip_allowed: bool,
+    /// `.movie2` 的独立音轨（视频流本身不带声音）。画面出现时开始，画面结束或跳过时停止。
+    pub audio: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub enum MovieState {

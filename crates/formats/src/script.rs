@@ -35,6 +35,7 @@ pub const KNOWN_TAGS: &[&str] = &[
     "effect",
     "effect2",
     "movie",
+    "movie2",
 ];
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScriptIr {
@@ -548,6 +549,7 @@ pub struct Effect {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Movie {
+    /// `.movie` 的编号；`.movie2` 没有编号，固定为 `*`。
     pub id: Arg,
     pub file: Arg,
     pub w: Option<Arg>,
@@ -555,6 +557,17 @@ pub struct Movie {
     pub skip: Option<Arg>,
     pub x: Option<Arg>,
     pub y: Option<Arg>,
+    /// `.movie2` 的独立音轨。有值时这条指令按 `.movie2` 序列化。
+    #[serde(default)]
+    pub audio: Option<MovieAudio>,
+}
+/// `.movie2 <视频> <宽> <高> <音轨> <采样率> <声道> [可跳过] [x] [y]` 里的音轨部分。
+/// 视频流本身不带声音，音轨与画面同时开始、随画面结束或跳过一起停止。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MovieAudio {
+    pub file: Arg,
+    pub rate: Arg,
+    pub channels: Arg,
 }
 /// 部分作品（如 ef - the first tale）在同一份脚本里用 `[e]` / `[j]` 行前缀区分版本相关指令
 /// （转场时长、等待、控制开关等）。按所选版本去掉前缀，另一版本的行换成空行以保持行号；
@@ -795,6 +808,7 @@ impl NodeKind {
             NodeKind::ShakeScreen(_) => "shakeScreen",
             NodeKind::Effect(_) => "effect",
             NodeKind::Effect2(_) => "effect2",
+            NodeKind::Movie(m) if m.audio.is_some() => "movie2",
             NodeKind::Movie(_) => "movie",
             NodeKind::Raw(r) => r.tag.as_str(),
         }
@@ -1006,6 +1020,18 @@ impl NodeKind {
                 parts.extend(e.name2.iter().map(|a| a.to_string()));
                 parts.extend(e.ints.iter().map(|a| a.to_string()));
                 join(".effect2", &parts)
+            }
+            NodeKind::Movie(m) if m.audio.is_some() => {
+                let audio = m.audio.as_ref().expect("checked above");
+                let mut parts = vec![m.file.to_string()];
+                for a in [&m.w, &m.h].into_iter().flatten() {
+                    parts.push(a.to_string());
+                }
+                parts.extend([audio.file.to_string(), audio.rate.to_string(), audio.channels.to_string()]);
+                for a in [&m.skip, &m.x, &m.y].into_iter().flatten() {
+                    parts.push(a.to_string());
+                }
+                join(".movie2", &parts)
             }
             NodeKind::Movie(m) => {
                 let mut parts = vec![m.id.to_string(), m.file.to_string()];
@@ -1450,6 +1476,28 @@ fn parse_command(tag: &str, args_str: &str) -> Option<NodeKind> {
                         skip: args.get(4).cloned(),
                         x: args.get(5).cloned(),
                         y: args.get(6).cloned(),
+                        audio: None,
+                    })
+                })
+        }
+        // 参数顺序来自脚本用法与原程序的解析：视频、宽、高、音轨、采样率、声道、可跳过、x、y。
+        // 原程序少于 6 个参数时整条忽略；这里同样只接受 6..=9 个。
+        "movie2" => {
+            ((6..=9).contains(&args.len()))
+                .then(|| {
+                    NodeKind::Movie(Movie {
+                        id: Arg::Star,
+                        file: args[0].clone(),
+                        w: Some(args[1].clone()),
+                        h: Some(args[2].clone()),
+                        skip: args.get(6).cloned(),
+                        x: args.get(7).cloned(),
+                        y: args.get(8).cloned(),
+                        audio: Some(MovieAudio {
+                            file: args[3].clone(),
+                            rate: args[4].clone(),
+                            channels: args[5].clone(),
+                        }),
                     })
                 })
         }
@@ -1694,5 +1742,45 @@ mod generic_command_tests {
         assert!(matches!(&ir.nodes[8].kind, NodeKind::Char(CharCmd::MoveOfs { id: 2000, duration: 100, target_alpha: Some(255), .. })));
         assert!(matches!(&ir.nodes[9].kind, NodeKind::Char(CharCmd::Movie { target, file }) if target == "@@train" && file == "clip.avi"));
         assert!(matches!(&ir.nodes[10].kind, NodeKind::Panel(p) if p.args.is_empty()));
+    }
+}
+
+#[cfg(test)]
+mod movie2_tests {
+    use super::*;
+    #[test]
+    fn movie2_parses_separate_audio_track_and_roundtrips() {
+        let src = ".movie2\tsynthetic.avi\t800\t600\tsynthetic.ogg\t44100\t2\tf\n\
+.movie2 synthetic.avi 800 600 synthetic.ogg 44100 2 t 16 24\n\
+.movie2 synthetic.avi 800 600 synthetic.ogg 44100 2\n";
+        let ir = ScriptIr::parse(src);
+        assert_eq!(ir.stats().raw, 0);
+        let NodeKind::Movie(first) = &ir.nodes[0].kind else { panic!("movie2") };
+        assert_eq!(ir.nodes[0].kind.tag(), "movie2");
+        assert_eq!(first.file, Arg::Word("synthetic.avi".into()));
+        assert_eq!(first.w, Some(Arg::Int(800)));
+        assert_eq!(first.h, Some(Arg::Int(600)));
+        assert_eq!(first.skip.as_ref().and_then(Arg::as_flag), Some(false));
+        let audio = first.audio.as_ref().expect("audio track");
+        assert_eq!(audio.file, Arg::Word("synthetic.ogg".into()));
+        assert_eq!(audio.rate, Arg::Int(44100));
+        assert_eq!(audio.channels, Arg::Int(2));
+        let NodeKind::Movie(offset) = &ir.nodes[1].kind else { panic!("movie2 with offset") };
+        assert_eq!((offset.x.clone(), offset.y.clone()), (Some(Arg::Int(16)), Some(Arg::Int(24))));
+        let NodeKind::Movie(no_flag) = &ir.nodes[2].kind else { panic!("movie2 without skip flag") };
+        assert!(no_flag.skip.is_none());
+        let text = ir.serialize();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], ".movie2 synthetic.avi 800 600 synthetic.ogg 44100 2 f");
+        assert_eq!(lines[1], ".movie2 synthetic.avi 800 600 synthetic.ogg 44100 2 t 16 24");
+        assert_eq!(ScriptIr::parse(&text), ir);
+    }
+    #[test]
+    fn movie2_with_too_few_arguments_stays_raw_and_movie_keeps_no_audio() {
+        let ir = ScriptIr::parse(".movie2 synthetic.avi 800 600 synthetic.ogg 44100\n.movie 1 synthetic.avi 800 600 t\n");
+        assert!(matches!(&ir.nodes[0].kind, NodeKind::Raw(r) if r.tag == "movie2"));
+        let NodeKind::Movie(movie) = &ir.nodes[1].kind else { panic!("movie") };
+        assert!(movie.audio.is_none());
+        assert_eq!(ir.nodes[1].kind.tag(), "movie");
     }
 }

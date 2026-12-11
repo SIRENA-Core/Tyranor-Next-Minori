@@ -324,10 +324,11 @@ impl Host for EngineHost {
             skip_allowed: m.skip.as_ref().and_then(Arg::as_flag).unwrap_or(true),
             x: m.x.as_ref().map_or(0, |arg| arg.script_int(0)) as i32,
             y: m.y.as_ref().map_or(0, |arg| arg.script_int(0)) as i32,
+            audio: m.audio.as_ref().map(|audio| audio.file.to_string()).filter(|name| name != "*"),
         };
         log::info!(
-            "movie: {} rect=({},{},{},{}) skip={}", request.file, request.x, request.y,
-            request.width, request.height, request.skip_allowed
+            "movie: {} rect=({},{},{},{}) skip={} audio={:?}", request.file, request.x, request.y,
+            request.width, request.height, request.skip_allowed, request.audio
         );
         self.scene.borrow_mut().movie = Some(crate::scene::MovieState::Pending(request));
     }

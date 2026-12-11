@@ -7,6 +7,8 @@ pub const GRID_XS: [f32; 5] = [96.0, 272.0, 448.0, 624.0, 800.0];
 pub const GRID_YS: [f32; 5] = [32.0, 144.0, 256.0, 368.0, 480.0];
 pub const GRID_XS_HD: [f32; 5] = [64.0, 214.0, 364.0, 514.0, 664.0];
 pub const GRID_YS_HD: [f32; 3] = [110.0, 260.0, 410.0];
+/// 宿主自绘（没有 `cgmode*.png` 底图）的非 HD 版面：顶上留给标题，底下留给翻页按钮。
+pub const GRID_YS_HOST: [f32; 5] = [88.0, 182.0, 276.0, 370.0, 464.0];
 pub const CELL_W: f32 = 140.0;
 pub const CELL_H: f32 = 90.0;
 pub const THUMB_W: f32 = 128.0;
@@ -18,6 +20,14 @@ pub const BTN_RETURN: [f32; 4] = [844.0, 570.0, 946.0, 612.0];
 pub const BTN_BACK_HD: [f32; 4] = [896.0, 650.0, 1024.0, 718.0];
 pub const BTN_NEXT_HD: [f32; 4] = [1024.0, 650.0, 1152.0, 718.0];
 pub const BTN_RETURN_HD: [f32; 4] = [1152.0, 650.0, 1280.0, 718.0];
+/// 缩略图按原比例缩放到 `THUMB_W x THUMB_H` 以内。
+pub fn fit_thumb(w: u32, h: u32) -> (f32, f32) {
+    if w == 0 || h == 0 {
+        return (THUMB_W, THUMB_H);
+    }
+    let scale = (THUMB_W / w as f32).min(THUMB_H / h as f32);
+    (w as f32 * scale, h as f32 * scale)
+}
 pub fn cg_list(mode: usize) -> &'static [&'static str] {
     if mode == 0 { CG_LIST_MODE0 } else { CG_LIST_MODE1 }
 }
@@ -75,14 +85,96 @@ pub fn persist_cgseen(seen: &CgSeen) {
         log::warn!("CG 解锁集持久化失败 {}: {e:?}", p.display());
     }
 }
+/// 按游戏封包自动整理出的一张 CG：原图、缩略图和同组差分（含原图本身，原图排第一）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DynamicCg {
+    pub name: String,
+    pub thumb: String,
+    pub variants: Vec<String>,
+}
+/// `ev001a01.png` → (`ev001`, Some('a'))；没有 `[a-z]NN` 差分后缀的返回 (`ev001`, None)。
+fn variant_base(name: &str) -> Option<(&str, Option<u8>)> {
+    let stem = name.strip_suffix(".png")?;
+    let bytes = stem.as_bytes();
+    let n = bytes.len();
+    let has_suffix = n > 3
+        && bytes[n - 3].is_ascii_lowercase()
+        && bytes[n - 2].is_ascii_digit()
+        && bytes[n - 1].is_ascii_digit();
+    Some(if has_suffix { (&stem[..n - 3], Some(bytes[n - 3])) } else { (stem, None) })
+}
+/// 缩略图条目对应的原图名：`…\thumb\X.png`、`…\cgthumb\X.png`（目录名不区分大小写）
+/// 或根目录下的 `th_X.png`。只认 png。
+fn thumb_target(sys_name: &str) -> Option<String> {
+    let low = sys_name.to_ascii_lowercase().replace('/', "\\");
+    if !low.ends_with(".png") {
+        return None;
+    }
+    match low.rsplit_once('\\') {
+        Some((dir, file)) => {
+            let last = dir.rsplit('\\').next().unwrap_or(dir);
+            matches!(last, "thumb" | "cgthumb").then(|| file.to_string())
+        }
+        None => low.strip_prefix("th_").map(str::to_string),
+    }
+}
+/// 从 sys 封包的缩略图和 bg 封包的原图整理 CG 鉴赏列表。
+///
+/// 各作品缩略图的放法不同（eden\*、夏空用 `cgthumb\`，前奏诗用 `memories\cg\thumb\`，
+/// ef - the first tale 用 `thumb\`，the latter tale 用根目录 `th_` 前缀），这里统一按
+/// “缩略图去掉前缀后在 bg 里有同名原图”来认，没有原图的（章节图、回想缩略图）不算 CG。
+/// 同一主干、只差 `[a-z]NN` 后缀的原图归为一组差分，已有自己缩略图的不重复归组。
+pub fn discover_dynamic_cgs(sys_names: &[String], bg_names: &[String]) -> Vec<DynamicCg> {
+    use std::collections::{BTreeMap, HashSet};
+    let bg: HashSet<String> = bg_names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    let mut thumbs: BTreeMap<String, String> = BTreeMap::new();
+    for sys_name in sys_names {
+        if let Some(target) = thumb_target(sys_name).filter(|t| bg.contains(t)) {
+            thumbs.entry(target).or_insert_with(|| sys_name.to_ascii_lowercase());
+        }
+    }
+    // 同一主干下的差分：有同字母缩略图的归它，否则归这一主干排第一的缩略图。
+    let mut thumbs_by_base: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for name in thumbs.keys() {
+        if let Some((base, _)) = variant_base(name) {
+            thumbs_by_base.entry(base).or_default().push(name.as_str());
+        }
+    }
+    let mut extra: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for name in &bg {
+        let Some((base, Some(letter))) = variant_base(name) else { continue };
+        if thumbs.contains_key(name) {
+            continue;
+        }
+        let Some(candidates) = thumbs_by_base.get(base) else { continue };
+        let owner = candidates
+            .iter()
+            .copied()
+            .find(|thumb| variant_base(thumb).is_some_and(|(_, l)| l == Some(letter)))
+            .unwrap_or(candidates[0]);
+        extra.entry(owner).or_default().push(name.as_str());
+    }
+    thumbs
+        .iter()
+        .map(|(name, thumb)| {
+            let mut others = extra.remove(name.as_str()).unwrap_or_default();
+            others.sort_unstable();
+            let mut variants = vec![name.clone()];
+            variants.extend(others.into_iter().map(str::to_string));
+            DynamicCg { name: name.clone(), thumb: thumb.clone(), variants }
+        })
+        .collect()
+}
 pub struct CgGallery {
     pub mode: usize,
     pub page: usize,
     pub pages: usize,
     pub display: Vec<usize>,
-    pub dynamic_entries: Option<Vec<String>>,
+    pub dynamic_entries: Option<Vec<DynamicCg>>,
     pub unlock_all: bool,
     pub hd: bool,
+    /// 宿主自绘的非 HD 版面，格子下移给标题让位；有底图时按原作美术坐标。
+    pub host_layout: bool,
     pub viewer: Option<CgViewer>,
     pub fade: u8,
     closing: bool,
@@ -103,6 +195,7 @@ impl CgGallery {
             dynamic_entries: None,
             unlock_all: false,
             hd: false,
+            host_layout: false,
             viewer: None,
             fade: 0,
             closing: false,
@@ -111,7 +204,7 @@ impl CgGallery {
         g.rebuild();
         g
     }
-    pub fn open_dynamic(entries: Vec<String>, unlock_all: bool, hd: bool) -> Self {
+    pub fn open_dynamic(entries: Vec<DynamicCg>, unlock_all: bool, hd: bool) -> Self {
         let mut g = CgGallery {
             mode: 0,
             page: 0,
@@ -120,6 +213,7 @@ impl CgGallery {
             dynamic_entries: Some(entries),
             unlock_all,
             hd,
+            host_layout: false,
             viewer: None,
             fade: 0,
             closing: false,
@@ -134,6 +228,8 @@ impl CgGallery {
     pub fn cell_xy(&self, cell: usize) -> (f32, f32) {
         if self.hd {
             (GRID_XS_HD[cell % 5], GRID_YS_HD[cell / 5])
+        } else if self.host_layout {
+            (GRID_XS[cell % 5], GRID_YS_HOST[cell / 5])
         } else {
             (GRID_XS[cell % 5], GRID_YS[cell / 5])
         }
@@ -157,20 +253,48 @@ impl CgGallery {
         let abs = cell + self.per_page() * self.page;
         let &idx = self.display.get(abs)?;
         if let Some(entries) = &self.dynamic_entries {
-            entries.get(idx).map(|s| s.as_str())
+            entries.get(idx).map(|cg| cg.name.as_str())
         } else {
             cg_list(self.mode).get(idx).copied()
+        }
+    }
+    fn cell_dynamic(&self, cell: usize) -> Option<&DynamicCg> {
+        let abs = cell + self.per_page() * self.page;
+        let &idx = self.display.get(abs)?;
+        self.dynamic_entries.as_ref()?.get(idx)
+    }
+    /// 格子里要画的缩略图资源名。
+    pub fn cell_thumb(&self, cell: usize) -> Option<String> {
+        match self.cell_dynamic(cell) {
+            Some(cg) => Some(cg.thumb.clone()),
+            None => self.cell_entry(cell).map(|entry| format!("cgthumb\\{}", Self::display_name(entry))),
+        }
+    }
+    /// 这一格是否已解锁：全解锁，或原图 / 任一差分看过。
+    pub fn cell_unlocked(&self, cell: usize, seen: &CgSeen) -> bool {
+        if self.unlock_all {
+            return self.cell_entry(cell).is_some();
+        }
+        match self.cell_dynamic(cell) {
+            Some(cg) => cg.variants.iter().any(|name| seen.contains(name)),
+            None => self.cell_entry(cell).is_some_and(|entry| seen.contains(Self::display_name(entry))),
         }
     }
     pub fn display_name(entry: &str) -> &str {
         entry.strip_prefix('*').unwrap_or(entry)
     }
-    pub fn viewer_names(&self, cell: usize) -> Vec<String> {
+    pub fn viewer_names(&self, cell: usize, seen: &CgSeen) -> Vec<String> {
         let Some(entry) = self.cell_entry(cell) else {
             return Vec::new();
         };
-        if self.dynamic_entries.is_some() {
-            return vec![Self::display_name(entry).to_string()];
+        if let Some(cg) = self.cell_dynamic(cell) {
+            // 只给看过的差分；全解锁时全部可看。
+            return cg
+                .variants
+                .iter()
+                .filter(|name| self.unlock_all || seen.contains(name))
+                .cloned()
+                .collect();
         }
         let list = cg_list(self.mode);
         let start = self.per_page() * self.page + cell;
@@ -281,3 +405,87 @@ impl CgViewer {
     }
 }
 
+
+#[cfg(test)]
+mod dynamic_cg_tests {
+    use super::*;
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+    #[test]
+    fn host_layout_keeps_grid_clear_of_title_and_buttons() {
+        let mut g = CgGallery::open_dynamic(Vec::new(), false, false);
+        // 原作美术坐标不变。
+        assert_eq!(g.cell_xy(0), (GRID_XS[0], GRID_YS[0]));
+        g.host_layout = true;
+        // 标题占 y 24..76，翻页按钮从 y 570 起。
+        assert!(g.cell_xy(0).1 >= 80.0);
+        assert!(g.cell_xy(24).1 + CELL_H <= BTN_BACK[1]);
+        assert_eq!(g.cell_xy(6).0, GRID_XS[1]);
+        // HD 版面不受影响。
+        g.hd = true;
+        assert_eq!(g.cell_xy(0), (GRID_XS_HD[0], GRID_YS_HD[0]));
+    }
+    #[test]
+    fn discovers_thumbnails_under_known_layouts_and_requires_the_original() {
+        let sys = names(&[
+            "cgthumb\\ev001.png",
+            "memories\\cg\\thumb\\ev002a01.png",
+            "THUMB\\EV003.png",
+            "th_ev004a01.png",
+            "th_602_02.png",
+            "memories\\recall\\thumb\\T01.png",
+            "thumbBase.png",
+            "th_ev005.ani",
+        ]);
+        let bg = names(&["ev001.png", "ev002a01.png", "ev003.png", "ev004a01.png", "ev005.png"]);
+        let found = discover_dynamic_cgs(&sys, &bg);
+        let got: Vec<(&str, &str)> = found.iter().map(|cg| (cg.name.as_str(), cg.thumb.as_str())).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("ev001.png", "cgthumb\\ev001.png"),
+                ("ev002a01.png", "memories\\cg\\thumb\\ev002a01.png"),
+                ("ev003.png", "thumb\\ev003.png"),
+                ("ev004a01.png", "th_ev004a01.png"),
+            ]
+        );
+    }
+    #[test]
+    fn groups_variants_without_stealing_ones_that_have_their_own_thumbnail() {
+        let sys = names(&["thumb\\ev010a01.png", "thumb\\ev010b01.png", "thumb\\ev011.png"]);
+        let bg = names(&[
+            "ev010a03.png", "ev010a01.png", "ev010a02.png", "ev010b01.png", "ev010b02.png",
+            "ev010a01_mugai.png", "ev011.png", "ev011a01.png", "ev0100a01.png",
+        ]);
+        let found = discover_dynamic_cgs(&sys, &bg);
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0].variants, names(&["ev010a01.png", "ev010a02.png", "ev010a03.png"]));
+        assert_eq!(found[1].variants, names(&["ev010b01.png", "ev010b02.png"]));
+        assert_eq!(found[2].variants, names(&["ev011.png", "ev011a01.png"]));
+    }
+    #[test]
+    fn dynamic_gallery_unlocks_by_any_seen_variant_and_only_shows_seen_ones() {
+        let cg = DynamicCg {
+            name: "ev020a01.png".into(),
+            thumb: "th_ev020a01.png".into(),
+            variants: names(&["ev020a01.png", "ev020a02.png", "ev020a03.png"]),
+        };
+        let mut seen = CgSeen::default();
+        let gallery = CgGallery::open_dynamic(vec![cg.clone()], false, false);
+        assert!(!gallery.cell_unlocked(0, &seen));
+        seen.insert("EV020A02.png");
+        assert!(gallery.cell_unlocked(0, &seen));
+        assert_eq!(gallery.viewer_names(0, &seen), names(&["ev020a02.png"]));
+        assert_eq!(gallery.cell_thumb(0).as_deref(), Some("th_ev020a01.png"));
+        let all = CgGallery::open_dynamic(vec![cg], true, false);
+        assert_eq!(all.viewer_names(0, &CgSeen::default()).len(), 3);
+        assert!(!all.cell_unlocked(1, &seen));
+    }
+    #[test]
+    fn thumbnails_keep_their_aspect_ratio() {
+        let (w, h) = fit_thumb(107, 80);
+        assert!((h - THUMB_H).abs() < 0.01 && (w - 107.0).abs() < 0.01);
+        assert_eq!(fit_thumb(128, 80), (THUMB_W, THUMB_H));
+    }
+}

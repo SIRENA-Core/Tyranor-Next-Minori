@@ -34,6 +34,8 @@ pub fn exec<H: Host>(vm: &mut Vm<H>) -> crate::Step {
             vm.host.play_voice(&name, &p.rest)
         }
         NodeKind::Movie(m) => {
+            // 原程序开播时把 movieInterrupted 清零，玩家跳过时置 1，脚本可据此分支。
+            vm.locals.insert(super::super::MOVIE_INTERRUPTED.into(), "0".into());
             vm.host.movie(m);
             vm.state = crate::RunState::AwaitInput;
             return crate::Step::AwaitInput;
@@ -41,6 +43,30 @@ pub fn exec<H: Host>(vm: &mut Vm<H>) -> crate::Step {
         _ => {}
     }
     crate::Step::Continue
+}
+
+#[cfg(test)]
+mod movie_tests {
+    use crate::{RunState, TraceHost, Vm};
+    use eden_formats::ScriptIr;
+    #[test]
+    fn movie_waits_and_reports_interruption_to_the_script() {
+        let src = ".movie2 synthetic.avi 800 600 synthetic.ogg 44100 2 t\n.if movieInterrupted != 0 skipped\n.set result = 1\n.end\n.label skipped\n.set result = 2\n.end";
+        let mut vm = Vm::new(TraceHost::new(), "synthetic.sc", ScriptIr::parse(src));
+        vm.step();
+        assert!(matches!(vm.state(), RunState::AwaitInput));
+        assert_eq!(vm.locals().get("movieInterrupted").map(String::as_str), Some("0"));
+        vm.mark_movie_interrupted();
+        vm.advance_input();
+        for _ in 0..4 { vm.step(); }
+        assert_eq!(vm.locals().get("result").map(String::as_str), Some("2"));
+
+        let mut vm = Vm::new(TraceHost::new(), "synthetic.sc", ScriptIr::parse(src));
+        vm.step();
+        vm.advance_input();
+        for _ in 0..4 { vm.step(); }
+        assert_eq!(vm.locals().get("result").map(String::as_str), Some("1"));
+    }
 }
 
 #[cfg(test)]
