@@ -147,7 +147,7 @@ impl PazIndex {
                 .iter()
                 .position(|byte| *byte == 0)
                 .ok_or(PazError::BadIndex)?;
-            let name = crate::encoding::cp932_to_string(&remaining[..nul]);
+            let name = crate::encoding::cp932_or_gbk_to_string(&remaining[..nul]);
             cursor = cursor.checked_add(nul + 1).ok_or(PazError::BadIndex)?;
             let end = cursor.checked_add(24).ok_or(PazError::BadIndex)?;
             let metadata = index.get(cursor..end).ok_or(PazError::BadIndex)?;
