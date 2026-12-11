@@ -1,15 +1,19 @@
 package com.tyranor.next.minori;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.Settings;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.security.MessageDigest;
 
 /** The only public entry point. Game archives stay in the directory provided by TYN. */
@@ -83,7 +87,8 @@ public final class MinoriLaunchActivity extends Activity {
             game.putExtra("settingsJson",request.settingsJson);
             game.putExtra("hostLocale",request.locale);
             game.putExtra("fontPath",font.getPath());
-            startActivity(game); finish();
+            startGame(game, MinoriRunningGame.fingerprint(
+                    path, profile, request.legacyLanguage, request.settingsJson));
         } catch(Exception | LinkageError e) {
             android.util.Log.e("TYN-Minori", "启动请求失败", e);
             String message = e instanceof MinoriLaunchRequest.InvalidRequest
@@ -93,6 +98,65 @@ public final class MinoriLaunchActivity extends Activity {
             new AlertDialog.Builder(ui).setTitle(R.string.launch_failed).setMessage(message)
                     .setPositiveButton(R.string.return_to_tyn,(d,w)->finish())
                     .setOnCancelListener(d->finish()).show();
+        }
+    }
+
+    /**
+     * The game process reads its parameters only while starting, so a changed request needs a new
+     * process. Saves, read history, unlocks and settings are written as they change, and global
+     * flags are flushed when the game leaves the foreground.
+     */
+    private void startGame(Intent game, String fingerprint) {
+        File record = new File(getFilesDir(), "running-launch");
+        int pid = gamePid();
+        MinoriRunningGame.Action action = MinoriRunningGame.decide(pid != 0, read(record), fingerprint);
+        android.util.Log.i("TYN-Minori", "launch action=" + action);
+        if (action == MinoriRunningGame.Action.RESUME) {
+            // MinoriActivity is singleTask: this only brings its task forward.
+            startActivity(game.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            finish();
+            return;
+        }
+        try {
+            Files.write(record.toPath(), fingerprint.getBytes(StandardCharsets.UTF_8));
+        } catch (java.io.IOException e) {
+            // The next launch cannot compare and restarts the game, which is the safe direction.
+            android.util.Log.w("TYN-Minori", "无法记录本次启动参数", e);
+            record.delete();
+        }
+        // A task left by a dead process would otherwise be recreated with its old extras.
+        game.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+        if (action == MinoriRunningGame.Action.RESTART) android.os.Process.killProcess(pid);
+        startWhenGone(game, pid, 100);
+    }
+
+    /** Starting before the system has noticed the death could hand the intent to the old process. */
+    private void startWhenGone(Intent game, int pid, int attempts) {
+        if (isFinishing() || isDestroyed()) return;
+        if (pid != 0 && attempts > 0 && gamePid() == pid) {
+            new Handler(Looper.getMainLooper()).postDelayed(() -> startWhenGone(game, pid, attempts - 1), 30);
+            return;
+        }
+        startActivity(game);
+        finish();
+    }
+
+    private int gamePid() {
+        java.util.List<ActivityManager.RunningAppProcessInfo> processes =
+                ((ActivityManager) getSystemService(ACTIVITY_SERVICE)).getRunningAppProcesses();
+        if (processes != null) {
+            for (ActivityManager.RunningAppProcessInfo process : processes) {
+                if ((getPackageName() + ":game").equals(process.processName)) return process.pid;
+            }
+        }
+        return 0;
+    }
+
+    private static String read(File file) {
+        try {
+            return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
+        } catch (java.io.IOException e) {
+            return null;
         }
     }
 }

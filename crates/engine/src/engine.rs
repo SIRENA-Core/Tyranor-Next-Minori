@@ -1372,6 +1372,11 @@ impl Engine {
         }
         self.persist_progress();
     }
+    /// Writes global flags set since the last script change, so ending a backgrounded process
+    /// does not lose them. Saves, read history, unlocks and settings are already on disk.
+    pub fn flush_progress(&mut self) {
+        self.snapshot_progress();
+    }
     fn title_activate(&mut self, item: usize) {
         self.menu_press = None;
         match TITLE_MENU[item].0 {

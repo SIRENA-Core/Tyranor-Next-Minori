@@ -12,7 +12,7 @@
 
 ## 自动检查（versionCode 3）
 
-- `cargo test --workspace --exclude eden-web`：106 项通过。
+- `cargo test --workspace --exclude eden-web`：107 项通过。
 - Java `MinoriProfileTest`（39 项）与 `MinoriLaunchRequestTest` 通过。
 - `eden`（Windows）、`eden-web`（WASM）、Android `arm64-v8a` / `x86_64` 原生库、debug 与未签名 release APK 构建通过。
 
@@ -53,7 +53,14 @@
 | 速度与音量 | eden\*、夏空、前奏诗的 `settings.tsv` 与设置页游标和下发值一致 |
 | 缺省保留现值 | 只下发语言时其余项不变；游戏内手动改过的值，旧参数启动后保留 |
 | 布尔项 | 画面效果、立绘动画、推进停语音的勾选状态一致；`quickBar` 能控制剧情画面上的快捷栏 |
-| 非法值 | 越界或类型错的字段忽略并记日志；坏 JSON 照常启动 |
+| 非法值 | 类型错的字段忽略并记日志；坏 JSON 照常启动 |
+| 越界值 | eden\*：`textSpeed` 150、`bgmVolume` -20 分别按 100、0 生效 |
+| 后台再次启动，参数相同 | eden\*：进程不换，停在离开时的台词 |
+| 后台再次启动，参数或目录变化 | eden\* 改语言和数值、eden\* 换到 BugBug 序章：进程重启，新值生效 |
+| 进程被回收后再次启动 | eden\*：`am kill` 后残留任务记录，仍按新参数启动 |
+| 游戏在前台时改参数启动 | 重启为新参数，没有崩溃或 ANR |
+| 进后台写盘 | eden\*：回桌面时 `system.dat` 更新 |
+| BugBug 音量行 | 日、中两版下发同样的值，游标落在相同的三行；日文底图标注与接法一致 |
 | 协议版本 | `PROTOCOL_VERSION=2` 提示更新宿主（按 `LOCALE` 显示日文） |
 
 速度和音量只核对了写入值和界面，没有计时或测响度。

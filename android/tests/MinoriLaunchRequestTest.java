@@ -65,7 +65,19 @@ public final class MinoriLaunchRequestTest {
         equal("auto", request.legacyProfile);
         equal("legacy-key", request.legacyKey);
         equal("{}", request.settingsJson);
-        System.out.println("MinoriLaunchRequestTest: complete, partial, invalid and legacy requests passed");
+
+        String running = MinoriRunningGame.fingerprint(DIRECTORY, "eden", "", "{\"textSpeed\":1}");
+        equal(MinoriRunningGame.Action.START, MinoriRunningGame.decide(false, running, running));
+        equal(MinoriRunningGame.Action.RESUME, MinoriRunningGame.decide(true, running, running));
+        equal(MinoriRunningGame.Action.RESTART, MinoriRunningGame.decide(true, null, running));
+        for (String changed : new String[] {
+                MinoriRunningGame.fingerprint(DIRECTORY + "2", "eden", "", "{\"textSpeed\":1}"),
+                MinoriRunningGame.fingerprint(DIRECTORY, "other", "", "{\"textSpeed\":1}"),
+                MinoriRunningGame.fingerprint(DIRECTORY, "eden", "ja", "{\"textSpeed\":1}"),
+                MinoriRunningGame.fingerprint(DIRECTORY, "eden", "", "{\"textSpeed\":2}")}) {
+            equal(MinoriRunningGame.Action.RESTART, MinoriRunningGame.decide(true, running, changed));
+        }
+        System.out.println("MinoriLaunchRequestTest: complete, partial, invalid, legacy and relaunch cases passed");
     }
 
     private static MinoriLaunchRequest parse(Map<String, Object> extras, List<String> warnings) {

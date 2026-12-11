@@ -62,9 +62,11 @@ impl LaunchSettings<'_> {
         result
     }
 
+    // Out-of-range integers are clamped, as the launch protocol requires; other types are ignored.
     fn percent(&self, key: &str) -> Option<i64> {
-        self.field(key, |value| {
-            value.as_i64().filter(|n| (0..=100).contains(n))
+        self.field(key, |value| match value.as_i64() {
+            Some(n) => Some(n.clamp(0, 100)),
+            None => value.is_u64().then_some(100),
         })
     }
 
@@ -232,7 +234,7 @@ mod tests {
     fn invalid_settings_are_ignored_individually() {
         let dir = SaveDir::new("invalid");
         let engine = dir.0.join("settings.tsv");
-        let json = r#"{"gameLanguage":"fr","textSpeed":101,"readTextSpeed":-1,"autoSpeed":1.0,
+        let json = r#"{"gameLanguage":"fr","textSpeed":50.5,"readTextSpeed":false,"autoSpeed":1.0,
             "bgmVolume":"17","voiceVolume":1e30,"seVolume":50,"stopVoiceOnAdvance":1,
             "screenEffects":null,"spriteAnimation":"true","quickBar":[]}"#;
         assert_eq!(apply(&dir.0, json, ""), "auto");
@@ -248,6 +250,27 @@ mod tests {
             );
         }
         assert!(!dir.0.join("quickbar.tsv").exists());
+    }
+
+    #[test]
+    fn out_of_range_integers_are_clamped() {
+        let dir = SaveDir::new("clamped");
+        let json = r#"{"textSpeed":101,"readTextSpeed":-1,"autoSpeed":-9223372036854775808,
+            "bgmVolume":18446744073709551615,"voiceVolume":-5,"seVolume":1000}"#;
+        apply(&dir.0, json, "");
+        let actual = Settings::load(&dir.0.join("settings.tsv"));
+        assert_eq!(
+            (
+                actual.message_speed_tbr,
+                actual.message_speed_read,
+                actual.message_speed_autoplay
+            ),
+            (0, 100, 100)
+        );
+        assert_eq!(
+            (actual.volume_bgm, actual.volume_voice, actual.volume_se),
+            (100, 0, 100)
+        );
     }
 
     #[test]

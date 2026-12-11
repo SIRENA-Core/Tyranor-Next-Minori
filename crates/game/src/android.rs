@@ -323,6 +323,7 @@ impl ApplicationHandler for App {
             run(e, &mut self.bar, held);
             key(e, InputKey::Control, ButtonState::Released);
             e.notify_focus_lost();
+            e.flush_progress();
             e.renderer.suspend_surface();
         }
         self.window = None;

@@ -26,7 +26,7 @@
 | minSdk / versionCode / versionName | 30 / 3 / `0.3.0-dev` |
 
 - 标准协议存在时只读标准键，不读旧键；无任何标准键时走纯旧参数路径，行为与 versionCode 2 一致。只有协议版本、`ENGINE`、`GAME_DIR` 与身份不符才拒绝启动；`SETTINGS_JSON` 坏 JSON、字段类型/范围不对，以及 `GAME_ID` / `GAME_NAME` / `LOCALE` 缺失或非法，只记日志并按空值处理。
-- `SETTINGS_JSON` 只改出现且有效的项，缺省项保留宿主现值；速度按 `100 - x` 反向映射，指定音量时同时解除对应静音；数值超出 0..100 忽略而不夹取；无 `gameLanguage` 按 `auto`。
+- `SETTINGS_JSON` 只改出现且有效的项，缺省项保留宿主现值；速度按 `100 - x` 反向映射，指定音量时同时解除对应静音；超出 0..100 的整数夹到范围内，类型错误忽略并记日志；无 `gameLanguage` 按 `auto`。
 - `GAME_KEY = SHA-256(resolvedProfile + "\0" + canonicalPath)` 取前 12 字节，小写 hex（24 字符）。标准协议下由宿主自行推导；旧参数路径传入时用自己解析出的规范化路径重算并比对，不符即拒绝启动。
 - `auto` 先按 PAZ 头解析 `resolvedProfile`；`eden_main` / `eden_PlusMosaic` 归一为 `eden`，故 eden 旧 GAME_KEY 和目录保持不变。未知显式标识接受尝试，缺密钥/缺入口/未实现指令须明确报错；接受启动不等于实测兼容。
 - 存档与用户数据只写 `filesDir/games/<GAME_KEY>/userdata`；**不得写游戏目录**，游戏目录一律只读。

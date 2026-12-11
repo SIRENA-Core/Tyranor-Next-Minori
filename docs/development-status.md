@@ -4,7 +4,7 @@
 
 ## 已实现
 
-- **启动**：TYN 标准启动协议与 `SETTINGS_JSON`，兼容 versionCode 2 的旧参数。见 [TYN 集成说明](tyn-integration.md)。
+- **启动**：TYN 标准启动协议与 `SETTINGS_JSON`，兼容 versionCode 2 的旧参数；游戏在后台时参数变了会重启游戏进程。见 [TYN 集成说明](tyn-integration.md)。
 - **封包**：PAZ v0 / v1 / v2、分卷、按数据自动选密钥方案。见 [PAZ 兼容范围](paz-compatibility.md)。
 - **汉化**：覆盖层 PAZ、`.mys`、FUYINPAK 背景、`name.acr`；原版与汉化脚本按 CP932 / GBK 混合解码。
 - **演出**：多图层舞台与立绘、过渡与特效、选项分支、多路音效、影片、图层内嵌视频、`.ass` 影片字幕。
@@ -26,7 +26,6 @@ CI 在 Windows 上跑 Java 契约测试和 `cargo test`，并编译 WASM 与 And
 - Windows 桌面端图层视频的实际画面（只有编译和单测）。
 - 浏览器端不支持挂载分卷。
 - 样本以外的 Minori 作品，即使密钥已收录。
-- 游戏还在后台时再次启动，不会应用新下发的设置。
-- BugBug 序章设置页的音量行标注与引擎接法对不上。
+- BugBug 序章汉化版设置页底图的三行音量标错（“角色语音 / 效果音 / H场景效果音”）。引擎按日文原版底图接为 BGM / 语音 / 音效，这是汉化素材的问题，不按作品打补丁。
 
 正式签名与 Release 发布不在目前的授权范围内。
