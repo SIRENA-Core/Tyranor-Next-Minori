@@ -17,9 +17,10 @@ MuMu 模拟器（Android 15 / `x86_64`）上，eden\*、《夏空的英仙座》
 
 CI 在 Windows 上跑 Java 契约测试和 `cargo test`，并编译 WASM 与 Android 双 ABI。
 
+正式 APK 在 MuMu Android 15 / `x86_64` 上通过了 TYN 1.77 Debug 冒烟检查。TYN 扫描并识别四个样本目录，启动《夏空的英仙座》进入汉化开场，并在关闭单游戏屏上快捷栏后重启游戏并应用该设置。
+
 ## 未验证与限制
 
-- 与 TYN 主 App 的联调；TYN 侧接入还没有随正式版发布。
 - `arm64-v8a` 真机。
 - 任何一部作品的完整通关。
 - 真实的 PAZ v0 游戏。

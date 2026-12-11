@@ -5,7 +5,7 @@
 ## 当前状态（先读）
 
 - Android 宿主已实现；已有 MuMu Android 15 / x86_64 的核心流程实测，范围见 `docs/validation.md`。完整通关、真实 PAZ v0 游戏与 ARM64 真机仍待验证。
-- 标准启动协议（`PROTOCOL_VERSION=1`）与 `SETTINGS_JSON` 设置下发已在 MuMu x86_64 上用 `am start` 实测，尚未与 TYN 主 App 联调，见 `docs/validation.md`。
+- 标准启动协议（`PROTOCOL_VERSION=1`）与 `SETTINGS_JSON` 已在 MuMu x86_64 上用 `am start` 实测。TYN 主 App 已验证《夏空的英仙座》的启动与屏上快捷栏设置下发。
 - 只报告实际执行过的构建、单测与运行检查；不得把已实现或已编译等同于兼容性验证，也不得把局部通过宣传为完整兼容。
 - 运行结论必须注明模拟器或真机、语言与推进范围；没有证据就写「待验证」。
 
