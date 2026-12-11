@@ -87,6 +87,15 @@ mod translation_tests {
         assert_eq!(sel.choices[1].text, "图书馆");
         assert_eq!(sel.choices[1].target, "label2");
     }
+    #[test]
+    fn recovers_gbk_fullwidth_resource_name_in_command_line() {
+        let mut script = b"@stage * bg_0030".to_vec();
+        script.extend_from_slice(&[0xa3, 0xed]); // GBK full-width 'ｍ'
+        script.extend_from_slice(b"52_01.png 0 0\r\n");
+        let ir = ScriptIr::try_parse_chinese_bytes(&script).expect("valid script");
+        let NodeKind::Stage(st) = &ir.nodes[0].kind else { panic!("stage missing"); };
+        assert_eq!(st.file.to_string(), "bg_0030ｍ52_01.png");
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Node {
@@ -608,7 +617,7 @@ impl ScriptIr {
             let fields: Vec<_> = line.splitn(5, |byte| *byte == delimiter).collect();
             if fields.len() == 5 && fields[0] == b".message" {
                 for field in &fields[..3] {
-                    text.push_str(&crate::encoding::cp932_to_string(field));
+                    text.push_str(&crate::encoding::cp932_or_gbk_to_string(field));
                     text.push(' ');
                 }
                 text.push_str(&decode_localized_speaker(fields[3]));
@@ -631,7 +640,7 @@ impl ScriptIr {
                 }
                 text.push_str(&decoded.replace('\t', " "));
             } else {
-                text.push_str(&crate::encoding::cp932_to_string(line).replace('\t', " "));
+                text.push_str(&crate::encoding::cp932_or_gbk_to_string(line).replace('\t', " "));
             }
             text.push('\n');
         }

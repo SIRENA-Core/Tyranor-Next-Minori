@@ -64,11 +64,12 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, @l
 }
 "#;
 const MOVIE_WGSL: &str = r#"
-struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
-@vertex fn vs(@location(0) p: vec2<f32>, @location(1) uv: vec2<f32>) -> VSOut {
+struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec4<f32> };
+@vertex fn vs(@location(0) p: vec2<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>) -> VSOut {
     var o: VSOut;
     o.pos = vec4<f32>(p, 0.0, 1.0);
     o.uv = uv;
+    o.color = color;
     return o;
 }
 @group(0) @binding(0) var samp: sampler;
@@ -90,7 +91,8 @@ fn limited_yuv(uv_coord: vec2<f32>) -> vec3<f32> {
         yuv.x - 0.344136 * yuv.y - 0.714136 * yuv.z,
         yuv.x + 1.7720 * yuv.y,
     );
-    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    let a = clamp(in.color.a, 0.0, 1.0);
+    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * a, a);
 }
 
 @fragment fn fs_709(in: VSOut) -> @location(0) vec4<f32> {
@@ -100,7 +102,8 @@ fn limited_yuv(uv_coord: vec2<f32>) -> vec3<f32> {
         yuv.x - 0.1873 * yuv.y - 0.4681 * yuv.z,
         yuv.x + 1.8556 * yuv.y,
     );
-    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    let a = clamp(in.color.a, 0.0, 1.0);
+    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * a, a);
 }
 "#;
 struct TextureEntry {
@@ -126,6 +129,7 @@ struct MovieTexture {
     revision: u64,
     width: u32,
     height: u32,
+    matrix: MovieColorMatrix,
     kind: MovieTextureKind,
 }
 #[derive(Clone)]
@@ -136,6 +140,7 @@ pub struct FrameDraw {
     pub glyphs2: Vec<GlyphQuad>,
     pub effects: Vec<EffectSpriteDraw>,
     pub(crate) movie: Option<MovieFrame>,
+    pub(crate) layer_movies: Vec<(String, MovieFrame)>,
 }
 #[derive(Clone)]
 pub struct SpriteDraw {
@@ -235,6 +240,7 @@ pub struct Renderer {
     progress_bind: Option<wgpu::BindGroup>,
     effect_texture: Option<EffectTexture>,
     movie_texture: Option<MovieTexture>,
+    layer_movie_textures: HashMap<String, MovieTexture>,
     textures: HashMap<String, TextureEntry>,
     missing_textures: HashSet<String>,
     texture_bytes: u64,
@@ -537,21 +543,21 @@ impl Renderer {
             MOVIE_WGSL,
             &movie_bgl,
             &vb_layout,
-            wgpu::BlendState::REPLACE,
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
             "fs_601",
         );
         let movie_nv12_pipe_709 = make_pipe(
             MOVIE_WGSL,
             &movie_bgl,
             &vb_layout,
-            wgpu::BlendState::REPLACE,
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
             "fs_709",
         );
         let movie_bgra_pipe = make_pipe(
             SPRITE_WGSL,
             &tex_bgl,
             &vb_layout,
-            wgpu::BlendState::REPLACE,
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
             "fs",
         );
         let progress_tex = device
@@ -597,6 +603,7 @@ impl Renderer {
             progress_bind: None,
             effect_texture: None,
             movie_texture: None,
+            layer_movie_textures: HashMap::new(),
             textures: HashMap::new(),
             missing_textures: HashSet::new(),
             texture_bytes: 0,
@@ -738,7 +745,7 @@ impl Renderer {
     }
     pub fn prefetch(&mut self, resources: &dyn ResourceStore, names: &[&str]) {
         for name in names {
-            if name.is_empty() {
+            if name.is_empty() || name.starts_with(crate::layer_video::LAYER_MOVIE_PREFIX) {
                 continue;
             }
             if self.textures.contains_key(*name) {
@@ -875,8 +882,45 @@ impl Renderer {
         let Some(frame) = frame else {
             return;
         };
-        let compatible = self
-            .movie_texture
+        Self::upload_movie_texture_slot(
+            &self.device,
+            &self.queue,
+            &self.sampler,
+            &self.tex_bgl,
+            &self.movie_bgl,
+            &mut self.movie_texture,
+            frame,
+        );
+    }
+    fn update_layer_movie_textures(&mut self, frames: &[(String, MovieFrame)]) {
+        self.layer_movie_textures
+            .retain(|key, _| frames.iter().any(|(k, _)| k == key));
+        for (key, frame) in frames {
+            let mut slot = self.layer_movie_textures.remove(key);
+            Self::upload_movie_texture_slot(
+                &self.device,
+                &self.queue,
+                &self.sampler,
+                &self.tex_bgl,
+                &self.movie_bgl,
+                &mut slot,
+                frame,
+            );
+            if let Some(tex) = slot {
+                self.layer_movie_textures.insert(key.clone(), tex);
+            }
+        }
+    }
+    fn upload_movie_texture_slot(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        sampler: &wgpu::Sampler,
+        tex_bgl: &wgpu::BindGroupLayout,
+        movie_bgl: &wgpu::BindGroupLayout,
+        slot: &mut Option<MovieTexture>,
+        frame: &MovieFrame,
+    ) {
+        let compatible = slot
             .as_ref()
             .is_some_and(|texture| {
                 texture.width == frame.width && texture.height == frame.height
@@ -899,8 +943,7 @@ impl Renderer {
             };
             let kind = match &frame.pixels {
                 MoviePixels::Nv12 { .. } => {
-                    let luma = self
-                        .device
+                    let luma = device
                         .create_texture(
                             &wgpu::TextureDescriptor {
                                 label: Some("movie-luma"),
@@ -914,8 +957,7 @@ impl Renderer {
                                 view_formats: &[],
                             },
                         );
-                    let chroma = self
-                        .device
+                    let chroma = device
                         .create_texture(
                             &wgpu::TextureDescriptor {
                                 label: Some("movie-chroma"),
@@ -935,16 +977,15 @@ impl Renderer {
                         );
                     let luma_view = luma.create_view(&Default::default());
                     let chroma_view = chroma.create_view(&Default::default());
-                    let bind = self
-                        .device
+                    let bind = device
                         .create_bind_group(
                             &wgpu::BindGroupDescriptor {
                                 label: Some("movie-nv12-bind"),
-                                layout: &self.movie_bgl,
+                                layout: movie_bgl,
                                 entries: &[
                                     wgpu::BindGroupEntry {
                                         binding: 0,
-                                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                                        resource: wgpu::BindingResource::Sampler(sampler),
                                     },
                                     wgpu::BindGroupEntry {
                                         binding: 1,
@@ -964,8 +1005,7 @@ impl Renderer {
                     }
                 }
                 MoviePixels::Bgra8(_) => {
-                    let texture = self
-                        .device
+                    let texture = device
                         .create_texture(
                             &wgpu::TextureDescriptor {
                                 label: Some("movie-bgra"),
@@ -980,16 +1020,15 @@ impl Renderer {
                             },
                         );
                     let view = texture.create_view(&Default::default());
-                    let bind = self
-                        .device
+                    let bind = device
                         .create_bind_group(
                             &wgpu::BindGroupDescriptor {
                                 label: Some("movie-bgra-bind"),
-                                layout: &self.tex_bgl,
+                                layout: tex_bgl,
                                 entries: &[
                                     wgpu::BindGroupEntry {
                                         binding: 0,
-                                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                                        resource: wgpu::BindingResource::Sampler(sampler),
                                     },
                                     wgpu::BindGroupEntry {
                                         binding: 1,
@@ -1004,8 +1043,7 @@ impl Renderer {
                     }
                 }
                 MoviePixels::Rgba8(_) => {
-                    let texture = self
-                        .device
+                    let texture = device
                         .create_texture(
                             &wgpu::TextureDescriptor {
                                 label: Some("movie-rgba"),
@@ -1020,16 +1058,15 @@ impl Renderer {
                             },
                         );
                     let view = texture.create_view(&Default::default());
-                    let bind = self
-                        .device
+                    let bind = device
                         .create_bind_group(
                             &wgpu::BindGroupDescriptor {
                                 label: Some("movie-rgba-bind"),
-                                layout: &self.tex_bgl,
+                                layout: tex_bgl,
                                 entries: &[
                                     wgpu::BindGroupEntry {
                                         binding: 0,
-                                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                                        resource: wgpu::BindingResource::Sampler(sampler),
                                     },
                                     wgpu::BindGroupEntry {
                                         binding: 1,
@@ -1045,16 +1082,15 @@ impl Renderer {
                 }
                 MoviePixels::Rgba8Texture(external) => {
                     let view = external.create_view(&Default::default());
-                    let bind = self
-                        .device
+                    let bind = device
                         .create_bind_group(
                             &wgpu::BindGroupDescriptor {
                                 label: Some("movie-external-bind"),
-                                layout: &self.tex_bgl,
+                                layout: tex_bgl,
                                 entries: &[
                                     wgpu::BindGroupEntry {
                                         binding: 0,
-                                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                                        resource: wgpu::BindingResource::Sampler(sampler),
                                     },
                                     wgpu::BindGroupEntry {
                                         binding: 1,
@@ -1069,14 +1105,16 @@ impl Renderer {
                     }
                 }
             };
-            self.movie_texture = Some(MovieTexture {
+            *slot = Some(MovieTexture {
                 revision: 0,
                 width: frame.width,
                 height: frame.height,
+                matrix: frame.matrix,
                 kind,
             });
         }
-        let texture = self.movie_texture.as_mut().unwrap();
+        let texture = slot.as_mut().unwrap();
+        texture.matrix = frame.matrix;
         if texture.revision == frame.revision {
             return;
         }
@@ -1085,7 +1123,7 @@ impl Renderer {
                 MovieTextureKind::Nv12 { luma, chroma, .. },
                 MoviePixels::Nv12 { luma: y, chroma: uv },
             ) => {
-                self.queue
+                queue
                     .write_texture(
                         wgpu::TexelCopyTextureInfo {
                             texture: luma,
@@ -1105,7 +1143,7 @@ impl Renderer {
                             depth_or_array_layers: 1,
                         },
                     );
-                self.queue
+                queue
                     .write_texture(
                         wgpu::TexelCopyTextureInfo {
                             texture: chroma,
@@ -1128,7 +1166,7 @@ impl Renderer {
             }
             (MovieTextureKind::Bgra8 { texture, .. }, MoviePixels::Bgra8(pixels))
             | (MovieTextureKind::Rgba8 { texture, .. }, MoviePixels::Rgba8(pixels)) => {
-                self.queue
+                queue
                     .write_texture(
                         wgpu::TexelCopyTextureInfo {
                             texture,
@@ -1693,6 +1731,7 @@ impl Renderer {
         view: &wgpu::TextureView,
     ) {
         self.update_movie_texture(draw.movie.as_ref());
+        self.update_layer_movie_textures(&draw.layer_movies);
         let mut verts: Vec<Vertex> = Vec::with_capacity(
             draw.sprites.len() * 6 + draw.glyphs.len() * 6 + draw.sprites2.len() * 6
                 + draw.glyphs2.len() * 6 + usize::from(draw.movie.is_some()) * 6 + 12,
@@ -1903,7 +1942,34 @@ impl Renderer {
             rpass.set_scissor_rect(sx, sy, sw.max(1), sh.max(1));
             rpass.set_vertex_buffer(0, self.vertex_buffer.as_ref().unwrap().slice(..));
             rpass.set_pipeline(&self.sprite_pipe);
+            let mut using_sprite_pipe = true;
             for (range, name) in sprite_ranges.iter().take(base_sprite_count) {
+                if let Some(movie_key) = name.strip_prefix(crate::layer_video::LAYER_MOVIE_PREFIX) {
+                    if let Some(texture) = self.layer_movie_textures.get(movie_key) {
+                        match &texture.kind {
+                            MovieTextureKind::Nv12 { bind, .. } => {
+                                rpass.set_pipeline(match texture.matrix {
+                                    MovieColorMatrix::Bt601Limited => &self.movie_nv12_pipe_601,
+                                    MovieColorMatrix::Bt709Limited => &self.movie_nv12_pipe_709,
+                                });
+                                rpass.set_bind_group(0, bind, &[]);
+                            }
+                            MovieTextureKind::Bgra8 { bind, .. }
+                            | MovieTextureKind::Rgba8 { bind, .. }
+                            | MovieTextureKind::External { bind, .. } => {
+                                rpass.set_pipeline(&self.movie_bgra_pipe);
+                                rpass.set_bind_group(0, bind, &[]);
+                            }
+                        }
+                        rpass.draw(range.start as u32..range.end as u32, 0..1);
+                        using_sprite_pipe = false;
+                    }
+                    continue;
+                }
+                if !using_sprite_pipe {
+                    rpass.set_pipeline(&self.sprite_pipe);
+                    using_sprite_pipe = true;
+                }
                 if let Some(t) = self.textures.get(name) {
                     rpass.set_bind_group(0, &t.bind, &[]);
                     rpass.draw(range.start as u32..range.end as u32, 0..1);

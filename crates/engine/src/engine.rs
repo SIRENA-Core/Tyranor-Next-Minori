@@ -102,6 +102,15 @@ const TITLE_HIT_HD: [[f32; 4]; 6] = [
     [0.0, 0.0, 0.0, 0.0],
     [1040.0, 218.0, 1268.0, 270.0],
 ];
+/// Vertical strip menu regions for subdirectory `topmenu/` titles (1280x720).
+const TITLE_HIT_SUBDIR: [[f32; 4]; 6] = [
+    [300.0, 238.0, 354.0, 720.0], // NewGame
+    [406.0, 238.0, 479.0, 720.0], // LoadGame
+    [532.0, 238.0, 649.0, 720.0], // System
+    [701.0, 238.0, 855.0, 720.0], // Memories
+    [0.0, 0.0, 0.0, 0.0],         // Mosaic (unused)
+    [909.0, 238.0, 980.0, 720.0], // Exit
+];
 fn title_bg_index(has_progress: bool, has_op_seen: bool) -> u8 {
     if has_progress { 2 } else if has_op_seen { 1 } else { 0 }
 }
@@ -126,6 +135,25 @@ const MEMORIES_HIT_HD: [[f32; 4]; 5] = [
     [175.0, 172.0, 410.0, 222.0], // Scene / Flashbacks
     [408.0, 356.0, 508.0, 418.0], // Return
 ];
+/// Four-column + bottom EXIT regions for subdirectory `memories/baseUI.png` (1280x720).
+const MEMORIES_HIT_SUBDIR: [[f32; 4]; 5] = [
+    [36.0, 175.0, 304.0, 275.0],   // Snaps (STILL PICTURE)
+    [970.0, 175.0, 1230.0, 275.0], // Movie (MOVIE PLAYER)
+    [664.0, 175.0, 918.0, 275.0],  // Music (MUSIC PLAYER)
+    [356.0, 175.0, 610.0, 275.0],  // Scene (SCENE RECALL)
+    [550.0, 560.0, 730.0, 660.0],  // Return (EXIT)
+];
+struct TitleAssets {
+    base: Option<String>,
+    over: Option<String>,
+    subdir: bool,
+}
+struct MemoriesAssets {
+    base: Option<String>,
+    ui_layer: Option<String>,
+    over: Option<String>,
+    subdir: bool,
+}
 #[derive(Debug, Clone, Copy)]
 enum Action {
     Advance,
@@ -239,6 +267,7 @@ pub struct Engine {
     audio: Rc<RefCell<dyn crate::audio::AudioBackend>>,
     storage: Rc<dyn StorageBackend>,
     movie: Rc<RefCell<dyn VideoBackend>>,
+    layer_videos: crate::layer_video::LayerVideoManager,
     movie_subtitle: Option<eden_formats::ass::AssSubtitle>,
     return_to_memories_on_end: bool,
     movie_key_armed: bool,
@@ -447,6 +476,7 @@ impl Engine {
             audio,
             storage,
             movie: video,
+            layer_videos: crate::layer_video::LayerVideoManager::new(),
             movie_subtitle: None,
             return_to_memories_on_end: false,
             movie_key_armed: false,
@@ -587,6 +617,7 @@ impl Engine {
         if in_game {
             self.tick_movie();
         }
+        self.tick_layer_movies();
         if in_game {
             let allowed = self.game_menu_allowed();
             let prohibit = self.vm_prohibit_save();
@@ -727,6 +758,7 @@ impl Engine {
                     self.progress.remove("exitFromEvent");
                     self.persist_progress();
                     self.audio.borrow_mut().stop_all();
+                    self.layer_videos.clear(&mut *self.audio.borrow_mut());
                     self.phase = Phase::Memories { hover: None };
                     *self.scene.borrow_mut() = Scene::default();
                     self.game_menu = Default::default();
@@ -881,10 +913,14 @@ impl Engine {
         let mut names = Vec::<String>::new();
         match &self.phase {
             Phase::Title { hover, .. } => {
-                let index = title_bg_index(self.has_progress(), self.has_op_seen());
-                names.push(format!("topmenu{index}.png"));
-                if hover.is_some() && self.eden_ui {
-                    names.push(format!("topmenu{index}over.png"));
+                let assets = self.resolve_title_assets();
+                if let Some(base) = assets.base {
+                    names.push(base);
+                }
+                if hover.is_some() {
+                    if let Some(over) = assets.over {
+                        names.push(over);
+                    }
                 }
             }
             Phase::Game => {
@@ -985,6 +1021,40 @@ impl Engine {
         self.scene.borrow_mut().movie = None;
         self.movie_subtitle = None;
     }
+    fn tick_layer_movies(&mut self) {
+        let show_scene = match &self.phase {
+            Phase::Game => true,
+            Phase::SaveLoad(menu) => menu.from_game,
+            Phase::Config(_, prev) => matches!(**prev, Phase::Game),
+            _ => false,
+        };
+        let mut desired = Vec::<String>::new();
+        if show_scene {
+            let scene = self.scene.borrow();
+            if scene.movie.is_none() {
+                if let Some(prev) = &scene.prev_stage {
+                    for stand in &prev.stands {
+                        if stand.visible && stand.alpha > 0 {
+                            if let Some(file) = &stand.movie {
+                                desired.push(file.clone());
+                            }
+                        }
+                    }
+                }
+                for stand in scene.visible_stands() {
+                    if stand.visible && stand.alpha > 0 {
+                        if let Some(file) = stand.movie {
+                            desired.push(file);
+                        }
+                    }
+                }
+            }
+        }
+        let mut audio = self.audio.borrow_mut();
+        self.layer_videos
+            .sync(&desired, self.native_vfs.as_deref(), &mut *audio);
+        self.layer_videos.poll(&mut *audio);
+    }
     fn finish_movie_wait(&mut self) {
         self.stop_movie_playback();
         if let Some(vm) = &mut self.vm {
@@ -1038,6 +1108,7 @@ impl Engine {
     }
     fn to_title(&mut self) {
         self.stop_movie_playback();
+        self.layer_videos.clear(&mut *self.audio.borrow_mut());
         self.menu_press = None;
         self.audio.borrow_mut().stop_all();
         self.backlog = None;
@@ -1207,6 +1278,86 @@ impl Engine {
     }
     fn memories_unlocked(&self) -> bool {
         !self.eden_ui || self.has_progress()
+    }
+    fn resolve_title_assets(&self) -> TitleAssets {
+        let idx = title_bg_index(self.has_progress(), self.has_op_seen());
+        let flat = format!("topmenu{idx}.png");
+        if !menu_asset_missing(&*self.resources, &flat) {
+            return TitleAssets {
+                base: Some(flat),
+                over: self.eden_ui.then(|| format!("topmenu{idx}over.png")),
+                subdir: false,
+            };
+        }
+        let base_candidates: &[&str] = if self.memories_unlocked() {
+            &[
+                "topmenu/TopMenuA.png",
+                "topmenu/topMenuMemories.png",
+                "topmenu/topMenu.png",
+            ]
+        } else {
+            &["topmenu/topMenu.png", "topmenu/TopMenuA.png"]
+        };
+        if let Some(base) = base_candidates
+            .iter()
+            .find(|name| !menu_asset_missing(&*self.resources, name))
+        {
+            let over = ["topmenu/TopMenuA0.png", "topmenu/topMenuOver.png"]
+                .iter()
+                .find(|name| !menu_asset_missing(&*self.resources, name))
+                .map(|s| (*s).to_string());
+            return TitleAssets {
+                base: Some((*base).to_string()),
+                over,
+                subdir: true,
+            };
+        }
+        TitleAssets {
+            base: None,
+            over: None,
+            subdir: false,
+        }
+    }
+    fn resolve_memories_assets(&self) -> MemoriesAssets {
+        if !menu_asset_missing(&*self.resources, "memories.png") {
+            return MemoriesAssets {
+                base: Some("memories.png".into()),
+                ui_layer: None,
+                over: self.eden_ui.then(|| "memoriesOver.png".into()),
+                subdir: false,
+            };
+        }
+        if !menu_asset_missing(&*self.resources, "memories/base.png")
+            && !menu_asset_missing(&*self.resources, "memories/baseUI.png")
+        {
+            let over = (!menu_asset_missing(&*self.resources, "memories/baseUIOver.png"))
+                .then(|| "memories/baseUIOver.png".into());
+            return MemoriesAssets {
+                base: Some("memories/base.png".into()),
+                ui_layer: Some("memories/baseUI.png".into()),
+                over,
+                subdir: true,
+            };
+        }
+        MemoriesAssets {
+            base: None,
+            ui_layer: None,
+            over: None,
+            subdir: false,
+        }
+    }
+    fn resolve_config_layout(&self) -> Option<crate::config::ConfigLayout> {
+        if !menu_asset_missing(&*self.resources, "configBase.png") {
+            Some(if self.is_hd_ui() {
+                crate::config::ConfigLayout::Hd
+            } else {
+                crate::config::ConfigLayout::Standard
+            })
+        } else if !menu_asset_missing(&*self.resources, "config/configBase.png") {
+            Some(crate::config::ConfigLayout::Subdir)
+        } else {
+            None
+        }
     }
     fn title_item_enabled(&self, item: usize) -> bool {
         match TITLE_MENU[item].0 {
@@ -1618,6 +1769,13 @@ impl Engine {
             return;
         }
         let hd_ui = self.is_hd_ui();
+        let title_subdir = self.resolve_title_assets().subdir;
+        let memories_subdir = self.resolve_memories_assets().subdir;
+        let cfg_layout = self.resolve_config_layout().unwrap_or(if hd_ui {
+            crate::config::ConfigLayout::Hd
+        } else {
+            crate::config::ConfigLayout::Standard
+        });
         let (lw, lh) = (self.logical_w, self.logical_h);
         let (gm_dx, gm_dy) = self.game_menu_offset();
         let enabled: Vec<bool> = (0..TITLE_MENU.len())
@@ -1625,7 +1783,7 @@ impl Engine {
             .collect();
         let has_fb = self.has_flashbacks();
         match (&mut self.phase, input) {
-            (Phase::Title { selection, hover }, Action::Up) => {
+            (Phase::Title { selection, hover }, Action::Up | Action::Left) => {
                 loop {
                     *selection = selection
                         .checked_sub(1)
@@ -1636,7 +1794,7 @@ impl Engine {
                 }
                 *hover = Some(*selection);
             }
-            (Phase::Title { selection, hover }, Action::Down) => {
+            (Phase::Title { selection, hover }, Action::Down | Action::Right) => {
                 loop {
                     *selection = (*selection + 1) % TITLE_MENU.len();
                     if enabled[*selection] {
@@ -1647,7 +1805,7 @@ impl Engine {
             }
             (Phase::Title { selection, hover }, Action::MouseMove { x, y }) => {
                 self.cursor = Some((x, y));
-                *hover = title_hit_test_for(hd_ui, x, y).filter(|&i| enabled[i]);
+                *hover = title_hit_test_layout(hd_ui, title_subdir, x, y).filter(|&i| enabled[i]);
                 if let Some(h) = *hover {
                     *selection = h;
                 }
@@ -1655,7 +1813,7 @@ impl Engine {
             (Phase::Title { selection, hover }, Action::Click { .. }) => {
                 self.menu_press = self
                     .cursor
-                    .and_then(|(x, y)| title_hit_test_for(hd_ui, x, y))
+                    .and_then(|(x, y)| title_hit_test_layout(hd_ui, title_subdir, x, y))
                     .filter(|&i| enabled[i]);
                 if let Some(i) = self.menu_press {
                     *hover = Some(i);
@@ -1666,7 +1824,7 @@ impl Engine {
                 let pressed = self.menu_press.take();
                 let released = self
                     .cursor
-                    .and_then(|(x, y)| title_hit_test_for(hd_ui, x, y))
+                    .and_then(|(x, y)| title_hit_test_layout(hd_ui, title_subdir, x, y))
                     .filter(|&i| enabled[i]);
                 if let Some(i) = menu_release_commit(pressed, released) {
                     *hover = Some(i);
@@ -1762,12 +1920,13 @@ impl Engine {
             }
             (Phase::Memories { hover }, Action::MouseMove { x, y }) => {
                 self.cursor = Some((x, y));
-                *hover = memories_hit_test_for(hd_ui, x, y).filter(|&i| i != 3 || has_fb);
+                *hover = memories_hit_test_layout(hd_ui, memories_subdir, x, y)
+                    .filter(|&i| i != 3 || has_fb);
             }
             (Phase::Memories { hover }, Action::Click { .. }) => {
                 self.menu_press = self
                     .cursor
-                    .and_then(|(x, y)| memories_hit_test_for(hd_ui, x, y))
+                    .and_then(|(x, y)| memories_hit_test_layout(hd_ui, memories_subdir, x, y))
                     .filter(|&i| i != 3 || has_fb)
                     .or(*hover);
                 if let Some(i) = self.menu_press {
@@ -1778,7 +1937,7 @@ impl Engine {
                 let pressed = self.menu_press.take();
                 let released = self
                     .cursor
-                    .and_then(|(x, y)| memories_hit_test_for(hd_ui, x, y))
+                    .and_then(|(x, y)| memories_hit_test_layout(hd_ui, memories_subdir, x, y))
                     .filter(|&i| i != 3 || has_fb)
                     .or(*hover);
                 if let Some(i) = menu_release_commit(pressed, released) {
@@ -1805,6 +1964,7 @@ impl Engine {
                                 *self.scene.borrow_mut() = Scene::default();
                                 self.return_to_memories_on_end = true;
                                 self.restart_vm(&script);
+        self.layer_videos.clear(&mut *self.audio.borrow_mut());
                                 if self.vm.is_none() {
                                     self.to_memories();
                                 }
@@ -1828,6 +1988,7 @@ impl Engine {
                         *self.scene.borrow_mut() = Scene::default();
                         self.return_to_memories_on_end = true;
                         self.restart_vm(&script);
+        self.layer_videos.clear(&mut *self.audio.borrow_mut());
                     }
                 }
             }
@@ -2055,13 +2216,13 @@ impl Engine {
             (Phase::MusicMenu(m), Action::Cancel) => m.close(),
             (Phase::Config(cfg, _), Action::MouseMove { x, y }) => {
                 self.cursor = Some((x, y));
-                cfg.hover = crate::config::hit_for(hd_ui, x, y)
+                cfg.hover = crate::config::hit_layout(cfg_layout, x, y)
                     .filter(|cmd| matches!(* cmd, 100 | 101));
                 if let (true, Some(cmd)) = (cfg.is_active(), cfg.drag) {
                     config_slider_set(
                         &self.settings,
                         cmd,
-                        crate::config::slider_value_for(hd_ui, cmd, x),
+                        crate::config::slider_value_layout(cfg_layout, cmd, x),
                     );
                 }
             }
@@ -2070,7 +2231,7 @@ impl Engine {
                     return;
                 }
                 let Some((x, y)) = self.cursor else { return };
-                let Some(cmd) = crate::config::hit_for(hd_ui, x, y) else {
+                let Some(cmd) = crate::config::hit_layout(cfg_layout, x, y) else {
                     return;
                 };
                 cfg.hover = matches!(cmd, 100 | 101).then_some(cmd);
@@ -2085,7 +2246,7 @@ impl Engine {
                         config_slider_set(
                             &self.settings,
                             cmd,
-                            crate::config::slider_value_for(hd_ui, cmd, x),
+                            crate::config::slider_value_layout(cfg_layout, cmd, x),
                         );
                     }
                     8 => cfg.screen_mode = 1,
@@ -2106,13 +2267,18 @@ impl Engine {
                             Err(err) => log::warn!("字体切换失败: {err:#}"),
                         }
                     }
-                    _ => config_widget(&self.settings, &self.audio, cmd),
+                    _ => config_widget(
+                        &self.settings,
+                        &self.audio,
+                        cmd,
+                        cfg_layout == crate::config::ConfigLayout::Subdir,
+                    ),
                 }
             }
             (Phase::Config(cfg, _), Action::MouseRelease) => {
                 let hit = self
                     .cursor
-                    .and_then(|(x, y)| crate::config::hit_for(hd_ui, x, y))
+                    .and_then(|(x, y)| crate::config::hit_layout(cfg_layout, x, y))
                     .filter(|cmd| matches!(* cmd, 100 | 101));
                 cfg.hover = hit;
                 if cfg.drag.take().is_some() {
@@ -2452,6 +2618,7 @@ impl Engine {
         self.audio.borrow_mut().set_paused(true);
         #[cfg(target_os = "android")]
         self.movie.borrow_mut().set_paused(true);
+        self.layer_videos.set_paused(true);
         self.focused = false;
         self.menu_press = None;
         if self.pending_exit || self.quit {
@@ -2466,6 +2633,7 @@ impl Engine {
         self.audio.borrow_mut().set_paused(false);
         #[cfg(target_os = "android")]
         self.movie.borrow_mut().set_paused(false);
+        self.layer_videos.set_paused(false);
         self.focused = true;
     }
     fn background_progress_allowed(&self) -> bool {
@@ -2732,6 +2900,7 @@ impl Engine {
             .map(|(_, v)| v.clone())
             .ok_or_else(|| anyhow::anyhow!("存档缺 script_Filename"))?;
         self.restart_vm(&script);
+        self.layer_videos.clear(&mut *self.audio.borrow_mut());
         let (snapshot, pc) = {
             let Some(vm) = &mut self.vm else { unreachable!() };
             vm.restore_save(&file.body);
@@ -2914,6 +3083,7 @@ impl Engine {
         panel_glyphs2: &mut Vec<GlyphQuad>,
         mask_tr: &mut Option<MaskTransitionDraw>,
         effects: &mut Vec<EffectSpriteDraw>,
+        layer_movies: &mut Vec<(String, crate::video::MovieFrame)>,
     ) {
         let scene = self
             .backlog
@@ -2931,7 +3101,7 @@ impl Engine {
             fg_y: scene.fg_y,
         };
         if let Some(prev) = &scene.prev_stage {
-            self.push_stage_layers(prev, 1.0, sprites, false);
+            self.push_stage_layers(prev, 1.0, sprites, layer_movies, false);
             if let Some(tr) = &scene.active_tr {
                 if tr.spec.kind == 1
                     && tr.spec.mask.is_some()
@@ -2947,7 +3117,7 @@ impl Engine {
                         progress: alpha,
                     });
                 } else {
-                    self.push_stage_layers(&cur_stage, alpha, sprites, false);
+                    self.push_stage_layers(&cur_stage, alpha, sprites, layer_movies, false);
                 }
             }
         } else if let Some(prev) = &scene.prev_bg {
@@ -2967,7 +3137,13 @@ impl Engine {
                 }
             }
         } else {
-            self.push_stage_layers(&cur_stage, 1.0, sprites, scene.active_tr.is_none());
+            self.push_stage_layers(
+                &cur_stage,
+                1.0,
+                sprites,
+                layer_movies,
+                scene.active_tr.is_none(),
+            );
         }
         if let Some(effect) = &scene.cross_fade {
             for (image, alpha) in effect.layers() {
@@ -3264,6 +3440,7 @@ impl Engine {
         let mut sprites2: Vec<SpriteDraw> = Vec::new();
         let mut glyphs2: Vec<GlyphQuad> = Vec::new();
         let mut effects: Vec<EffectSpriteDraw> = Vec::new();
+        let mut layer_movies: Vec<(String, crate::video::MovieFrame)> = Vec::new();
         let mut mask_tr: Option<MaskTransitionDraw> = None;
         let under = match &self.phase {
             Phase::SaveLoad(menu) => Some(menu.from_game),
@@ -3280,13 +3457,14 @@ impl Engine {
                     &mut glyphs2,
                     &mut mask_tr,
                     &mut effects,
+                    &mut layer_movies,
                 )
             }
             Some(false) => {
-                let idx = title_bg_index(self.has_progress(), self.has_op_seen());
+                let assets = self.resolve_title_assets();
                 sprites
                     .push(SpriteDraw {
-                        image: format!("topmenu{idx}.png"),
+                        image: assets.base.unwrap_or_else(|| "~host-panel".into()),
                         rect: [0.0, 0.0, self.logical_w, self.logical_h],
                         uv: [0.0, 0.0, 1.0, 1.0],
                         color: [1.0; 4],
@@ -3295,28 +3473,35 @@ impl Engine {
             None => {}
         }
         let hd_ui = self.is_hd_ui();
+        let title_assets = self.resolve_title_assets();
+        let memories_assets = self.resolve_memories_assets();
+        let config_layout = self.resolve_config_layout();
         let (lw, lh) = (self.logical_w, self.logical_h);
         let (gm_dx, gm_dy) = self.game_menu_offset();
         let is_chinese = self.native_vfs.as_ref().is_some_and(|v| v.is_chinese());
-        let has_prog = self.has_progress();
         let mem_unlocked = self.memories_unlocked();
-        let has_op = self.has_op_seen();
         let has_fb = self.has_flashbacks();
         match &mut self.phase {
             Phase::Title { selection, hover } => {
-                let idx = title_bg_index(has_prog, has_op);
-                let base_name = format!("topmenu{idx}.png");
-                let over_name = format!("topmenu{idx}over.png");
                 let alpha = (self.title_fade as f32 / 255.0).clamp(0.0, 1.0);
                 let item = *hover;
-                let names: Vec<&str> = if item.is_some() && self.eden_ui {
-                    vec![base_name.as_str(), over_name.as_str()]
-                } else {
-                    vec![base_name.as_str()]
-                };
-                self.renderer.prefetch(self.resources.as_ref(), &names);
-                let fallback = menu_asset_missing(&*self.resources, &base_name);
-                let base_name = if fallback { "~host-panel".into() } else { base_name };
+                let fallback = title_assets.base.is_none();
+                let mut prefetch_names: Vec<&str> = Vec::new();
+                if let Some(base) = title_assets.base.as_deref() {
+                    prefetch_names.push(base);
+                }
+                if item.is_some() {
+                    if let Some(over) = title_assets.over.as_deref() {
+                        prefetch_names.push(over);
+                    }
+                }
+                if !prefetch_names.is_empty() {
+                    self.renderer.prefetch(self.resources.as_ref(), &prefetch_names);
+                }
+                let base_name = title_assets
+                    .base
+                    .clone()
+                    .unwrap_or_else(|| "~host-panel".into());
                 sprites
                     .push(SpriteDraw {
                         image: base_name,
@@ -3324,12 +3509,19 @@ impl Engine {
                         uv: [0.0, 0.0, 1.0, 1.0],
                         color: [alpha, alpha, alpha, alpha],
                     });
+                let hits = if title_assets.subdir {
+                    TITLE_HIT_SUBDIR
+                } else if hd_ui {
+                    TITLE_HIT_HD
+                } else {
+                    TITLE_HIT
+                };
                 if let Some(i) = item {
-                    let r = if hd_ui { TITLE_HIT_HD[i] } else { TITLE_HIT[i] };
-                    if self.eden_ui && !fallback {
+                    let r = hits[i];
+                    if let Some(over_name) = title_assets.over.as_deref().filter(|_| !fallback && r[2] > r[0]) {
                         sprites
                             .push(SpriteDraw {
-                                image: over_name,
+                                image: over_name.into(),
                                 rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]],
                                 uv: [
                                     r[0] / lw,
@@ -3349,7 +3541,6 @@ impl Engine {
                     }
                 }
                 if fallback {
-                    let hits = if hd_ui { TITLE_HIT_HD } else { TITLE_HIT };
                     let labels = if is_chinese {
                         ["开始游戏", "读取存档", "设置", "鉴赏", "", "退出"]
                     } else {
@@ -3563,14 +3754,32 @@ impl Engine {
                 }
             }
             Phase::Memories { hover } => {
-                let fallback = menu_asset_missing(&*self.resources, "memories.png");
+                let fallback = memories_assets.base.is_none();
                 sprites
                     .push(SpriteDraw {
-                        image: if fallback { "~host-panel".into() } else { "memories.png".into() },
+                        image: memories_assets
+                            .base
+                            .clone()
+                            .unwrap_or_else(|| "~host-panel".into()),
                         rect: [0.0, 0.0, lw, lh],
                         uv: [0.0, 0.0, 1.0, 1.0],
                         color: [1.0; 4],
                     });
+                if let Some(ui_layer) = memories_assets.ui_layer.clone() {
+                    sprites.push(SpriteDraw {
+                        image: ui_layer,
+                        rect: [0.0, 0.0, lw, lh],
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: [1.0; 4],
+                    });
+                }
+                let hits = if memories_assets.subdir {
+                    MEMORIES_HIT_SUBDIR
+                } else if hd_ui {
+                    MEMORIES_HIT_HD
+                } else {
+                    MEMORIES_HIT
+                };
                 if fallback {
                     let labels = if is_chinese {
                         ["CG 鉴赏", "影片鉴赏", "音乐鉴赏", "场景回想", "返回"]
@@ -3579,7 +3788,7 @@ impl Engine {
                     };
                     for (i, label) in labels.into_iter().enumerate() {
                         let enabled = i != 3 || has_fb;
-                        let r = if hd_ui { MEMORIES_HIT_HD[i] } else { MEMORIES_HIT[i] };
+                        let r = hits[i];
                         menu_button(
                             &mut self.atlas,
                             vp,
@@ -3596,11 +3805,11 @@ impl Engine {
                         if i == 3 && !has_fb {
                             continue;
                         }
-                        let r = if hd_ui { MEMORIES_HIT_HD[i] } else { MEMORIES_HIT[i] };
-                        if self.eden_ui {
+                        let r = hits[i];
+                        if let Some(over_img) = memories_assets.over.as_deref() {
                             sprites
                                 .push(SpriteDraw {
-                                    image: "memoriesOver.png".into(),
+                                    image: over_img.into(),
                                     rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]],
                                     uv: [
                                         r[0] / lw,
@@ -3954,7 +4163,7 @@ impl Engine {
                     }
                 }
             }
-            Phase::Config(cfg, _) if menu_asset_missing(&*self.resources, "configBase.png") => {
+            Phase::Config(cfg, _) if config_layout.is_none() => {
                 let a = cfg.alpha();
                 sprites2.push(menu_rect([0.0, 0.0, lw, lh], "~host-panel", a));
                 let settings = self.settings.borrow();
@@ -4001,6 +4210,150 @@ impl Engine {
                         sprites2.push(menu_rect([x0, y1 - 4.0, edge, y1], "~select-hover", a));
                     }
                 }
+            }
+            Phase::Config(cfg, _) if config_layout == Some(crate::config::ConfigLayout::Subdir) => {
+                let a = cfg.alpha();
+                let ac = [a; 4];
+                sprites2.push(SpriteDraw {
+                    image: "config/configBase.png".into(),
+                    rect: [0.0, 0.0, lw, lh],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: ac,
+                });
+                if let Some((img_name, x, y, dw, dh)) = match cfg.hover {
+                    Some(100) => Some(("config/buttonOK.png", 555.0, 350.0, 159.0, 131.0)),
+                    Some(101) => Some(("config/buttonCancel.png", 555.0, 495.0, 159.0, 57.0)),
+                    _ => None,
+                } {
+                    let (bw, bh) = self
+                        .resources
+                        .request_image(img_name)
+                        .ready()
+                        .map(|i| i.logical_size())
+                        .unwrap_or((dw, dh));
+                    sprites2.push(SpriteDraw {
+                        image: img_name.into(),
+                        rect: [x, y, bw, bh],
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: ac,
+                    });
+                }
+                let s = self.settings.borrow();
+                let vals = [
+                    s.message_speed_tbr,
+                    s.message_speed_read,
+                    s.message_speed_autoplay,
+                    s.volume_bgm,
+                    s.volume_voice,
+                    s.volume_se,
+                ];
+                let (kw, kh) = self
+                    .resources
+                    .request_image("config/knob.png")
+                    .ready()
+                    .map(|i| i.logical_size())
+                    .unwrap_or((25.0, 24.0));
+                for (i, &(_cmd, _hit_x0, base_x, y)) in crate::config::SLIDERS_SUBDIR.iter().enumerate() {
+                    let v = vals[i].clamp(0, 100);
+                    let x = base_x + (201.0 * v as f32 / 100.0);
+                    sprites2.push(SpriteDraw {
+                        image: "config/knob.png".into(),
+                        rect: [x, y, kw, kh],
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: ac,
+                    });
+                }
+                let (mw, mh) = self
+                    .resources
+                    .request_image("config/muteFocus.png")
+                    .ready()
+                    .map(|i| i.logical_size())
+                    .unwrap_or((40.0, 38.0));
+                for (i, &(x, y)) in crate::config::MUTE_CHECKS_SUBDIR.iter().enumerate() {
+                    if [s.mute_bgm, s.mute_voice, s.mute_se][i] {
+                        sprites2.push(SpriteDraw {
+                            image: "config/muteFocus.png".into(),
+                            rect: [x, y, mw, mh],
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            color: ac,
+                        });
+                    }
+                }
+                let (cw, ch) = self
+                    .resources
+                    .request_image("config/checkbox.png")
+                    .ready()
+                    .map(|i| i.logical_size())
+                    .unwrap_or((9.0, 13.0));
+                let mut draw_check = |cx: f32, cy: f32| {
+                    sprites2.push(SpriteDraw {
+                        image: "config/checkbox.png".into(),
+                        rect: [cx - cw * 0.5, cy - ch * 0.5, cw, ch],
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: ac,
+                    });
+                };
+                for (i, &(cx, cy)) in crate::config::VOICE_CHECKS_SUBDIR.iter().enumerate() {
+                    if s.voice_chars[i] {
+                        draw_check(cx, cy);
+                    }
+                }
+                for &(cmd, cx, cy) in crate::config::CHECKS_SUBDIR.iter() {
+                    if crate::config::check_state(&s, cmd) {
+                        draw_check(cx, cy);
+                    }
+                }
+                if cfg.screen_mode == 0 {
+                    draw_check(274.0, 520.0);
+                } else {
+                    draw_check(390.0, 520.0);
+                }
+                drop(s);
+                let face_box = TextBox {
+                    ox: 0.0,
+                    oy: 0.0,
+                    rect: [258.0, 250.0, 474.0, 282.0],
+                };
+                let sample_box = TextBox {
+                    ox: 0.0,
+                    oy: 0.0,
+                    rect: [258.0, 284.0, 474.0, 340.0],
+                };
+                let sample_text = if is_chinese {
+                    "字体预览\\n　简体中文示例"
+                } else {
+                    "フォント表示\\n　サンプル表示"
+                };
+                glyphs2.extend(
+                    layout_ex(
+                        &mut self.atlas,
+                        vp,
+                        &cfg.font_name,
+                        &face_box,
+                        18.0,
+                        8.0,
+                        [1.0, 1.0, 1.0, a],
+                        false,
+                        0,
+                        None,
+                    )
+                    .quads,
+                );
+                glyphs2.extend(
+                    layout_ex(
+                        &mut self.atlas,
+                        vp,
+                        sample_text,
+                        &sample_box,
+                        18.0,
+                        0.0,
+                        [1.0, 1.0, 1.0, a],
+                        false,
+                        0,
+                        None,
+                    )
+                    .quads,
+                );
             }
             Phase::Config(cfg, _) => {
                 let a = cfg.alpha();
@@ -4181,6 +4534,7 @@ impl Engine {
                     &mut glyphs2,
                     &mut mask_tr,
                     &mut effects,
+                    &mut layer_movies,
                 );
                 if self.scene.borrow().movie.is_some() {
                     self.push_movie_subtitles(vp, &mut sprites2, &mut glyphs2);
@@ -4253,6 +4607,7 @@ impl Engine {
                 glyphs2,
                 effects,
                 movie: self.movie.borrow().current_frame(),
+                layer_movies,
             },
             mask_tr,
         )
@@ -4398,6 +4753,7 @@ impl Engine {
         stage: &crate::scene::StageLayers,
         alpha: f32,
         sprites: &mut Vec<SpriteDraw>,
+        layer_movies: &mut Vec<(String, crate::video::MovieFrame)>,
         draw_cg_anim: bool,
     ) {
         let (lw, lh) = (self.logical_w, self.logical_h);
@@ -4413,10 +4769,52 @@ impl Engine {
             if !stand.visible || stand.alpha == 0 {
                 continue;
             }
+            let sa = alpha * (stand.alpha as f32 / 255.0);
+            if let Some(movie_file) = stand.movie.as_deref() {
+                if let Some(frame) = self.layer_videos.frame(movie_file) {
+                    let key = crate::layer_video::layer_movie_key(movie_file);
+                    let (w, h, offsets) = if !stand.resource.is_empty() {
+                        self.resources
+                            .request_image(&stand.resource)
+                            .ready()
+                            .map(|img| (img.logical_w, img.logical_h, img.offsets))
+                            .unwrap_or((frame.width as f32, frame.height as f32, [0; 4]))
+                    } else {
+                        (frame.width as f32, frame.height as f32, [0; 4])
+                    };
+                    let [ol, or, _ot, ob] = offsets;
+                    let rect = if ol == 0
+                        && or == 0
+                        && ob == 0
+                        && stand.x == 0
+                        && stand.y_off == 0
+                        && w >= lw
+                    {
+                        [0.0, 0.0, lw, lh]
+                    } else {
+                        let full_w = ol as f32 + w + or as f32;
+                        let draw_x = stand.x as f32 - full_w * 0.5 + ol as f32;
+                        let draw_y = lh + stand.y_off as f32 - ob as f32 - h;
+                        [draw_x, draw_y, w, h]
+                    };
+                    if !layer_movies.iter().any(|(k, _)| k == &key) {
+                        layer_movies.push((key.clone(), frame));
+                    }
+                    sprites.push(SpriteDraw {
+                        image: crate::layer_video::layer_movie_sprite_name(&key),
+                        rect,
+                        uv: [0.0, 0.0, 1.0, 1.0],
+                        color: [sa; 4],
+                    });
+                    continue;
+                }
+            }
+            if stand.resource.is_empty() {
+                continue;
+            }
             let Some(img) = self.resources.request_image(&stand.resource).ready() else {
                 continue;
             };
-            let sa = alpha * (stand.alpha as f32 / 255.0);
             let [ol, or, _ot, ob] = img.offsets;
             if ol == 0 && or == 0 && ob == 0 && stand.x == 0 && stand.y_off == 0 && img.logical_w >= lw {
                 let (tw, th) = img.logical_size();
@@ -4815,6 +5213,7 @@ fn config_widget(
     settings: &Rc<RefCell<Settings>>,
     audio: &Rc<RefCell<dyn AudioBackend>>,
     cmd: u8,
+    subdir_config: bool,
 ) {
     let mut s = settings.borrow_mut();
     match cmd {
@@ -4831,10 +5230,13 @@ fn config_widget(
         21 => s.mute_voice = !s.mute_voice,
         22 => s.mute_se = !s.mute_se,
         23..=25 => {
-            let (name, vol, channel) = match cmd {
-                23 => ("BGMtest.wav", s.volume_bgm, AuxChannel::TestBgm),
-                24 => ("VOICEtest.wav", s.volume_voice, AuxChannel::TestVoice),
-                _ => ("SEtest.wav", s.volume_se, AuxChannel::TestSe),
+            let (name, vol, channel) = match (cmd, subdir_config) {
+                (23, true) => ("config/testBGM.wav", s.volume_bgm, AuxChannel::TestBgm),
+                (24, true) => ("config/testVOICE.wav", s.volume_voice, AuxChannel::TestVoice),
+                (_, true) => ("config/testSE.wav", s.volume_se, AuxChannel::TestSe),
+                (23, false) => ("BGMtest.wav", s.volume_bgm, AuxChannel::TestBgm),
+                (24, false) => ("VOICEtest.wav", s.volume_voice, AuxChannel::TestVoice),
+                (_, false) => ("SEtest.wav", s.volume_se, AuxChannel::TestSe),
             };
             drop(s);
             audio.borrow_mut().play_aux(name, vol, channel);
@@ -4994,14 +5396,26 @@ fn select_choice_rect(logical_w: f32, logical_h: f32, count: usize, index: usize
 fn select_hit_test(logical_w: f32, logical_h: f32, count: usize, x: f32, y: f32) -> Option<usize> {
     (0..count).find(|&i| in_rect(x, y, select_choice_rect(logical_w, logical_h, count, i)))
 }
-fn title_hit_test_for(hd: bool, x: f32, y: f32) -> Option<usize> {
-    let table = if hd { &TITLE_HIT_HD } else { &TITLE_HIT };
+fn title_hit_test_layout(hd: bool, subdir: bool, x: f32, y: f32) -> Option<usize> {
+    let table = if subdir {
+        &TITLE_HIT_SUBDIR
+    } else if hd {
+        &TITLE_HIT_HD
+    } else {
+        &TITLE_HIT
+    };
     table
         .iter()
         .position(|r| r[2] > r[0] && x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
 }
-fn memories_hit_test_for(hd: bool, x: f32, y: f32) -> Option<usize> {
-    let table = if hd { &MEMORIES_HIT_HD } else { &MEMORIES_HIT };
+fn memories_hit_test_layout(hd: bool, subdir: bool, x: f32, y: f32) -> Option<usize> {
+    let table = if subdir {
+        &MEMORIES_HIT_SUBDIR
+    } else if hd {
+        &MEMORIES_HIT_HD
+    } else {
+        &MEMORIES_HIT
+    };
     table
         .iter()
         .position(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])

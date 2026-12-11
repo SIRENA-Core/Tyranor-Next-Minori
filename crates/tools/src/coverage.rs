@@ -290,9 +290,9 @@ fn classify_node(kind: &NodeKind) -> Option<(String, SupportStatus, String, Opti
             }
             CharCmd::Movie { .. } => Some((
                 "char".into(),
-                SupportStatus::Partial,
-                "movie(static-fallback)".into(),
-                Some("movie(static-fallback)".into()),
+                SupportStatus::Implemented,
+                "movie(2)".into(),
+                None,
             )),
             CharCmd::Other { subcmd, args } => {
                 let arg_types: Vec<&str> = args.iter().map(classify_arg).collect();

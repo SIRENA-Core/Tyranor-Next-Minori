@@ -3,7 +3,10 @@
 use crate::{
     audio::{AudioBackend, MovieAudioStream},
     vfs::MovieSource,
-    video::{MovieColorMatrix, MovieFrame, MoviePixels, MovieStatus, MovieTarget, VideoBackend},
+    video::{
+        MovieColorMatrix, MovieFrame, MoviePixels, MovieStatus, MovieTarget, VideoBackend,
+        VideoPlayOptions,
+    },
 };
 use eden_formats::PazArchive;
 use libloading::Library;
@@ -259,16 +262,32 @@ struct Session {
     player: P,
     ctx: Box<Context>,
     started: bool,
+    options: VideoPlayOptions,
     _lib: Library,
 }
 impl Session {
-    unsafe fn new(source: MovieSource, target: MovieTarget) -> Result<Self, String> {
+    unsafe fn new(
+        source: MovieSource,
+        target: MovieTarget,
+        options: VideoPlayOptions,
+    ) -> Result<Self, String> {
         let lib = Library::new("libvlc.so").map_err(|e| e.to_string())?;
         let api = Api::load(&lib)?;
-        let args = [
+        let mut args = vec![
             CString::new("--no-video-title-show").unwrap(),
-            CString::new("--avcodec-threads=2").unwrap(),
+            CString::new(if options.muted {
+                "--avcodec-threads=1"
+            } else {
+                "--avcodec-threads=2"
+            })
+            .unwrap(),
         ];
+        if options.muted {
+            args.push(CString::new("--no-audio").unwrap());
+        }
+        if options.looping {
+            args.push(CString::new("--input-repeat=65535").unwrap());
+        }
         let pointers: Vec<_> = args.iter().map(|s| s.as_ptr()).collect();
         let instance = (api.new)(pointers.len() as i32, pointers.as_ptr());
         if instance.is_null() {
@@ -298,22 +317,25 @@ impl Session {
         }
         (api.video)(player, lock, None, Some(display), opaque);
         (api.format)(player, setup, None);
-        (api.audio)(
-            player,
-            audio_play,
-            None,
-            None,
-            None,
-            Some(audio_drain),
-            opaque,
-        );
-        (api.audio_format)(player, b"S16N\0".as_ptr().cast(), 44100, 2);
+        if !options.muted {
+            (api.audio)(
+                player,
+                audio_play,
+                None,
+                None,
+                None,
+                Some(audio_drain),
+                opaque,
+            );
+            (api.audio_format)(player, b"S16N\0".as_ptr().cast(), 44100, 2);
+        }
         let session = Self {
             api,
             instance,
             player,
             ctx,
             started: false,
+            options,
             _lib: lib,
         };
         if (session.api.play)(player) < 0 {
@@ -335,6 +357,7 @@ impl Drop for Session {
 }
 pub struct AndroidVideoBackend {
     session: Option<Session>,
+    muted: bool,
     failed: bool,
     error: Option<String>,
 }
@@ -342,6 +365,7 @@ impl AndroidVideoBackend {
     pub fn new() -> Self {
         Self {
             session: None,
+            muted: false,
             failed: false,
             error: None,
         }
@@ -349,8 +373,18 @@ impl AndroidVideoBackend {
 }
 impl VideoBackend for AndroidVideoBackend {
     fn play(&mut self, source: MovieSource, target: MovieTarget, audio: &mut dyn AudioBackend) {
+        self.play_with_options(source, target, audio, VideoPlayOptions::default());
+    }
+    fn play_with_options(
+        &mut self,
+        source: MovieSource,
+        target: MovieTarget,
+        audio: &mut dyn AudioBackend,
+        options: VideoPlayOptions,
+    ) {
         self.cleanup(audio);
-        match unsafe { Session::new(source, target) } {
+        self.muted = options.muted;
+        match unsafe { Session::new(source, target, options) } {
             Ok(session) => self.session = Some(session),
             Err(e) => {
                 log::error!("视频解码失败：{e}");
@@ -367,18 +401,30 @@ impl VideoBackend for AndroidVideoBackend {
             return MovieStatus::Idle;
         };
         if !s.started {
-            if !audio.start_movie_audio(s.ctx.audio.clone(), volume) {
+            if !s.options.muted {
+                if !audio.start_movie_audio(s.ctx.audio.clone(), volume) {
+                    s.ctx.audio.discard();
+                }
+            } else {
                 s.ctx.audio.discard();
             }
             s.started = true;
         }
         match unsafe { (s.api.state)(s.player) } {
             6 => {
-                s.ctx.audio.finish();
-                if s.ctx.audio.is_drained() {
-                    MovieStatus::Finished
-                } else {
+                if s.options.looping {
+                    unsafe {
+                        (s.api.stop)(s.player);
+                        let _ = (s.api.play)(s.player);
+                    }
                     MovieStatus::Playing
+                } else {
+                    s.ctx.audio.finish();
+                    if s.options.muted || s.ctx.audio.is_drained() {
+                        MovieStatus::Finished
+                    } else {
+                        MovieStatus::Playing
+                    }
                 }
             }
             7 => {
@@ -403,7 +449,10 @@ impl VideoBackend for AndroidVideoBackend {
     }
     fn cleanup(&mut self, audio: &mut dyn AudioBackend) {
         self.session = None;
-        audio.stop_movie_audio();
+        if !self.muted {
+            audio.stop_movie_audio();
+        }
+        self.muted = false;
         self.failed = false;
     }
     fn set_paused(&mut self, paused: bool) {

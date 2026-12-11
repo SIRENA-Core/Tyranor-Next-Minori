@@ -147,7 +147,7 @@ impl PazIndex {
                 .iter()
                 .position(|byte| *byte == 0)
                 .ok_or(PazError::BadIndex)?;
-            let name = crate::encoding::cp932_to_string(&remaining[..nul]);
+            let name = crate::encoding::cp932_or_gbk_to_string(&remaining[..nul]);
             cursor = cursor.checked_add(nul + 1).ok_or(PazError::BadIndex)?;
             let end = cursor.checked_add(24).ok_or(PazError::BadIndex)?;
             let metadata = index.get(cursor..end).ok_or(PazError::BadIndex)?;
@@ -931,9 +931,9 @@ fn decode_resource_for(set: PazKeySet, name: &str, size: u32, kind: crate::resou
     let scheme = &crate::paz_schemes::SCHEMES[i];
     let password = scheme.passwords[match kind { crate::resource::ResourceKind::Script => 0, crate::resource::ResourceKind::Image => 1, crate::resource::ResourceKind::Audio => 2 }];
     if password.is_empty() { return; }
-    let key = format!("{} {:08X} {}", name.to_ascii_lowercase(), size, password);
-    let skip = if scheme.version >= 2 { (crc32(key.as_bytes()) >> 12) as usize & 255 } else { 0 };
-    crate::resource::rc4_xor_skip(key.as_bytes(), skip, data);
+    let key = crate::resource::key_bytes(name, size, password);
+    let skip = if scheme.version >= 2 { (crc32(&key) >> 12) as usize & 255 } else { 0 };
+    crate::resource::rc4_xor_skip(&key, skip, data);
 }
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;

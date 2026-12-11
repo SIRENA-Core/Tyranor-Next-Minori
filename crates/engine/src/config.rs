@@ -139,11 +139,98 @@ pub const CHECKS_HD: &[(u8, f32, f32)] = &[
     (15, 318.0, 490.0),
     (16, 318.0, 586.0),
 ];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigLayout {
+    Standard,
+    Hd,
+    Subdir,
+}
+/// Layout for subdirectory-packaged `config/configBase.png` (1280x720 three-column UI).
+pub const WIDGETS_SUBDIR: &[(f32, f32, f32, f32, u8)] = &[
+    // Left column: MESSAGE SPEED sliders (track x=252..478)
+    (246.0, 108.0, 484.0, 140.0, 1),
+    (246.0, 145.0, 484.0, 177.0, 2),
+    (246.0, 182.0, 484.0, 214.0, 3),
+    // Left column: FONT up / down buttons
+    (210.0, 244.0, 246.0, 278.0, 4),
+    (210.0, 310.0, 246.0, 344.0, 5),
+    // Left column: PLAY MODE (auto / skip)
+    (256.0, 376.0, 366.0, 412.0, 6),
+    (368.0, 376.0, 478.0, 412.0, 7),
+    // Left column: BROWSING SIZE (1280:720 window=9 / FULL=8)
+    (256.0, 502.0, 368.0, 540.0, 9),
+    (372.0, 502.0, 478.0, 540.0, 8),
+    // Left column: VISUAL EFFECT
+    (256.0, 608.0, 478.0, 638.0, 11),
+    (256.0, 640.0, 478.0, 670.0, 12),
+    (256.0, 672.0, 478.0, 704.0, 13),
+    // Center column: OK / CANCEL
+    (555.0, 350.0, 714.0, 481.0, 100),
+    (555.0, 495.0, 714.0, 552.0, 101),
+    // Right column: VOLUME sliders (track x=1001..1227)
+    (995.0, 108.0, 1233.0, 140.0, 17),
+    (995.0, 145.0, 1233.0, 177.0, 18),
+    (995.0, 182.0, 1233.0, 214.0, 19),
+    // Right column: MUTE (BGM / VOICE / SE label area) & TEST buttons
+    (806.0, 108.0, 906.0, 140.0, 20),
+    (806.0, 145.0, 906.0, 177.0, 21),
+    (806.0, 182.0, 906.0, 214.0, 22),
+    (908.0, 108.0, 976.0, 140.0, 23),
+    (908.0, 145.0, 976.0, 177.0, 24),
+    (908.0, 182.0, 976.0, 214.0, 25),
+    // Right column: VOICE character toggles (7 entries)
+    (922.0, 270.0, 1078.0, 300.0, 26),
+    (922.0, 302.0, 1078.0, 332.0, 27),
+    (922.0, 334.0, 1078.0, 364.0, 28),
+    (922.0, 366.0, 1078.0, 398.0, 29),
+    (1080.0, 270.0, 1234.0, 300.0, 30),
+    (1080.0, 302.0, 1234.0, 332.0, 31),
+    (1080.0, 334.0, 1234.0, 364.0, 32),
+    // Right column: BACK LOG & OTHER OPTIONS
+    (922.0, 450.0, 1220.0, 486.0, 14),
+    (922.0, 600.0, 1220.0, 646.0, 15),
+    (922.0, 650.0, 1220.0, 696.0, 16),
+];
+pub const SLIDERS_SUBDIR: &[(u8, f32, f32, f32)] = &[
+    (1, 252.0, 252.0, 111.0),
+    (2, 252.0, 252.0, 148.0),
+    (3, 252.0, 252.0, 185.0),
+    (17, 1001.0, 1001.0, 111.0),
+    (18, 1001.0, 1001.0, 148.0),
+    (19, 1001.0, 1001.0, 185.0),
+];
+pub const MUTE_CHECKS_SUBDIR: [(f32, f32); 3] = [(796.0, 104.0), (796.0, 141.0), (796.0, 178.0)];
+pub const VOICE_CHECKS_SUBDIR: [(f32, f32); 7] = [
+    (938.0, 284.0),
+    (938.0, 317.0),
+    (938.0, 349.0),
+    (938.0, 382.0),
+    (1096.0, 284.0),
+    (1096.0, 317.0),
+    (1096.0, 350.0),
+];
+pub const CHECKS_SUBDIR: &[(u8, f32, f32)] = &[
+    (6, 274.0, 393.0),
+    (7, 384.0, 393.0),
+    (11, 274.0, 622.0),
+    (12, 274.0, 654.0),
+    (13, 274.0, 688.0),
+    (14, 938.0, 467.0),
+    (15, 938.0, 618.0),
+    (16, 938.0, 668.0),
+];
 pub fn hit(x: f32, y: f32) -> Option<u8> {
     hit_for(false, x, y)
 }
 pub fn hit_for(hd: bool, x: f32, y: f32) -> Option<u8> {
-    let list = if hd { WIDGETS_HD } else { WIDGETS };
+    hit_layout(if hd { ConfigLayout::Hd } else { ConfigLayout::Standard }, x, y)
+}
+pub fn hit_layout(layout: ConfigLayout, x: f32, y: f32) -> Option<u8> {
+    let list = match layout {
+        ConfigLayout::Standard => WIDGETS,
+        ConfigLayout::Hd => WIDGETS_HD,
+        ConfigLayout::Subdir => WIDGETS_SUBDIR,
+    };
     list.iter()
         .find(|&&(x0, y0, x1, y1, _)| x >= x0 && x < x1 && y >= y0 && y < y1)
         .map(|&(_, _, _, _, cmd)| cmd)
@@ -152,11 +239,17 @@ pub fn slider_value(cmd: u8, x: f32) -> i64 {
     slider_value_for(false, cmd, x)
 }
 pub fn slider_value_for(hd: bool, cmd: u8, x: f32) -> i64 {
-    let list = if hd { SLIDERS_HD } else { SLIDERS };
+    slider_value_layout(if hd { ConfigLayout::Hd } else { ConfigLayout::Standard }, cmd, x)
+}
+pub fn slider_value_layout(layout: ConfigLayout, cmd: u8, x: f32) -> i64 {
+    let (list, pad, span) = match layout {
+        ConfigLayout::Standard => (SLIDERS, 11.0, 200.0),
+        ConfigLayout::Hd => (SLIDERS_HD, 0.0, 200.0),
+        ConfigLayout::Subdir => (SLIDERS_SUBDIR, 12.0, 201.0),
+    };
     let x0 = list.iter().find(|s| s.0 == cmd).map(|s| s.1).unwrap_or(0.0);
-    let pad = if hd { 0.0 } else { 11.0 };
-    let v = (x - x0 - pad).clamp(0.0, 200.0) as i64;
-    v * 100 / 200
+    let v = (x - x0 - pad).clamp(0.0, span);
+    (v * 100.0 / span).round() as i64
 }
 pub struct ConfigState {
     fade_in: u32,
@@ -206,6 +299,25 @@ impl ConfigState {
     pub fn alpha(&self) -> f32 {
         let a = self.fade_in.saturating_sub(self.fade_out).min(255);
         a as f32 / 255.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subdir_config_hits_core_widgets_and_maps_sliders() {
+        assert_eq!(hit_layout(ConfigLayout::Subdir, 300.0, 120.0), Some(1));
+        assert_eq!(hit_layout(ConfigLayout::Subdir, 1100.0, 120.0), Some(17));
+        assert_eq!(hit_layout(ConfigLayout::Subdir, 630.0, 410.0), Some(100));
+        assert_eq!(hit_layout(ConfigLayout::Subdir, 630.0, 520.0), Some(101));
+        assert_eq!(hit_layout(ConfigLayout::Subdir, 274.0, 393.0), Some(6));
+        assert_eq!(hit_layout(ConfigLayout::Subdir, 390.0, 520.0), Some(8));
+        assert_eq!(slider_value_layout(ConfigLayout::Subdir, 1, 252.0), 0);
+        assert_eq!(slider_value_layout(ConfigLayout::Subdir, 1, 478.0), 100);
+        assert_eq!(slider_value_layout(ConfigLayout::Subdir, 17, 1001.0), 0);
+        assert_eq!(slider_value_layout(ConfigLayout::Subdir, 17, 1227.0), 100);
     }
 }
 
