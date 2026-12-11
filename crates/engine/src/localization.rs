@@ -161,6 +161,52 @@ impl SpeakerPatch {
     }
 }
 
+const PANEL_HIDE: &str = ".panel 0";
+
+fn attached_panel_hide(node: &mut eden_formats::Node) -> Option<(&mut String, u32)> {
+    use eden_formats::{script::BodyToken, NodeKind};
+    let NodeKind::Message(message) = &mut node.kind else { return None };
+    let BodyToken::Text(text) = message.body.last_mut()? else { return None };
+    text.ends_with(PANEL_HIDE).then_some((text, message.no))
+}
+
+/// A translated line can lose the newline before a native command. Restore
+/// the split only when the unmodified script confirms the command at that
+/// same message and the localized script lacks the separate command.
+pub(crate) fn restore_panel_lines(ir: &mut eden_formats::ScriptIr, original: impl FnOnce() -> Option<eden_formats::ScriptIr>) {
+    use eden_formats::{Node, NodeKind};
+    if !ir.nodes.iter_mut().any(|node| attached_panel_hide(node).is_some()) {
+        return;
+    }
+    let Some(original) = original() else { return };
+    let is_hide = |node: &Node| matches!(&node.kind, NodeKind::Panel(panel) if panel.args.as_slice() == [eden_formats::script::Arg::Int(0)]);
+    let mut original_hides = std::collections::HashSet::new();
+    for pair in original.nodes.windows(2) {
+        if let NodeKind::Message(message) = &pair[0].kind {
+            if is_hide(&pair[1]) {
+                original_hides.insert(message.no);
+            }
+        }
+    }
+    let mut nodes = std::mem::take(&mut ir.nodes).into_iter().peekable();
+    while let Some(mut node) = nodes.next() {
+        let mut restored = false;
+        if let Some((text, no)) = attached_panel_hide(&mut node) {
+            if original_hides.contains(&no) && !nodes.peek().is_some_and(is_hide) {
+                text.truncate(text.len() - PANEL_HIDE.len());
+                restored = true;
+            }
+        }
+        node.line = ir.nodes.len() as u32 + 1;
+        ir.nodes.push(node);
+        if restored {
+            let line = ir.nodes.len() as u32 + 1;
+            use eden_formats::script::{Arg, Panel};
+            ir.nodes.push(Node { line, kind: NodeKind::Panel(Panel { args: vec![Arg::Int(0)] }) });
+        }
+    }
+}
+
 /// Raw BI_RGB localization bitmaps retain their reserved alpha. A zero bfSize
 /// identifies a bytewise XOR delta against the original PAZ texture.
 /// Reference: ShinkiEMU common/molebox.luau and common/perseus.luau (MIT).
@@ -206,6 +252,21 @@ mod tests {
         b[..2].copy_from_slice(b"BM");
         for (at, value) in [(2, size), (10, 54), (14, 40), (18, 1), (22, 1)] { b[at..at+4].copy_from_slice(&value.to_le_bytes()); }
         b[26] = 1; b[28] = 32; b[54..].copy_from_slice(&[3, 2, 1, 0]); b
+    }
+    #[test]
+    fn attached_panel_hide_requires_the_native_command() {
+        use eden_formats::{NodeKind, ScriptIr};
+        let mut translated = ScriptIr::parse(
+            ".message 1   Simplified text.panel 0\n.message 2   Literal text.panel 0\n.end",
+        );
+        restore_panel_lines(&mut translated, || Some(ScriptIr::parse(
+            ".message 1   Original text\n.panel 0\n.message 2   Literal text\n.end",
+        )));
+        let NodeKind::Message(first) = &translated.nodes[0].kind else { panic!("message missing") };
+        let NodeKind::Message(second) = &translated.nodes[2].kind else { panic!("message missing") };
+        assert_eq!(first.body_text(), "Simplified text");
+        assert!(matches!(&translated.nodes[1].kind, NodeKind::Panel(_)));
+        assert_eq!(second.body_text(), "Literal text.panel 0");
     }
     #[test]
     fn full_and_xor_keep_reserved_alpha() {

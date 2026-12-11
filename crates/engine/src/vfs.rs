@@ -600,6 +600,13 @@ impl Vfs {
             self.read_entry("scr", &key)
                 .map(|bytes| if self.translations.get("scr").is_some_and(|archive| archive.find(&key).is_some()) {
                     let mut ir = ScriptIr::parse_chinese_bytes(&bytes);
+                    crate::localization::restore_panel_lines(&mut ir, || {
+                        let archive = self.archive("scr")?;
+                        let entry = archive.find(&key)?;
+                        let mut original = archive.read(&entry.name).ok()?;
+                        archive.decode_resource(&entry.name, entry.size, ResourceKind::Script, &mut original);
+                        Some(ScriptIr::parse_bytes(&original))
+                    });
                     if let Some(speakers) = &self.speaker_patch {
                         speakers.apply(&mut ir);
                     }
