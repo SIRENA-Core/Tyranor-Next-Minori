@@ -139,15 +139,52 @@ pub fn layout_ex(
     first_line: usize,
     reveal: Option<usize>,
 ) -> TextOut {
+    layout_inner(atlas, vp, text, box_, size, ruby_size, color, shadow, first_line, reveal, true)
+}
+/// 姓名框：只排一行，不按框宽自动折行。
+/// 窄的姓名框（字幕条、竖排模式）按正文的折行余量只放得下两个字，
+/// 三个字的名字（含全角空格对齐的“優　子”）会被拆成两行。
+#[allow(clippy::too_many_arguments)]
+pub fn layout_name(
+    atlas: &mut GlyphAtlas,
+    vp: &Viewport,
+    text: &str,
+    box_: &TextBox,
+    size: f32,
+    ruby_size: f32,
+    color: [f32; 4],
+    shadow: bool,
+) -> TextOut {
+    layout_inner(atlas, vp, text, box_, size, ruby_size, color, shadow, 0, None, false)
+}
+/// 不折行时右边界取无穷远，整段排在一行。
+fn line_breaker(box_: &TextBox, size: f32, shadow: bool, wrap: bool) -> LineBreaker {
+    let [left, _, right, _] = box_.rect;
+    LineBreaker::new(left, if wrap { right } else { f32::INFINITY }, size, shadow, true)
+}
+#[allow(clippy::too_many_arguments)]
+fn layout_inner(
+    atlas: &mut GlyphAtlas,
+    vp: &Viewport,
+    text: &str,
+    box_: &TextBox,
+    size: f32,
+    ruby_size: f32,
+    color: [f32; 4],
+    shadow: bool,
+    first_line: usize,
+    reveal: Option<usize>,
+    wrap: bool,
+) -> TextOut {
     let segments = body_tokens(text);
-    let [left, top, right, _bottom] = box_.rect;
+    let [_, top, right, _bottom] = box_.rect;
     let mut width_map = std::collections::HashMap::new();
     for t in segments.iter().flatten() {
         width_map
             .entry(t.c)
             .or_insert_with(|| atlas.advance_logical(t.c, size, vp.scale));
     }
-    let mut breaker = LineBreaker::new(left, right, size, shadow, true);
+    let mut breaker = line_breaker(box_, size, shadow, wrap);
     for (si, seg) in segments.iter().enumerate() {
         if si > 0 {
             breaker.push_break();
@@ -317,3 +354,27 @@ pub fn speaker_display(speaker: &str) -> Option<String> {
     speaker_display_for_panel(speaker, 1)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::classic_message_boxes;
+
+    fn line_count(box_: &TextBox, text: &str, wrap: bool) -> usize {
+        let size = 22.0;
+        let mut breaker = line_breaker(box_, size, true, wrap);
+        for c in text.chars() {
+            breaker.push_char(c, size);
+        }
+        breaker.finish().len()
+    }
+
+    #[test]
+    fn three_cell_names_stay_on_one_line_in_narrow_name_boxes() {
+        // 800x600 字幕条（panel 3）的姓名框只有 78 像素宽。
+        let (_, name_box) = classic_message_boxes(3, 75.0);
+        let name_box = name_box.expect("panel 3 有姓名框");
+        assert_eq!(line_count(&name_box, "優\u{3000}子", true), 2, "正文折行规则下会被拆开");
+        assert_eq!(line_count(&name_box, "優\u{3000}子", false), 1);
+        assert_eq!(line_count(&name_box, "\u{3000}夕\u{3000}", false), 1);
+    }
+}

@@ -6,6 +6,7 @@ pub mod encoding;
 pub mod paz;
 pub mod paz_keys;
 mod paz_schemes;
+pub mod paz_wrap;
 pub mod resource;
 pub mod save;
 pub mod script;

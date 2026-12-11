@@ -8,7 +8,14 @@ use std::sync::Mutex;
 pub const PAZ_HEADER_LEN: usize = 36;
 pub const PAZ_V0_HEADER_LEN: usize = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PazKeySet { Primary, Alternate, Known(usize) }
+pub enum PazKeySet {
+    Primary,
+    Alternate,
+    Known(usize),
+    /// v1 layout with nothing encrypted: header XOR 0, plain index, raw entry data.
+    /// Third-party patches repack archives this way (optionally inside a [`crate::paz_wrap`] layer).
+    Plain,
+}
 fn scheme_version(set: PazKeySet) -> u8 {
     match set {
         PazKeySet::Known(i) => crate::paz_schemes::SCHEMES[i].version,
@@ -122,8 +129,9 @@ impl PazIndex {
         let mut index = encrypted_index.to_vec();
         apply_file_xor(&mut index, header.xor_key);
         if slot >= ARCHIVE_ORDER.len() { return Err(PazError::BadIndex); }
-        Blowfish::new(&archive_key(key_set, slot, false))
-            .decrypt(&mut index);
+        if key_set != PazKeySet::Plain {
+            Blowfish::new(&archive_key(key_set, slot, false)).decrypt(&mut index);
+        }
         let count = u32::from_le_bytes(index[..4].try_into().unwrap()) as usize;
         let mut cursor = 4usize;
         let rc4_material = if material {
@@ -274,6 +282,7 @@ impl PazVolume {
 pub struct FileRangeSource {
     volumes: Mutex<Vec<PazVolume>>,
     len: u64,
+    wrapper: Option<crate::paz_wrap::BlockRc4>,
 }
 impl FileRangeSource {
     pub fn open(path: &Path) -> Result<Self, PazError> {
@@ -304,7 +313,34 @@ impl FileRangeSource {
         Ok(Self {
             volumes: Mutex::new(volumes),
             len,
+            wrapper: None,
         })
+    }
+    /// Title of the whole-file wrapper this source decodes, if any.
+    pub fn wrapper_title(&self) -> Option<&'static str> {
+        self.wrapper.as_ref().map(crate::paz_wrap::BlockRc4::title)
+    }
+    /// Detect a known whole-file wrapper by checking that the decoded first bytes form a
+    /// plausible v1/v2 PAZ header while the raw bytes do not.
+    fn detect_wrapper(&mut self) -> Result<(), PazError> {
+        if self.len < PAZ_HEADER_LEN as u64 {
+            return Ok(());
+        }
+        let raw = self.read_range(0, PAZ_HEADER_LEN)?;
+        if plausible_v12_header(&raw, self.len) {
+            return Ok(());
+        }
+        for &(title, password) in crate::paz_wrap::PASSWORDS {
+            let cipher = crate::paz_wrap::BlockRc4::new(title, password);
+            let mut decoded = raw.clone();
+            cipher.apply(0, &mut decoded);
+            if plausible_v12_header(&decoded, self.len) {
+                log::info!("PAZ 外层整文件加密：{title}");
+                self.wrapper = Some(cipher);
+                return Ok(());
+            }
+        }
+        Ok(())
     }
     pub fn len(&self) -> u64 {
         self.len
@@ -357,6 +393,9 @@ impl FileRangeSource {
                 file_len: self.len,
             });
         }
+        if let Some(wrapper) = &self.wrapper {
+            wrapper.apply(offset, &mut bytes);
+        }
         Ok(bytes)
     }
 }
@@ -367,6 +406,15 @@ fn append_volume_len(total: u64, volume_len: u64) -> Result<u64, PazError> {
             "PAZ volume total length overflows u64",
         ))
     })
+}
+fn plausible_v12_header(raw: &[u8], file_len: u64) -> bool {
+    raw.len() >= PAZ_HEADER_LEN
+        && PazIndex::parse_header(raw, raw[35]).is_ok_and(|header| {
+            !header.prefix.is_empty()
+                && header.prefix.bytes().all(|b| b.is_ascii_graphic())
+                && header.index_size <= 64 * 1024 * 1024
+                && (PAZ_HEADER_LEN as u64 + u64::from(header.index_size)) < file_len
+        })
 }
 /// Candidate volume paths `base.pazA`..`base.pazZ`, or none when `path` is not a
 /// `.paz` file. Non-PAZ files must never pick up a similarly named volume.
@@ -399,7 +447,9 @@ impl PazArchive {
         let entry = self.find(name).cloned().ok_or_else(|| PazError::EntryNotFound(name.into()))?;
         let material = self.rc4_material.ok_or(PazError::BadIndex)?;
         entry_read_len(true, &entry, self.source.len())?;
-        let cipher = if scheme_version(self.key_set) == 0 {
+        let cipher = if self.key_set == PazKeySet::Plain {
+            MovieCipher::Stream(vec![0; 65536])
+        } else if scheme_version(self.key_set) == 0 {
             let table = invert_v0_movie_table(&material).ok_or(PazError::BadIndex)?;
             MovieCipher::Substitution(table)
         } else {
@@ -418,30 +468,42 @@ impl PazArchive {
     /// by validating its decrypted index structure.
     /// Selection depends on archive structure, never a machine-specific path.
     pub fn open_auto(path: &Path, slot: usize, material: bool) -> Result<Self, PazError> {
-        let source = FileRangeSource::open(path)?;
+        let mut source = FileRangeSource::open(path)?;
+        source.detect_wrapper()?;
         let mut v12_prefix = None;
         if source.len() >= PAZ_HEADER_LEN as u64 {
             let raw = source.read_range(0, PAZ_HEADER_LEN)?;
-            if let Ok(header) = PazIndex::parse_header(&raw, raw[35]) {
-                if !header.prefix.is_empty()
-                    && header.prefix.bytes().all(|b| b.is_ascii_graphic())
-                    && header.index_size <= 64 * 1024 * 1024
-                    && (header.index_size & 7) == 0
-                    && (PAZ_HEADER_LEN as u64 + u64::from(header.index_size)) < source.len()
-                {
+            if plausible_v12_header(&raw, source.len()) {
+                let header = PazIndex::parse_header(&raw, raw[35])?;
+                let encrypted = source.read_range(PAZ_HEADER_LEN as u64, header.index_size as usize)?;
+                let plain = (header.xor_key == 0).then_some(PazKeySet::Plain);
+                let block_aligned = (header.index_size & 7) == 0;
+                if block_aligned {
                     v12_prefix = Some(header.prefix.clone());
-                    let encrypted = source.read_range(PAZ_HEADER_LEN as u64, header.index_size as usize)?;
-                    for key_set in [PazKeySet::Primary, PazKeySet::Alternate].into_iter().chain(
-                        crate::paz_schemes::SCHEMES
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, s)| s.version > 0)
-                            .map(|(i, _)| PazKeySet::Known(i)),
-                    ) {
-                        let Ok(index) = PazIndex::parse_index_with_keys(header.clone(), &encrypted, slot, material, key_set) else { continue; };
-                        if index.entries.iter().any(|entry| entry.name.is_empty() || index.entry_read_len(entry, source.len()).is_err()) { continue; }
-                        return Ok(Self { prefix: index.prefix, xor_key: index.xor_key, entries: index.entries, source, slot, rc4_material: index.rc4_material, key_set });
+                }
+                for key_set in plain.into_iter().chain(
+                    [PazKeySet::Primary, PazKeySet::Alternate]
+                        .into_iter()
+                        .chain(
+                            crate::paz_schemes::SCHEMES
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, s)| s.version > 0)
+                                .map(|(i, _)| PazKeySet::Known(i)),
+                        )
+                        .filter(|_| block_aligned),
+                ) {
+                    let Ok(index) = PazIndex::parse_index_with_keys(header.clone(), &encrypted, slot, material, key_set) else { continue; };
+                    let index_end = PAZ_HEADER_LEN as u64 + u64::from(header.index_size);
+                    if index.entries.iter().any(|entry| {
+                        entry.name.is_empty()
+                            || index.entry_read_len(entry, source.len()).is_err()
+                            || (key_set == PazKeySet::Plain
+                                && (entry.name.bytes().any(|b| b < 0x20) || entry.offset64() < index_end))
+                    }) {
+                        continue;
                     }
+                    return Ok(Self { prefix: index.prefix, xor_key: index.xor_key, entries: index.entries, source, slot, rc4_material: index.rc4_material, key_set });
                 }
             }
         }
@@ -539,7 +601,11 @@ impl PazArchive {
         )
     }
     pub fn scheme_title(&self) -> &'static str {
-        match self.key_set { PazKeySet::Known(i) => crate::paz_schemes::SCHEMES[i].title, _ => "eden*" }
+        match self.key_set { PazKeySet::Known(i) => crate::paz_schemes::SCHEMES[i].title, PazKeySet::Plain => "unencrypted", _ => "eden*" }
+    }
+    /// Title of the whole-file wrapper around this archive, if any.
+    pub fn wrapper_title(&self) -> Option<&'static str> {
+        self.source.wrapper_title()
     }
     pub fn decode_resource(&self, name: &str, size: u32, kind: crate::resource::ResourceKind, data: &mut [u8]) {
         if self.find(name).is_some_and(|entry| entry.method == 0) {
@@ -848,6 +914,9 @@ fn decode_entry_impl(
     encrypted: &mut [u8],
 ) -> Result<Vec<u8>, PazError> {
     apply_file_xor(encrypted, xor_key);
+    if key_set == PazKeySet::Plain && rc4_material.is_some() {
+        return take_logical_size(entry, encrypted);
+    }
     if let Some(material) = rc4_material {
         if scheme_version(key_set) == 0 {
             let table = invert_v0_movie_table(material).ok_or(PazError::BadIndex)?;
@@ -873,7 +942,9 @@ fn decode_entry_impl(
             invalid_length(entry, "Blowfish", encrypted.len(), entry.aligned as usize),
         );
     }
-    Blowfish::new(&archive_key(key_set, slot, true)).decrypt(encrypted);
+    if key_set != PazKeySet::Plain {
+        Blowfish::new(&archive_key(key_set, slot, true)).decrypt(encrypted);
+    }
     match entry.method {
         0 => take_logical_size(entry, encrypted),
         1 => {
@@ -927,6 +998,7 @@ fn take_logical_size(entry: &PazEntry, bytes: &[u8]) -> Result<Vec<u8>, PazError
 
 
 fn decode_resource_for(set: PazKeySet, name: &str, size: u32, kind: crate::resource::ResourceKind, data: &mut [u8]) {
+    if set == PazKeySet::Plain { return; }
     let PazKeySet::Known(i) = set else { crate::resource::decode(name, size, kind, data); return; };
     let scheme = &crate::paz_schemes::SCHEMES[i];
     let password = scheme.passwords[match kind { crate::resource::ResourceKind::Script => 0, crate::resource::ResourceKind::Image => 1, crate::resource::ResourceKind::Audio => 2 }];
@@ -1179,5 +1251,106 @@ mod scheme_tests {
             assert_eq!(&slice, b"AVI ");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod plain_tests {
+    // Synthetic archives only: a repacked "plain" PAZ (nothing encrypted) and the same file
+    // inside the whole-file block RC4 wrapper some translation patches use.
+    use super::*;
+    use crate::resource::ResourceKind;
+
+    fn plain_archive(entries: &[(&str, &[u8])], material: bool) -> Vec<u8> {
+        let mut index = Vec::new();
+        index.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        if material {
+            index.extend_from_slice(&[0u8; 256]);
+        }
+        let names_len: usize = entries.iter().map(|(name, _)| name.len() + 1 + 24).sum();
+        // The repacking tool pads the index to a multiple of 8; the reader must not require it.
+        let index_size = index.len() + names_len + 3;
+        let mut offset = (PAZ_HEADER_LEN + index_size) as u32;
+        let mut body = Vec::new();
+        for (name, data) in entries {
+            index.extend_from_slice(name.as_bytes());
+            index.push(0);
+            let size = data.len() as u32;
+            for field in [offset, 0, size, size, size, 0] {
+                index.extend_from_slice(&field.to_le_bytes());
+            }
+            body.extend_from_slice(data);
+            offset += size;
+        }
+        index.resize(index_size, 0);
+        let mut file = vec![0u8; PAZ_HEADER_LEN];
+        file[..9].copy_from_slice(b"synthetic");
+        file[32..36].copy_from_slice(&(index_size as u32).to_le_bytes());
+        file.extend_from_slice(&index);
+        file.extend_from_slice(&body);
+        file
+    }
+
+    fn write_temp(tag: &str, bytes: &[u8]) -> PathBuf {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("minori-plain-{tag}-{}-{nonce}.paz", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn plain_archive_reads_raw_entries_without_resource_decoding() {
+        let script = "synthetic GBK-free script body".as_bytes();
+        let path = write_temp("raw", &plain_archive(&[("a.sc", script), ("b.png", b"\x89PNG....")], false));
+        {
+            let archive = PazArchive::open_auto(&path, 0, false).expect("plain archive opens");
+            assert_eq!(archive.scheme_title(), "unencrypted");
+            assert_eq!(archive.wrapper_title(), None);
+            assert_eq!(archive.prefix, "synthetic");
+            let mut data = archive.read("A.SC").unwrap();
+            archive.decode_resource("a.sc", script.len() as u32, ResourceKind::Script, &mut data);
+            assert_eq!(data, script);
+            assert_eq!(archive.read("b.png").unwrap(), b"\x89PNG....");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn wrapped_plain_archive_is_detected_and_seekable() {
+        let big: Vec<u8> = (0..20_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let mut file = plain_archive(&[("first.ogg", b"OggS-synthetic"), ("big.png", &big)], false);
+        let (title, password) = crate::paz_wrap::PASSWORDS[0];
+        crate::paz_wrap::BlockRc4::new(title, password).apply(0, &mut file);
+        let path = write_temp("wrapped", &file);
+        {
+            let archive = PazArchive::open_auto(&path, 5, false).expect("wrapped archive opens");
+            assert_eq!(archive.wrapper_title(), Some(title));
+            assert_eq!(archive.scheme_title(), "unencrypted");
+            assert_eq!(archive.read("first.ogg").unwrap(), b"OggS-synthetic");
+            assert_eq!(archive.read("big.png").unwrap(), big);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn plain_movie_archive_streams_raw_bytes() {
+        let avi = b"RIFF\x10\0\0\0AVI synthetic movie bytes";
+        let path = write_temp("movie", &plain_archive(&[("Intro.avi", avi)], true));
+        {
+            let archive = PazArchive::open_auto(&path, 9, true).expect("plain movie archive opens");
+            assert_eq!(archive.read("intro.avi").unwrap(), avi);
+            let mut reader = PazArchive::open_auto(&path, 9, true).unwrap().into_movie_reader("intro.avi").unwrap();
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, avi);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn garbage_is_not_mistaken_for_a_wrapped_archive() {
+        let path = write_temp("garbage", &[0x5au8; 4096]);
+        assert!(PazArchive::open_auto(&path, 0, false).is_err());
+        std::fs::remove_file(path).unwrap();
     }
 }

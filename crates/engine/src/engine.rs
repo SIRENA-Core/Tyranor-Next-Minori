@@ -8,7 +8,9 @@ use crate::cgmode::{CgGallery, CgSeen, CgViewer};
 use crate::font::GlyphAtlas;
 use crate::host::EngineHost;
 use crate::input::{ButtonState, InputEvent, InputKey, PointerButton};
-use crate::layout::{classic_message_boxes, has_checkbox, Stage, UiFamily, TITLE_HIT_CLASSIC};
+use crate::layout::{
+    classic_message_boxes, has_checkbox, has_font_arrows, Stage, UiFamily, TITLE_HIT_CLASSIC,
+};
 use crate::music::MusicMenu;
 use crate::platform::api::{
     ContextMenuCommand, ContextMenuState, PlatformRequest, PlatformResponse, RequestId,
@@ -18,7 +20,7 @@ use crate::render::gpu::{
     EffectSpriteDraw, FrameDraw, MaskTransitionDraw, Renderer, SpriteDraw,
 };
 use crate::render::text::{
-    layout_ex, speaker_display_for_panel, GlyphQuad, TextBox, MSG_BOX_BAR, MSG_BOX_FULL,
+    layout_ex, layout_name, speaker_display_for_panel, GlyphQuad, TextBox, MSG_BOX_BAR, MSG_BOX_FULL,
     MSG_BOX_FULL2, MSG_BOX_HD, MSG_BOX_HD_FULL, MSG_BOX_PANEL1, NAME_BOX_BAR, NAME_BOX_FULL,
     NAME_BOX_HD, NAME_BOX_HD_FULL, NAME_BOX_PANEL1,
 };
@@ -1404,6 +1406,16 @@ impl Engine {
             subdir: false,
         }
     }
+    /// 设置页底图上有没有字体切换区。只检查 800x600 底图；底图未就绪时按有处理。
+    fn config_has_font_picker(&self, layout: crate::config::ConfigLayout) -> bool {
+        if layout != crate::config::ConfigLayout::Classic {
+            return true;
+        }
+        match self.resources.request_image("configBase.png") {
+            ResourceState::Ready(base) => has_font_arrows(&base.rgba, base.w, base.h),
+            _ => true,
+        }
+    }
     fn resolve_config_layout(&self) -> Option<crate::config::ConfigLayout> {
         if !menu_asset_missing(&*self.resources, "configBase.png") {
             Some(match self.ui_family() {
@@ -1851,6 +1863,7 @@ impl Engine {
         } else {
             crate::config::ConfigLayout::Standard
         });
+        let font_picker = self.config_has_font_picker(cfg_layout);
         let (lw, lh) = (self.logical_w, self.logical_h);
         let (gm_dx, gm_dy) = self.game_menu_offset();
         let enabled: Vec<bool> = (0..TITLE_MENU.len())
@@ -2332,6 +2345,7 @@ impl Engine {
                     101 => {
                         cfg.pressed_button = Some(101);
                     }
+                    4 | 5 if !font_picker => {}
                     4 | 5 => {
                         let direction = if cmd == 4 { -1 } else { 1 };
                         match self.atlas.cycle_face(direction) {
@@ -3368,7 +3382,7 @@ impl Engine {
                         if let (Some(box_), Some(shown)) = (name_box, name.as_deref()) {
                             glyphs
                                 .extend(
-                                    layout_ex(
+                                    layout_name(
                                             &mut self.atlas,
                                             vp,
                                             shown,
@@ -3377,8 +3391,6 @@ impl Engine {
                                             ruby_size,
                                             [1.0, 1.0, 1.0, 1.0],
                                             hd,
-                                            0,
-                                            None,
                                         )
                                         .quads,
                                 );
@@ -4573,45 +4585,24 @@ impl Engine {
                         color: ac,
                     });
                 drop(s);
-                let face_box = TextBox { ox: 0.0, oy: 0.0, rect: geometry.face_box };
-                let sample_box = TextBox { ox: 0.0, oy: 0.0, rect: geometry.sample_box };
-                let (sample_text, sample_size, sample_ruby) = match layout {
-                    crate::config::ConfigLayout::Standard => ("地球で最後の\\n　　　　恋物語", 22.0, 10.0),
-                    _ if is_chinese => ("字体预览\\n　简体中文", 18.0, 0.0),
-                    _ => ("フォント表示\\n　サンプル", 18.0, 0.0),
-                };
-                glyphs2
-                    .extend(
-                        layout_ex(
-                                &mut self.atlas,
-                                vp,
-                                &cfg.font_name,
-                                &face_box,
-                                20.0,
-                                10.0,
-                                [1.0, 1.0, 1.0, a],
-                                false,
-                                0,
-                                None,
-                            )
-                            .quads,
+                let font_picker = voice_base
+                    .as_ref()
+                    .is_none_or(|base| has_font_arrows(&base.rgba, base.w, base.h));
+                if font_picker {
+                    let face_box = TextBox { ox: 0.0, oy: 0.0, rect: geometry.face_box };
+                    let sample_box = TextBox { ox: 0.0, oy: 0.0, rect: geometry.sample_box };
+                    let (sample_text, sample_size, sample_ruby) = match layout {
+                        crate::config::ConfigLayout::Standard => ("地球で最後の\\n　　　　恋物語", 22.0, 10.0),
+                        _ if is_chinese => ("字体预览\\n　简体中文", 18.0, 0.0),
+                        _ => ("フォント表示\\n　サンプル", 18.0, 0.0),
+                    };
+                    let white = [1.0, 1.0, 1.0, a];
+                    let atlas = &mut self.atlas;
+                    glyphs2.extend(layout_ex(atlas, vp, &cfg.font_name, &face_box, 20.0, 10.0, white, false, 0, None).quads);
+                    glyphs2.extend(
+                        layout_ex(atlas, vp, sample_text, &sample_box, sample_size, sample_ruby, white, false, 0, None).quads,
                     );
-                glyphs2
-                    .extend(
-                        layout_ex(
-                                &mut self.atlas,
-                                vp,
-                                sample_text,
-                                &sample_box,
-                                sample_size,
-                                sample_ruby,
-                                [1.0, 1.0, 1.0, a],
-                                false,
-                                0,
-                                None,
-                            )
-                            .quads,
-                    );
+                }
             }
             Phase::Game => {
                 self.compose_scene_layer(
@@ -5238,18 +5229,7 @@ fn push_panel_layer_ex(
     let Some(msg) = message else { return };
     let name = msg.speaker.as_deref().and_then(|s| speaker_display_for_panel(s, mode));
     if let (Some(box_), Some(shown)) = (name_box, name.as_deref()) {
-        let mut out = layout_ex(
-            atlas,
-            vp,
-            shown,
-            box_,
-            font_size,
-            ruby_size,
-            [1.0; 4],
-            hd,
-            0,
-            None,
-        );
+        let mut out = layout_name(atlas, vp, shown, box_, font_size, ruby_size, [1.0; 4], hd);
         for q in &mut out.quads {
             q.color[3] *= alpha;
         }
