@@ -370,8 +370,15 @@ pub struct Stage {
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum NamedLayerCommand {
-    Define { name: String, z: i64, position: [i32; 2] },
+    Define { name: String, z: i64, position: [i32; 2], keep_x: bool },
     Load { name: String, file: String, position: Option<[i32; 2]> },
+    MoveOfs {
+        name: String,
+        dx: i32,
+        dy: i32,
+        duration: u32,
+        target_alpha: Option<u8>,
+    },
     Finish { name: String },
     FinishAll,
     Update,
@@ -380,9 +387,21 @@ pub enum NamedLayerCommand {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CharCmd {
     Named { command: NamedLayerCommand, source: String },
-    Load { id: i64, file: String },
+    Load { id: i64, file: String, position: Option<[i32; 2]> },
     Pos { id: i64, x: i64, y: i64 },
     Keep { id: i64 },
+    Order2 { id: i64, z: i64 },
+    Available { id: i64 },
+    BlendRate { target: String, rate: u8 },
+    Visible { target: String, visible: bool },
+    MoveOfs {
+        id: i64,
+        dx: i32,
+        dy: i32,
+        duration: u32,
+        target_alpha: Option<u8>,
+    },
+    Movie { target: String, file: String },
     Other { subcmd: String, args: Vec<Arg> },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -809,9 +828,37 @@ impl NodeKind {
             }
             NodeKind::Char(c) => match c {
                 CharCmd::Named { source, .. } => source.clone(),
-                CharCmd::Load { id, file } => join(".char", &["load".into(), id.to_string(), file.clone()]),
+                CharCmd::Load { id, file, position } => {
+                    let mut parts = vec!["load".into(), id.to_string(), file.clone()];
+                    if let Some([x, y]) = position {
+                        parts.push(x.to_string());
+                        parts.push(y.to_string());
+                    }
+                    join(".char", &parts)
+                }
                 CharCmd::Pos { id, x, y } => join(".char", &["pos".into(), id.to_string(), x.to_string(), y.to_string()]),
                 CharCmd::Keep { id } => join(".char", &["keep".into(), id.to_string()]),
+                CharCmd::Order2 { id, z } => join(".char", &["order2".into(), id.to_string(), z.to_string()]),
+                CharCmd::Available { id } => join(".char", &["available".into(), id.to_string()]),
+                CharCmd::BlendRate { target, rate } => join(".char", &["blendrate".into(), target.clone(), rate.to_string()]),
+                CharCmd::Visible { target, visible } => join(".char", &["visible".into(), target.clone(), if *visible { "on".into() } else { "off".into() }]),
+                CharCmd::MoveOfs { id, dx, dy, duration, target_alpha } => {
+                    let mut parts = vec![
+                        "moveofs".into(),
+                        id.to_string(),
+                        dx.to_string(),
+                        dy.to_string(),
+                        "0".into(),
+                        "0".into(),
+                        duration.to_string(),
+                        "on".into(),
+                    ];
+                    if let Some(a) = target_alpha {
+                        parts.push(a.to_string());
+                    }
+                    join(".char", &parts)
+                }
+                CharCmd::Movie { target, file } => join(".char", &["movie".into(), target.clone(), file.clone()]),
                 CharCmd::Other { subcmd, args } => {
                     let mut parts = vec![subcmd.clone()];
                     parts.extend(args.iter().map(|a| a.to_string()));
@@ -962,13 +1009,24 @@ fn parse_line(line: &str) -> NodeKind {
 }
 fn parse_named_layer(line: &str) -> Option<NamedLayerCommand> {
     let (tag, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-    let position = |x: &str, y: &str| Some([x.parse().ok()?, y.parse().ok()?]);
+    let parse_i32 = |s: &str| scan_int_prefix(s).and_then(|v| i32::try_from(v).ok());
+    let position = |x: &str, y: &str| Some([parse_i32(x)?, parse_i32(y)?]);
     // Named layers are declared before composition and take effect at a stage
     // or update boundary. A star unloads the image while retaining its slot.
+    // Musica scans numeric tokens with leading-integer semantics (e.g. `100e` -> 100).
     let args: Vec<_> = args.split_ascii_whitespace().collect();
     match (tag, args.as_slice()) {
         ("@define", [name, z, x, y]) => Some(NamedLayerCommand::Define {
-            name: (*name).to_owned(), z: z.parse().ok()?, position: position(x, y)?,
+            name: (*name).to_owned(),
+            z: scan_int_prefix(z)?,
+            position: position(x, y)?,
+            keep_x: false,
+        }),
+        ("@define", [name, z, y]) => Some(NamedLayerCommand::Define {
+            name: (*name).to_owned(),
+            z: scan_int_prefix(z)?,
+            position: [0, parse_i32(y)?],
+            keep_x: true,
         }),
         ("@load", [name, file, x, y]) => Some(NamedLayerCommand::Load {
             name: (*name).to_owned(), file: (*file).to_owned(), position: Some(position(x, y)?),
@@ -976,6 +1034,22 @@ fn parse_named_layer(line: &str) -> Option<NamedLayerCommand> {
         ("@load" | ".load", [name, file]) => Some(NamedLayerCommand::Load {
             name: (*name).to_owned(), file: (*file).to_owned(), position: None,
         }),
+        ("@moveofs", [name, dx, dy, _m1, _m2, dur, rest @ ..]) => {
+            let dx = parse_i32(dx).unwrap_or(0);
+            let dy = parse_i32(dy).unwrap_or(0);
+            let duration = scan_int_prefix(dur).unwrap_or(0).max(0) as u32;
+            let target_alpha = rest
+                .last()
+                .and_then(|s| scan_int_prefix(s))
+                .map(|v| v.clamp(0, 255) as u8);
+            Some(NamedLayerCommand::MoveOfs {
+                name: (*name).to_owned(),
+                dx,
+                dy,
+                duration,
+                target_alpha,
+            })
+        }
         ("@finish", [name]) => Some(NamedLayerCommand::Finish { name: (*name).to_owned() }),
         ("@finish_all", []) => Some(NamedLayerCommand::FinishAll),
         ("@update", []) => Some(NamedLayerCommand::Update),
@@ -1083,6 +1157,17 @@ fn parse_command(tag: &str, args_str: &str) -> Option<NodeKind> {
                 "load" if args.len() == 3 => Some(NodeKind::Char(CharCmd::Load {
                     id: args[1].script_int(0),
                     file: word(&args[2]),
+                    position: None,
+                })),
+                "load" if args.len() == 5 => Some(NodeKind::Char(CharCmd::Load {
+                    id: args[1].script_int(0),
+                    file: word(&args[2]),
+                    position: Some([args[3].script_int(0) as i32, args[4].script_int(0) as i32]),
+                })),
+                "load" if args.len() == 4 => Some(NodeKind::Char(CharCmd::Load {
+                    id: args[1].script_int(0),
+                    file: word(&args[2]),
+                    position: None,
                 })),
                 "pos" if args.len() == 4 => Some(NodeKind::Char(CharCmd::Pos {
                     id: args[1].script_int(0),
@@ -1091,6 +1176,49 @@ fn parse_command(tag: &str, args_str: &str) -> Option<NodeKind> {
                 })),
                 "keep" if args.len() == 2 => Some(NodeKind::Char(CharCmd::Keep {
                     id: args[1].script_int(0),
+                })),
+                "order2" if args.len() == 3 => Some(NodeKind::Char(CharCmd::Order2 {
+                    id: args[1].script_int(0),
+                    z: args[2].script_int(0),
+                })),
+                "available" if args.len() == 2 => Some(NodeKind::Char(CharCmd::Available {
+                    id: args[1].script_int(0),
+                })),
+                "blendrate" if args.len() == 3 => Some(NodeKind::Char(CharCmd::BlendRate {
+                    target: word(&args[1]),
+                    rate: args[2].script_int(255).clamp(0, 255) as u8,
+                })),
+                "visible" if args.len() == 3 => {
+                    let v = word(&args[2]);
+                    let visible = matches!(
+                        v.to_ascii_lowercase().as_str(),
+                        "on" | "true" | "t" | "1"
+                    );
+                    Some(NodeKind::Char(CharCmd::Visible {
+                        target: word(&args[1]),
+                        visible,
+                    }))
+                }
+                "moveofs" if args.len() >= 7 => {
+                    let id = args[1].script_int(0);
+                    let dx = args[2].script_int(0) as i32;
+                    let dy = args[3].script_int(0) as i32;
+                    let duration = args[6].script_int(0).max(0) as u32;
+                    let target_alpha = args
+                        .get(8)
+                        .and_then(|a| scan_int_prefix(&a.to_string()))
+                        .map(|v| v.clamp(0, 255) as u8);
+                    Some(NodeKind::Char(CharCmd::MoveOfs {
+                        id,
+                        dx,
+                        dy,
+                        duration,
+                        target_alpha,
+                    }))
+                }
+                "movie" if args.len() == 3 => Some(NodeKind::Char(CharCmd::Movie {
+                    target: word(&args[1]),
+                    file: word(&args[2]),
                 })),
                 _ => Some(NodeKind::Char(CharCmd::Other {
                     subcmd,
@@ -1148,7 +1276,7 @@ fn parse_command(tag: &str, args_str: &str) -> Option<NodeKind> {
             if channel >= MAX_SE_CHANNELS { return None; }
             parse_playse(channel, args).map(NodeKind::PlaySe)
         }
-        "panel" => (!args.is_empty()).then_some(NodeKind::Panel(Panel { args })),
+        "panel" => Some(NodeKind::Panel(Panel { args })),
         "pragma" => {
             (args.len() == 1)
                 .then(|| { NodeKind::Pragma(Pragma { name: word(&args[0]) }) })
@@ -1428,7 +1556,7 @@ mod generic_command_tests {
         assert_eq!(native.stands.len(), 1);
         assert_eq!(native.stands[0].position, 727);
         assert_eq!(native.stands[0].resource_parameter, 1685);
-        assert!(matches!(&ir.nodes[1].kind, NodeKind::Char(CharCmd::Load { id: -100, file }) if file == "st_b.png"));
+        assert!(matches!(&ir.nodes[1].kind, NodeKind::Char(CharCmd::Load { id: -100, file, .. }) if file == "st_b.png"));
         assert!(matches!(&ir.nodes[2].kind, NodeKind::Char(CharCmd::Pos { id: -100, x: 271, y: -817 })));
         assert!(matches!(&ir.nodes[3].kind, NodeKind::Char(CharCmd::Keep { id: 200 })));
         let NodeKind::Select(sel) = &ir.nodes[4].kind else { panic!("select") };
@@ -1438,5 +1566,42 @@ mod generic_command_tests {
         assert!(matches!(&ir.nodes[5].kind, NodeKind::ScrollXf(xf) if xf.bg_x1 == 1280 && xf.duration == 1200));
         assert!(matches!(&ir.nodes[6].kind, NodeKind::Effect2(e) if e.name == Arg::Word("SnowH".into())));
         assert!(matches!(&ir.nodes[7].kind, NodeKind::Effect2(e) if e.name == Arg::Word("fadeout".into())));
+    }
+    #[test]
+    fn parses_extended_named_layers_char_subcommands_and_bare_panel() {
+        let src = "\
+@define hero 100e 640 -600\n\
+@define hero 200 -1409\n\
+@moveofs flash 0 0 normal normal 50 t 0\n\
+.char load -2000 WHITE.png 0 0\n\
+.char blendrate -2000 0\n\
+.char order2 -2000 1000000\n\
+.char available 2000\n\
+.char visible @signal off\n\
+.char moveofs 2000 0 0 0 0 100 on 255\n\
+.char movie @@train clip.avi\n\
+.panel\n";
+        let ir = ScriptIr::parse(src);
+        assert_eq!(ir.stats().raw, 0, "all extended commands should parse without falling back to Raw");
+        assert!(matches!(
+            &ir.nodes[0].kind,
+            NodeKind::Char(CharCmd::Named { command: NamedLayerCommand::Define { name, z: 100, position: [640, -600], keep_x: false }, .. }) if name == "hero"
+        ));
+        assert!(matches!(
+            &ir.nodes[1].kind,
+            NodeKind::Char(CharCmd::Named { command: NamedLayerCommand::Define { name, z: 200, position: [0, -1409], keep_x: true }, .. }) if name == "hero"
+        ));
+        assert!(matches!(
+            &ir.nodes[2].kind,
+            NodeKind::Char(CharCmd::Named { command: NamedLayerCommand::MoveOfs { name, duration: 50, target_alpha: Some(0), .. }, .. }) if name == "flash"
+        ));
+        assert!(matches!(&ir.nodes[3].kind, NodeKind::Char(CharCmd::Load { id: -2000, position: Some([0, 0]), .. })));
+        assert!(matches!(&ir.nodes[4].kind, NodeKind::Char(CharCmd::BlendRate { target, rate: 0 }) if target == "-2000"));
+        assert!(matches!(&ir.nodes[5].kind, NodeKind::Char(CharCmd::Order2 { id: -2000, z: 1000000 })));
+        assert!(matches!(&ir.nodes[6].kind, NodeKind::Char(CharCmd::Available { id: 2000 })));
+        assert!(matches!(&ir.nodes[7].kind, NodeKind::Char(CharCmd::Visible { target, visible: false }) if target == "@signal"));
+        assert!(matches!(&ir.nodes[8].kind, NodeKind::Char(CharCmd::MoveOfs { id: 2000, duration: 100, target_alpha: Some(255), .. })));
+        assert!(matches!(&ir.nodes[9].kind, NodeKind::Char(CharCmd::Movie { target, file }) if target == "@@train" && file == "clip.avi"));
+        assert!(matches!(&ir.nodes[10].kind, NodeKind::Panel(p) if p.args.is_empty()));
     }
 }

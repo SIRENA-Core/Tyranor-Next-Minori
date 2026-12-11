@@ -1,0 +1,535 @@
+use eden_formats::script::{Arg, BodyToken, CharCmd, NamedLayerCommand, NodeKind, ScriptIr};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportStatus {
+    Implemented,
+    Partial,
+    Unimplemented,
+}
+
+impl SupportStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SupportStatus::Implemented => "implemented",
+            SupportStatus::Partial => "partial",
+            SupportStatus::Unimplemented => "unimplemented",
+        }
+    }
+
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (SupportStatus::Unimplemented, _) | (_, SupportStatus::Unimplemented) => {
+                SupportStatus::Unimplemented
+            }
+            (SupportStatus::Partial, _) | (_, SupportStatus::Partial) => SupportStatus::Partial,
+            (SupportStatus::Implemented, SupportStatus::Implemented) => SupportStatus::Implemented,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CommandStat {
+    pub tag: String,
+    pub status: SupportStatus,
+    pub count: usize,
+    pub script_count: usize,
+    #[serde(skip)]
+    pub scripts: BTreeSet<String>,
+    pub shapes: BTreeMap<String, usize>,
+    pub partial_or_unimplemented_shapes: BTreeMap<String, usize>,
+}
+
+impl CommandStat {
+    fn new(tag: String, status: SupportStatus) -> Self {
+        Self {
+            tag,
+            status,
+            count: 0,
+            script_count: 0,
+            scripts: BTreeSet::new(),
+            shapes: BTreeMap::new(),
+            partial_or_unimplemented_shapes: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CoverageReport {
+    pub profile: String,
+    pub language: String,
+    pub scripts_total: usize,
+    pub command_lines: usize,
+    pub implemented_lines: usize,
+    pub partial_lines: usize,
+    pub unimplemented_lines: usize,
+    pub message_controls: BTreeMap<String, usize>,
+    pub commands: BTreeMap<String, CommandStat>,
+}
+
+impl CoverageReport {
+    pub fn new(profile: impl Into<String>, language: impl Into<String>) -> Self {
+        Self {
+            profile: profile.into(),
+            language: language.into(),
+            scripts_total: 0,
+            command_lines: 0,
+            implemented_lines: 0,
+            partial_lines: 0,
+            unimplemented_lines: 0,
+            message_controls: BTreeMap::new(),
+            commands: BTreeMap::new(),
+        }
+    }
+
+    pub fn analyze_script(&mut self, script_name: &str, ir: &ScriptIr) {
+        self.scripts_total += 1;
+        for node in &ir.nodes {
+            let Some((tag, status, shape, detail)) = classify_node(&node.kind) else {
+                continue;
+            };
+            if let NodeKind::Message(m) = &node.kind {
+                for tok in &m.body {
+                    if let BodyToken::Ctrl(c) = tok {
+                        *self.message_controls.entry(c.clone()).or_default() += 1;
+                    }
+                }
+            }
+            self.command_lines += 1;
+            match status {
+                SupportStatus::Implemented => self.implemented_lines += 1,
+                SupportStatus::Partial => self.partial_lines += 1,
+                SupportStatus::Unimplemented => self.unimplemented_lines += 1,
+            }
+            let entry = self
+                .commands
+                .entry(tag.clone())
+                .or_insert_with(|| CommandStat::new(tag, status));
+            entry.status = entry.status.merge(status);
+            entry.count += 1;
+            if entry.scripts.insert(script_name.to_string()) {
+                entry.script_count = entry.scripts.len();
+            }
+            *entry.shapes.entry(shape).or_default() += 1;
+            if status != SupportStatus::Implemented {
+                if let Some(d) = detail {
+                    *entry.partial_or_unimplemented_shapes.entry(d).or_default() += 1;
+                }
+            }
+        }
+    }
+
+    pub fn format_text(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "profile={} language={} scripts={} commands={} implemented={} partial={} unimplemented={}\n",
+            self.profile,
+            self.language,
+            self.scripts_total,
+            self.command_lines,
+            self.implemented_lines,
+            self.partial_lines,
+            self.unimplemented_lines
+        ));
+        if !self.message_controls.is_empty() {
+            out.push_str("message_controls:");
+            for (ctrl, count) in &self.message_controls {
+                out.push_str(&format!(" {ctrl}={count}"));
+            }
+            out.push('\n');
+        }
+        out.push_str("tag\tstatus\tcount\tscripts\tshapes\n");
+        for stat in self.commands.values() {
+            let shapes: Vec<String> = stat
+                .shapes
+                .iter()
+                .map(|(k, v)| format!("{k}({v})"))
+                .collect();
+            out.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\n",
+                stat.tag,
+                stat.status.as_str(),
+                stat.count,
+                stat.script_count,
+                shapes.join(", ")
+            ));
+            if !stat.partial_or_unimplemented_shapes.is_empty() {
+                let details: Vec<String> = stat
+                    .partial_or_unimplemented_shapes
+                    .iter()
+                    .take(12)
+                    .map(|(k, v)| format!("{k}({v})"))
+                    .collect();
+                out.push_str(&format!("  -> details: {}\n", details.join(" | ")));
+            }
+        }
+        out
+    }
+}
+
+fn classify_arg(a: &Arg) -> &'static str {
+    match a {
+        Arg::Star => "*",
+        Arg::Int(_) => "int",
+        Arg::Word(w) => classify_word(w),
+    }
+}
+
+fn classify_word(w: &str) -> &'static str {
+    if w == "*" {
+        "*"
+    } else if w.eq_ignore_ascii_case("true") || w.eq_ignore_ascii_case("false") {
+        "bool"
+    } else if w.parse::<i64>().is_ok() {
+        "int"
+    } else if let Some((_, ext)) = w.rsplit_once('.') {
+        match ext.to_ascii_lowercase().as_str() {
+            "png" | "bmp" | "jpg" | "sqz" | "ani" => "img",
+            "ogg" | "wav" => "audio",
+            "avi" | "mpg" | "mpeg" | "mp4" | "wmv" => "video",
+            "sc" => "script",
+            _ => "dotted",
+        }
+    } else {
+        "word"
+    }
+}
+
+fn classify_node(kind: &NodeKind) -> Option<(String, SupportStatus, String, Option<String>)> {
+    match kind {
+        NodeKind::NoOp(_) => None,
+        NodeKind::Message(m) => {
+            let v = if m.voice.is_some() { "V" } else { "-" };
+            let s = if m.speaker.is_some() { "S" } else { "-" };
+            Some(("message".into(), SupportStatus::Implemented, format!("{v}{s}"), None))
+        }
+        NodeKind::SetGlobal(a) => {
+            let shape = match &a.value {
+                eden_formats::script::AssignValue::Simple(v) => format!("simple({})", classify_arg(v)),
+                eden_formats::script::AssignValue::Binary { op, .. } => format!("bin({op})"),
+            };
+            Some(("setGlobal".into(), SupportStatus::Implemented, shape, None))
+        }
+        NodeKind::Set(a) => {
+            let shape = match &a.value {
+                eden_formats::script::AssignValue::Simple(v) => format!("simple({})", classify_arg(v)),
+                eden_formats::script::AssignValue::Binary { op, .. } => format!("bin({op})"),
+            };
+            Some(("set".into(), SupportStatus::Implemented, shape, None))
+        }
+        NodeKind::If(i) => Some((
+            "if".into(),
+            SupportStatus::Implemented,
+            format!("cmp({})", i.op),
+            None,
+        )),
+        NodeKind::Label(_) => Some(("label".into(), SupportStatus::Implemented, "1".into(), None)),
+        NodeKind::Chain(_) => Some(("chain".into(), SupportStatus::Implemented, "1".into(), None)),
+        NodeKind::End => Some(("end".into(), SupportStatus::Implemented, "0".into(), None)),
+        NodeKind::Goto(_) => Some(("goto".into(), SupportStatus::Implemented, "1".into(), None)),
+        NodeKind::Select(s) => Some((
+            "select".into(),
+            SupportStatus::Implemented,
+            format!("choices={}", s.choices.len()),
+            None,
+        )),
+        NodeKind::Stage(s) => {
+            let shape = if let Some(native) = &s.native {
+                format!(
+                    "native(ref={},stands={})",
+                    native.reference_position.is_some() as u8,
+                    native.stands.len()
+                )
+            } else {
+                format!("legacy({})", s.raw_args.len())
+            };
+            Some(("stage".into(), SupportStatus::Implemented, shape, None))
+        }
+        NodeKind::Char(c) => match c {
+            CharCmd::Named { command, .. } => {
+                let shape = match command {
+                    NamedLayerCommand::Define { keep_x: false, .. } => "@define(4)",
+                    NamedLayerCommand::Define { keep_x: true, .. } => "@define(3)",
+                    NamedLayerCommand::Load { position: Some(_), .. } => "@load(4)",
+                    NamedLayerCommand::Load { position: None, .. } => "@load(2)",
+                    NamedLayerCommand::MoveOfs { .. } => "@moveofs",
+                    NamedLayerCommand::Finish { .. } => "@finish(1)",
+                    NamedLayerCommand::FinishAll => "@finish_all(0)",
+                    NamedLayerCommand::Update => "@update(0)",
+                };
+                Some(("char/named".into(), SupportStatus::Implemented, shape.into(), None))
+            }
+            CharCmd::Load { position: None, .. } => {
+                Some(("char".into(), SupportStatus::Implemented, "load(2)".into(), None))
+            }
+            CharCmd::Load { position: Some(_), .. } => {
+                Some(("char".into(), SupportStatus::Implemented, "load(4)".into(), None))
+            }
+            CharCmd::Pos { .. } => {
+                Some(("char".into(), SupportStatus::Implemented, "pos(3)".into(), None))
+            }
+            CharCmd::Keep { .. } => {
+                Some(("char".into(), SupportStatus::Implemented, "keep(1)".into(), None))
+            }
+            CharCmd::Order2 { .. } => {
+                Some(("char".into(), SupportStatus::Implemented, "order2(2)".into(), None))
+            }
+            CharCmd::Available { .. } => {
+                Some(("char".into(), SupportStatus::Implemented, "available(1)".into(), None))
+            }
+            CharCmd::BlendRate { .. } => {
+                Some(("char".into(), SupportStatus::Implemented, "blendrate(2)".into(), None))
+            }
+            CharCmd::Visible { .. } => {
+                Some(("char".into(), SupportStatus::Implemented, "visible(2)".into(), None))
+            }
+            CharCmd::MoveOfs { .. } => {
+                Some(("char".into(), SupportStatus::Implemented, "moveofs".into(), None))
+            }
+            CharCmd::Movie { .. } => Some((
+                "char".into(),
+                SupportStatus::Partial,
+                "movie(static-fallback)".into(),
+                Some("movie(static-fallback)".into()),
+            )),
+            CharCmd::Other { subcmd, args } => {
+                let arg_types: Vec<&str> = args.iter().map(classify_arg).collect();
+                let shape = format!("other:{subcmd}({})", arg_types.join(","));
+                Some((
+                    "char".into(),
+                    SupportStatus::Partial,
+                    shape.clone(),
+                    Some(shape),
+                ))
+            }
+        },
+        NodeKind::Transition(t) => {
+            let mask_ty = classify_arg(&t.mask);
+            let shape = format!("kind={},mask={mask_ty}", t.kind);
+            Some(("transition".into(), SupportStatus::Implemented, shape, None))
+        }
+        NodeKind::Wait(w) => Some((
+            "wait".into(),
+            SupportStatus::Implemented,
+            classify_arg(&w.frames).into(),
+            None,
+        )),
+        NodeKind::PlayBgm(p) => {
+            let shape = format!(
+                "argc={},stop={}",
+                1 + p.rest.len(),
+                (p.file == Arg::Star) as u8
+            );
+            Some((
+                p.command_tag().into(),
+                SupportStatus::Implemented,
+                shape,
+                None,
+            ))
+        }
+        NodeKind::PlaySe(p) => {
+            let shape = format!(
+                "argc={},loop={},stop={}",
+                1 + p.rest.len(),
+                p.looping() as u8,
+                (p.file == Arg::Star) as u8
+            );
+            Some((
+                p.command_tag().into(),
+                SupportStatus::Implemented,
+                shape,
+                None,
+            ))
+        }
+        NodeKind::PlayVoice(p) => {
+            let status = if p.rest.is_empty() || p.name == Arg::Star {
+                SupportStatus::Implemented
+            } else {
+                SupportStatus::Partial
+            };
+            let rest_types: Vec<&str> = p.rest.iter().map(classify_arg).collect();
+            let shape = if rest_types.is_empty() {
+                format!("1({})", classify_arg(&p.name))
+            } else {
+                format!("{}({},{})", 1 + rest_types.len(), classify_arg(&p.name), rest_types.join(","))
+            };
+            let detail = (status != SupportStatus::Implemented).then(|| shape.clone());
+            Some(("playVoice".into(), status, shape, detail))
+        }
+        NodeKind::Panel(p) => {
+            let first = p.args.first().map(|a| a.to_string()).unwrap_or_default();
+            let shape = format!("mode={first},argc={}", p.args.len());
+            let status = if p.args.len() <= 3 {
+                SupportStatus::Implemented
+            } else {
+                SupportStatus::Partial
+            };
+            let detail = (status != SupportStatus::Implemented).then(|| shape.clone());
+            Some(("panel".into(), status, shape, detail))
+        }
+        NodeKind::Pragma(p) => {
+            let known = matches!(
+                p.name.as_str(),
+                "monologue" | "monologue_end" | "clear_global_var" | "clear_local_var"
+            ) || p.name.starts_with("enable_")
+                || p.name.starts_with("disable_");
+            let status = if known {
+                SupportStatus::Implemented
+            } else {
+                SupportStatus::Partial
+            };
+            let detail = (!known).then(|| p.name.clone());
+            Some(("pragma".into(), status, p.name.clone(), detail))
+        }
+        NodeKind::EndScroll(e) => {
+            let shape = format!("flag={},rest={}", e.flag, e.rest.len());
+            Some(("endScroll".into(), SupportStatus::Implemented, shape, None))
+        }
+        NodeKind::Vscroll(s) => Some((
+            "vscroll".into(),
+            SupportStatus::Implemented,
+            format!("argc={}", 1 + usize::from(s.b.is_some())),
+            None,
+        )),
+        NodeKind::Hscroll(s) => Some((
+            "hscroll".into(),
+            SupportStatus::Implemented,
+            format!("argc={}", 1 + usize::from(s.b.is_some())),
+            None,
+        )),
+        NodeKind::Scroll(s) => {
+            let argc = 1
+                + usize::from(s.y.is_some())
+                + usize::from(s.n.is_some())
+                + usize::from(s.flag.is_some());
+            let shape = match &s.flag {
+                Some(f) => format!("argc={argc},flag={f}"),
+                None => format!("argc={argc}"),
+            };
+            Some(("scroll".into(), SupportStatus::Implemented, shape, None))
+        }
+        NodeKind::ScrollXf(s) => Some((
+            "scrollXF".into(),
+            SupportStatus::Implemented,
+            format!("mode={}", s.mode),
+            None,
+        )),
+        NodeKind::ShakeScreen(s) => {
+            let mode = s.mode.to_string();
+            let known = matches!(
+                mode.to_ascii_lowercase().as_str(),
+                "0" | "1" | "2" | "3" | "r" | "z" | "v" | "h" | "random" | "zoom" | "vertical" | "horizontal"
+            );
+            let status = if known {
+                SupportStatus::Implemented
+            } else {
+                SupportStatus::Partial
+            };
+            let shape = format!("mode={mode}");
+            let detail = (!known).then(|| shape.clone());
+            Some(("shakeScreen".into(), status, shape, detail))
+        }
+        NodeKind::Effect(e) => {
+            let name = e.name.to_string();
+            let known = matches!(
+                name.as_str(),
+                "CrossFade" | "CrossFade2" | "Firefly" | "WScroll2" | "fadeout" | "end" | "*"
+            );
+            let status = if known {
+                SupportStatus::Implemented
+            } else {
+                SupportStatus::Partial
+            };
+            let argc = 1 + usize::from(e.name2.is_some()) + e.ints.len();
+            let shape = format!("{name}(argc={argc})");
+            let detail = (!known).then(|| {
+                let n2 = e.name2.as_ref().map(classify_arg).unwrap_or("-");
+                format!("{name} n2={n2} ints={}", e.ints.len())
+            });
+            Some(("effect".into(), status, shape, detail))
+        }
+        NodeKind::Effect2(e) => {
+            let name = e.name.to_string();
+            let known = matches!(name.as_str(), "SnowH" | "Snow" | "fadeout" | "end" | "*");
+            let status = if known {
+                SupportStatus::Implemented
+            } else {
+                SupportStatus::Partial
+            };
+            let argc = 1 + usize::from(e.name2.is_some()) + e.ints.len();
+            let shape = format!("{name}(argc={argc})");
+            let detail = (!known).then(|| {
+                let n2 = e.name2.as_ref().map(classify_arg).unwrap_or("-");
+                format!("{name} n2={n2} ints={}", e.ints.len())
+            });
+            Some(("effect2".into(), status, shape, detail))
+        }
+        NodeKind::Movie(m) => {
+            let argc = 2
+                + usize::from(m.w.is_some())
+                + usize::from(m.h.is_some())
+                + usize::from(m.skip.is_some())
+                + usize::from(m.x.is_some())
+                + usize::from(m.y.is_some());
+            let skip = m
+                .skip
+                .as_ref()
+                .map(|a| a.to_string())
+                .unwrap_or_else(|| "-".into());
+            Some((
+                "movie".into(),
+                SupportStatus::Implemented,
+                format!("argc={argc},skip={skip}"),
+                None,
+            ))
+        }
+        NodeKind::Raw(r) => {
+            let tokens: Vec<&str> = r.text.split_whitespace().collect();
+            let args: Vec<&str> = tokens.iter().skip(1).map(|t| classify_word(t)).collect();
+            let shape = format!("argc={}({})", args.len(), args.join(","));
+            // Include non-sensitive structural detail (up to 8 tokens) for diagnosis.
+            let detail = tokens.iter().take(8).copied().collect::<Vec<_>>().join(" ");
+            Some((
+                r.tag.clone(),
+                SupportStatus::Unimplemented,
+                shape,
+                Some(detail),
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_implemented_partial_and_unimplemented_commands() {
+        let ir = ScriptIr::parse(
+            "\
+.stage * bg.png 0 0\n\
+.char custom 1 2\n\
+.effect Rain 30\n\
+.pragma custom_flag\n\
+@unknown_cmd foo 10 20\n\
+.end\n",
+        );
+        let mut report = CoverageReport::new("synthetic", "ja");
+        report.analyze_script("synthetic.sc", &ir);
+        assert_eq!(report.scripts_total, 1);
+        assert_eq!(report.command_lines, 6);
+        assert_eq!(report.implemented_lines, 2);
+        assert_eq!(report.partial_lines, 3);
+        assert_eq!(report.unimplemented_lines, 1);
+        assert_eq!(report.commands["stage"].status, SupportStatus::Implemented);
+        assert_eq!(report.commands["char"].status, SupportStatus::Partial);
+        assert_eq!(report.commands["effect"].status, SupportStatus::Partial);
+        assert_eq!(report.commands["pragma"].status, SupportStatus::Partial);
+        assert_eq!(
+            report.commands["@unknown_cmd"].status,
+            SupportStatus::Unimplemented
+        );
+    }
+}
