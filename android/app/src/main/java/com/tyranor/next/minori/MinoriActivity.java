@@ -2,12 +2,14 @@ package com.tyranor.next.minori;
 
 import android.app.NativeActivity;
 import android.app.AlertDialog;
+import android.content.Context;
 import android.os.Bundle;
 import android.view.WindowManager;
 
 public final class MinoriActivity extends NativeActivity {
     // Read by the native thread after NativeActivity.onCreate starts it.
-    public String gameDir, saveDir, language, fontPath, gameProfile;
+    public String gameDir, saveDir, language, fontPath, gameProfile, settingsJson;
+    private Context hostUi;
     private volatile int back;
     private volatile int menu=-2;
     private volatile int commentState=-2;
@@ -17,6 +19,8 @@ public final class MinoriActivity extends NativeActivity {
         language=getIntent().getStringExtra("language"); if(language==null) language="auto";
         fontPath=getIntent().getStringExtra("fontPath");
         gameProfile=getIntent().getStringExtra("gameProfile"); if(gameProfile==null) gameProfile="auto";
+        settingsJson=getIntent().getStringExtra("settingsJson"); if(settingsJson==null) settingsJson="{}";
+        hostUi=MinoriHostUi.localized(this, getIntent().getStringExtra("hostLocale"));
         System.loadLibrary("c++_shared");
         System.loadLibrary("vlc");
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -54,7 +58,7 @@ public final class MinoriActivity extends NativeActivity {
             .setNeutralButton(toggle,(d,w)->menu=8)
             .setOnCancelListener(d->menu=-1).show());
     }
-    public void showError(String message) {runOnUiThread(()->new AlertDialog.Builder(this).setTitle("Minori 引擎错误")
-        .setMessage(message).setPositiveButton("返回 TYN",(d,w)->finish()).setOnCancelListener(d->finish()).show());}
+    public void showError(String message) {runOnUiThread(()->new AlertDialog.Builder(hostUi).setTitle(R.string.engine_error)
+        .setMessage(message).setPositiveButton(R.string.return_to_tyn,(d,w)->finish()).setOnCancelListener(d->finish()).show());}
     @Override protected void onDestroy() {super.onDestroy(); android.os.Process.killProcess(android.os.Process.myPid());}
 }
