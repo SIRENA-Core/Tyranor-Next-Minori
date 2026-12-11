@@ -8,6 +8,7 @@ use crate::cgmode::{CgGallery, CgSeen, CgViewer};
 use crate::font::GlyphAtlas;
 use crate::host::EngineHost;
 use crate::input::{ButtonState, InputEvent, InputKey, PointerButton};
+use crate::layout::{classic_message_boxes, has_checkbox, Stage, UiFamily, TITLE_HIT_CLASSIC};
 use crate::music::MusicMenu;
 use crate::platform::api::{
     ContextMenuCommand, ContextMenuState, PlatformRequest, PlatformResponse, RequestId,
@@ -146,7 +147,7 @@ const MEMORIES_HIT_SUBDIR: [[f32; 4]; 5] = [
 struct TitleAssets {
     base: Option<String>,
     over: Option<String>,
-    subdir: bool,
+    hits: [[f32; 4]; 6],
 }
 struct MemoriesAssets {
     base: Option<String>,
@@ -543,8 +544,26 @@ impl Engine {
     pub fn is_backlog_open(&self) -> bool {
         self.backlog.is_some()
     }
+    fn ui_family(&self) -> UiFamily {
+        UiFamily::of(self.eden_ui, self.logical_w, self.logical_h)
+    }
     fn is_hd_ui(&self) -> bool {
-        !self.eden_ui && self.logical_w >= 1200.0
+        self.ui_family() == UiFamily::Hd
+    }
+    /// 当前界面由宿主自绘且画布小于 1024x640 时，返回缩放参数。
+    fn fallback_stage(&self) -> Option<Stage> {
+        let stage = Stage::for_canvas(self.logical_w, self.logical_h)?;
+        let missing = |name: &str| menu_asset_missing(&*self.resources, name);
+        let host_drawn = match &self.phase {
+            Phase::Title { .. } => self.resolve_title_assets().base.is_none(),
+            Phase::SaveLoad(menu) => missing(save_load_base(menu)),
+            Phase::Memories { .. } => self.resolve_memories_assets().base.is_none(),
+            Phase::CgGallery(g) => g.viewer.is_none() && missing(&format!("cgmode{}.png", g.mode)),
+            Phase::MusicMenu(m) => missing(&m.base()),
+            Phase::Config(..) => self.resolve_config_layout().is_none(),
+            Phase::Game | Phase::FlashbackMenu(_) => false,
+        };
+        host_drawn.then_some(stage)
     }
     fn viewport(&self) -> Viewport {
         Viewport::with_logical(
@@ -569,7 +588,8 @@ impl Engine {
         }
     }
     fn game_menu_offset(&self) -> (f32, f32) {
-        ((self.logical_w - 1024.0).max(0.0), (self.logical_h - 640.0).max(0.0))
+        // 游戏内菜单贴右下角；画布小于 1024x640 时偏移为负。
+        (self.logical_w - 1024.0, self.logical_h - 640.0)
     }
     fn delete_save_slot(&mut self, abs: usize) {
         let sav = crate::saveload::slot_file(abs, "sav");
@@ -940,13 +960,13 @@ impl Engine {
                 if !self.message_panel_hidden {
                     if let Some(transition) = &scene.panel_tr {
                         for mode in [transition.from, transition.to] {
-                            let name = panel_asset(mode);
+                            let name = panel_asset_for(self.ui_family(), mode);
                             if !name.is_empty() {
                                 names.push(name.into());
                             }
                         }
                     } else {
-                        let name = panel_asset(scene.panel_mode);
+                        let name = panel_asset_for(self.ui_family(), scene.panel_mode);
                         if !name.is_empty() {
                             names.push(name.into());
                         }
@@ -1290,8 +1310,13 @@ impl Engine {
             return TitleAssets {
                 base: Some(flat),
                 over: self.eden_ui.then(|| format!("topmenu{idx}over.png")),
-                subdir: false,
+                hits: self.default_title_hits(),
             };
+        }
+        if self.ui_family() == UiFamily::Classic {
+            if let Some(assets) = self.classic_title_assets() {
+                return assets;
+            }
         }
         let base_candidates: &[&str] = if self.memories_unlocked() {
             &[
@@ -1313,14 +1338,43 @@ impl Engine {
             return TitleAssets {
                 base: Some((*base).to_string()),
                 over,
-                subdir: true,
+                hits: TITLE_HIT_SUBDIR,
             };
         }
         TitleAssets {
             base: None,
             over: None,
-            subdir: false,
+            hits: self.default_title_hits(),
         }
+    }
+    fn default_title_hits(&self) -> [[f32; 4]; 6] {
+        if self.is_hd_ui() { TITLE_HIT_HD } else { TITLE_HIT }
+    }
+    /// 800x600 标题底图。有 `title1..5.png` 阶段图的作品（其 `topmenu.png` 是体验版遗留图）
+    /// 通关后用带 Memories 的 `title5.png`，之前用 `title1.png`；
+    /// 其余作品的 `topmenu2.png` 与 `topmenu.png` 同一美术、多一项 Memories。
+    fn classic_title_assets(&self) -> Option<TitleAssets> {
+        let exists = |name: &str| !menu_asset_missing(&*self.resources, name);
+        let (base, over, memories) = if self.has_progress() && exists("title5.png") {
+            ("title5.png", "title5Over.png", true)
+        } else if exists("title1.png") {
+            ("title1.png", "title1Over.png", false)
+        } else if self.memories_unlocked() && exists("topmenu2.png") {
+            ("topmenu2.png", "topmenu2Over.png", true)
+        } else if exists("topmenu.png") {
+            ("topmenu.png", "topmenuOver.png", false)
+        } else {
+            return None;
+        };
+        let mut hits = TITLE_HIT_CLASSIC;
+        if !memories {
+            hits[3] = [0.0; 4];
+        }
+        Some(TitleAssets {
+            base: Some(base.into()),
+            over: exists(over).then(|| over.into()),
+            hits,
+        })
     }
     fn resolve_memories_assets(&self) -> MemoriesAssets {
         if !menu_asset_missing(&*self.resources, "memories.png") {
@@ -1352,10 +1406,10 @@ impl Engine {
     }
     fn resolve_config_layout(&self) -> Option<crate::config::ConfigLayout> {
         if !menu_asset_missing(&*self.resources, "configBase.png") {
-            Some(if self.is_hd_ui() {
-                crate::config::ConfigLayout::Hd
-            } else {
-                crate::config::ConfigLayout::Standard
+            Some(match self.ui_family() {
+                UiFamily::Hd => crate::config::ConfigLayout::Hd,
+                UiFamily::Classic => crate::config::ConfigLayout::Classic,
+                UiFamily::Standard => crate::config::ConfigLayout::Standard,
             })
         } else if !menu_asset_missing(&*self.resources, "config/configBase.png") {
             Some(crate::config::ConfigLayout::Subdir)
@@ -1659,7 +1713,12 @@ impl Engine {
                 Rc::clone(&self.storage),
             )
         };
-        menu.hd = self.is_hd_ui();
+        menu.family = self.ui_family();
+        // 缺整页底图时按标准坐标自绘（小画布由 fallback_stage 缩放）。
+        if menu.family == UiFamily::Classic && menu_asset_missing(&*self.resources, save_load_base(&menu))
+        {
+            menu.family = UiFamily::Standard;
+        }
         self.phase = Phase::SaveLoad(Box::new(menu));
     }
     pub fn drain_platform_requests(&mut self) -> Vec<PlatformRequest> {
@@ -1777,8 +1836,15 @@ impl Engine {
             self.pointer_left();
             return;
         }
+        let input = match (input, self.fallback_stage()) {
+            (Action::MouseMove { x, y }, Some(stage)) => {
+                let (x, y) = stage.to_stage(x, y);
+                Action::MouseMove { x, y }
+            }
+            (input, _) => input,
+        };
         let hd_ui = self.is_hd_ui();
-        let title_subdir = self.resolve_title_assets().subdir;
+        let title_hits = self.resolve_title_assets().hits;
         let memories_subdir = self.resolve_memories_assets().subdir;
         let cfg_layout = self.resolve_config_layout().unwrap_or(if hd_ui {
             crate::config::ConfigLayout::Hd
@@ -1788,7 +1854,7 @@ impl Engine {
         let (lw, lh) = (self.logical_w, self.logical_h);
         let (gm_dx, gm_dy) = self.game_menu_offset();
         let enabled: Vec<bool> = (0..TITLE_MENU.len())
-            .map(|i| self.title_item_enabled(i))
+            .map(|i| self.title_item_enabled(i) && title_hits[i][2] > title_hits[i][0])
             .collect();
         let has_fb = self.has_flashbacks();
         match (&mut self.phase, input) {
@@ -1814,7 +1880,7 @@ impl Engine {
             }
             (Phase::Title { selection, hover }, Action::MouseMove { x, y }) => {
                 self.cursor = Some((x, y));
-                *hover = title_hit_test_layout(hd_ui, title_subdir, x, y).filter(|&i| enabled[i]);
+                *hover = title_hit_test(&title_hits, x, y).filter(|&i| enabled[i]);
                 if let Some(h) = *hover {
                     *selection = h;
                 }
@@ -1822,7 +1888,7 @@ impl Engine {
             (Phase::Title { selection, hover }, Action::Click { .. }) => {
                 self.menu_press = self
                     .cursor
-                    .and_then(|(x, y)| title_hit_test_layout(hd_ui, title_subdir, x, y))
+                    .and_then(|(x, y)| title_hit_test(&title_hits, x, y))
                     .filter(|&i| enabled[i]);
                 if let Some(i) = self.menu_press {
                     *hover = Some(i);
@@ -1833,7 +1899,7 @@ impl Engine {
                 let pressed = self.menu_press.take();
                 let released = self
                     .cursor
-                    .and_then(|(x, y)| title_hit_test_layout(hd_ui, title_subdir, x, y))
+                    .and_then(|(x, y)| title_hit_test(&title_hits, x, y))
                     .filter(|&i| enabled[i]);
                 if let Some(i) = menu_release_commit(pressed, released) {
                     *hover = Some(i);
@@ -1862,7 +1928,7 @@ impl Engine {
             (Phase::SaveLoad(menu), Action::Click { click_count }) => {
                 if menu.is_active() {
                     if let Some((x, y)) = self.cursor {
-                        let cmd = crate::saveload::hit_cmd_for(menu.hd, x, y);
+                        let cmd = crate::saveload::hit_cmd_for(menu.family, x, y);
                         menu.pointer_press(cmd, click_count);
                     }
                 }
@@ -1871,7 +1937,7 @@ impl Engine {
                 if menu.is_active() {
                     let cmd = self
                         .cursor
-                        .map(|(x, y)| crate::saveload::hit_cmd_for(menu.hd, x, y))
+                        .map(|(x, y)| crate::saveload::hit_cmd_for(menu.family, x, y))
                         .unwrap_or(0);
                     menu.pointer_release(cmd);
                 }
@@ -3165,21 +3231,23 @@ impl Engine {
         if scene.movie.is_some() {
             sprites.push(SpriteDraw::full_sized("BLACK.png", self.logical_w, self.logical_h));
         } else {
-            let hd = self.is_hd_ui();
+            let family = self.ui_family();
+            let hd = family == UiFamily::Hd;
             let panel1_name = scene
                 .panel_override
                 .as_deref()
                 .unwrap_or_else(|| panel_asset(1));
-            let panel1_h = if hd {
+            // 标准界面固定 183；HD 与 800x600 的消息窗按图高贴底。
+            let panel1_h = if family != UiFamily::Standard {
                 self.resources
                     .request_image(panel1_name)
                     .ready()
                     .map(|i| i.logical_h)
-                    .unwrap_or(264.0)
+                    .unwrap_or(if hd { 264.0 } else { 183.0 })
             } else {
                 183.0
             };
-            let panel1_rect = if hd {
+            let panel1_rect = if family != UiFamily::Standard {
                 [0.0, self.logical_h - panel1_h, self.logical_w, panel1_h]
             } else {
                 panel_rect_for_mode(1)
@@ -3207,7 +3275,7 @@ impl Engine {
                         panel_tr.from,
                         panel1_name,
                         panel1_rect,
-                        hd,
+                        family,
                         font_size,
                         ruby_size,
                         1.0 - alpha,
@@ -3224,7 +3292,7 @@ impl Engine {
                         panel_tr.to,
                         panel1_name,
                         panel1_rect,
-                        hd,
+                        family,
                         font_size,
                         ruby_size,
                         alpha,
@@ -3247,7 +3315,7 @@ impl Engine {
                         }
                     }
                     2 => {
-                        if hd {
+                        if family != UiFamily::Standard {
                             (
                                 panel_asset(2),
                                 [0.0, 0.0, self.logical_w, self.logical_h],
@@ -3263,11 +3331,17 @@ impl Engine {
                             )
                         }
                     }
-                    3 => (panel_asset(3), [0.0, self.logical_h - 75.0, self.logical_w, 75.0], &MSG_BOX_BAR, Some(&NAME_BOX_BAR)),
-                    5 => (panel_asset(5), [0.0, self.logical_h - 75.0, self.logical_w, 75.0], &MSG_BOX_BAR, Some(&NAME_BOX_BAR)),
+                    3 => (panel_asset_for(family, 3), [0.0, self.logical_h - 75.0, self.logical_w, 75.0], &MSG_BOX_BAR, Some(&NAME_BOX_BAR)),
+                    5 => (panel_asset_for(family, 5), [0.0, self.logical_h - 75.0, self.logical_w, 75.0], &MSG_BOX_BAR, Some(&NAME_BOX_BAR)),
                     4 => (panel_asset(4), [0.0, 0.0, self.logical_w, self.logical_h], if hd { &MSG_BOX_HD_FULL } else { &MSG_BOX_FULL2 }, None),
-                    6 => (panel_asset(6), [0.0, self.logical_h - 75.0, self.logical_w, 75.0], &MSG_BOX_BAR, Some(&NAME_BOX_BAR)),
+                    6 => (panel_asset_for(family, 6), [0.0, self.logical_h - 75.0, self.logical_w, 75.0], &MSG_BOX_BAR, Some(&NAME_BOX_BAR)),
                     _ => ("", [0.0; 4], &MSG_BOX_PANEL1, None),
+                };
+                let classic = (family == UiFamily::Classic)
+                    .then(|| classic_message_boxes(scene.panel_mode, panel1_h));
+                let (msg_box, name_box) = match &classic {
+                    Some((body, name)) => (body, name.as_ref()),
+                    None => (msg_box, name_box),
                 };
                 if panel_text_visible(scene.panel_mode) && !panel_img.is_empty()
                     && (!self.message_panel_hidden || backlog_active)
@@ -3481,11 +3555,17 @@ impl Engine {
             }
             None => {}
         }
+        // 下面画的宿主回退界面按 1024x640 排版，小画布上画完再整体缩放；底层剧情不动。
+        let stage = self.fallback_stage();
+        let drawn = (sprites.len(), sprites2.len(), glyphs.len(), glyphs2.len());
         let hd_ui = self.is_hd_ui();
         let title_assets = self.resolve_title_assets();
         let memories_assets = self.resolve_memories_assets();
         let config_layout = self.resolve_config_layout();
-        let (lw, lh) = (self.logical_w, self.logical_h);
+        let (lw, lh) = match stage {
+            Some(_) => (crate::layout::STAGE_W, crate::layout::STAGE_H),
+            None => (self.logical_w, self.logical_h),
+        };
         let (gm_dx, gm_dy) = self.game_menu_offset();
         let is_chinese = self.native_vfs.as_ref().is_some_and(|v| v.is_chinese());
         let mem_unlocked = self.memories_unlocked();
@@ -3518,13 +3598,7 @@ impl Engine {
                         uv: [0.0, 0.0, 1.0, 1.0],
                         color: [alpha, alpha, alpha, alpha],
                     });
-                let hits = if title_assets.subdir {
-                    TITLE_HIT_SUBDIR
-                } else if hd_ui {
-                    TITLE_HIT_HD
-                } else {
-                    TITLE_HIT
-                };
+                let hits = title_assets.hits;
                 if let Some(i) = item {
                     let r = hits[i];
                     if let Some(over_name) = title_assets.over.as_deref().filter(|_| !fallback && r[2] > r[0]) {
@@ -3576,8 +3650,8 @@ impl Engine {
                 let title = format!("{}  ·  {}/10", labels[usize::from(menu.mode != 0)], menu.page + 1);
                 menu_label(&mut self.atlas, vp, &mut glyphs2, [65.0, 10.0, lw, 43.0], &title, a);
                 for (i, slot) in menu.slots.iter().enumerate() {
-                    let mut rect = crate::saveload::slot_rects(menu.hd)[i];
-                    if !menu.hd { rect[1] -= 21.0; rect[3] -= 21.0; }
+                    let mut rect = crate::saveload::slot_rects(menu.family)[i];
+                    if menu.family == UiFamily::Standard { rect[1] -= 21.0; rect[3] -= 21.0; }
                     let label = format!("{:02}  {}", menu.page * 10 + i + 1,
                         if slot.exists { &slot.comment } else { labels[2] });
                     menu_button(&mut self.atlas, vp, &mut sprites2, &mut glyphs2,
@@ -3592,8 +3666,8 @@ impl Engine {
                         });
                     }
                 }
-                let controls = if menu.hd {
-                    [[440.0, 628.0, 562.0, 692.0], [562.0, 628.0, 682.0, 692.0], [682.0, 628.0, 810.0, 692.0]]
+                let controls = if menu.family != UiFamily::Standard {
+                    crate::saveload::sheet_geometry(menu.family).controls
                 } else {
                     [[532.0, 580.0, 662.0, 612.0], [662.0, 580.0, 800.0, 612.0], [800.0, 580.0, 894.0, 612.0]]
                 };
@@ -3602,14 +3676,15 @@ impl Engine {
                 }
                 if menu.selection >= 0 && menu.slots[menu.selection as usize].exists {
                     menu_button(&mut self.atlas, vp, &mut sprites2, &mut glyphs2,
-                        crate::saveload::delete_btn_rect(menu.hd), labels[6], false, a);
+                        crate::saveload::delete_btn_rect(menu.family), labels[6], false, a);
                 }
             }
             Phase::SaveLoad(menu) => {
                 let a = menu.alpha();
                 let ac = [a; 4];
-                let slot_rects = crate::saveload::slot_rects(menu.hd);
-                if menu.hd {
+                let slot_rects = crate::saveload::slot_rects(menu.family);
+                let sheet = crate::saveload::sheet_geometry(menu.family);
+                if menu.family != UiFamily::Standard {
                     sprites2.push(SpriteDraw {
                         image: save_load_base(menu).into(),
                         rect: [0.0, 0.0, lw, lh],
@@ -3619,7 +3694,7 @@ impl Engine {
                     let title_img = if menu.mode == 0 { "saveloadSave.png" } else { "saveloadLoad.png" };
                     sprites2.push(SpriteDraw {
                         image: title_img.into(),
-                        rect: [65.0, 20.0, 352.0, 48.0],
+                        rect: sheet.title,
                         uv: [0.0, 0.0, 1.0, 1.0],
                         color: ac,
                     });
@@ -3690,7 +3765,12 @@ impl Engine {
                             color: ac,
                         });
                     if menu.slots.get(menu.selection as usize).is_some_and(|s| s.exists) {
-                        let dr = crate::saveload::delete_btn_rect(menu.hd);
+                        let dr = crate::saveload::delete_btn_rect(menu.family);
+                        let (pad, size) = if menu.family == UiFamily::Classic {
+                            (6.0, 15.0)
+                        } else {
+                            (16.0, 20.0)
+                        };
                         sprites2.push(SpriteDraw {
                             image: "~host-panel".into(),
                             rect: [dr[0], dr[1], dr[2] - dr[0], dr[3] - dr[1]],
@@ -3702,8 +3782,8 @@ impl Engine {
                             &mut self.atlas,
                             vp,
                             label,
-                            &TextBox { ox: 0.0, oy: 0.0, rect: [dr[0] + 16.0, dr[1] + 6.0, dr[2] - 8.0, dr[3]] },
-                            20.0,
+                            &TextBox { ox: 0.0, oy: 0.0, rect: [dr[0] + pad, dr[1] + 6.0, dr[2] - 8.0, dr[3]] },
+                            size,
                             6.0,
                             [1.0, 1.0, 1.0, a],
                             true,
@@ -3713,18 +3793,26 @@ impl Engine {
                         glyphs2.extend(quads);
                     }
                 }
-                if menu.hd {
+                if menu.family != UiFamily::Standard {
                     if menu.page <= 9 {
+                        let name = format!("saveload_Page{}.png", menu.page);
+                        let mut rect = sheet.page;
+                        // 800x600 的页码图按原尺寸画（第 0 页是较宽的快速存档图）。
+                        if menu.family == UiFamily::Classic {
+                            if let Some(image) = self.resources.request_image(&name).ready() {
+                                (rect[2], rect[3]) = image.logical_size();
+                            }
+                        }
                         sprites2.push(SpriteDraw {
-                            image: format!("saveload_Page{}.png", menu.page),
-                            rect: [65.0, 636.0, 208.0, 48.0],
+                            image: name,
+                            rect,
                             uv: [0.0, 0.0, 1.0, 1.0],
                             color: ac,
                         });
                     }
                     sprites2.push(SpriteDraw {
                         image: "saveloadButtons.png".into(),
-                        rect: [444.0, 636.0, 356.0, 48.0],
+                        rect: sheet.buttons,
                         uv: [0.0, 0.0, 1.0, 1.0],
                         color: ac,
                     });
@@ -4072,7 +4160,9 @@ impl Engine {
                     } else {
                         format!("音楽鑑賞  ·  {}/{}", m.mode + 1, m.page_count())
                     };
-                    menu_label(&mut self.atlas, vp, &mut glyphs2, [96.0, 20.0, lw - 96.0, 64.0], &title, a);
+                    // 非 HD 回退版面的曲目列表从 y=34 开始，标题放在它上方。
+                    let (ty0, ty1) = if m.hd { (20.0, 64.0) } else { (2.0, 32.0) };
+                    menu_label(&mut self.atlas, vp, &mut glyphs2, [96.0, ty0, lw - 96.0, ty1], &title, a);
                     let track_hit = if m.hd { crate::music::TRACK_HIT_HD } else { crate::music::TRACK_HIT };
                     for row in 0..crate::music::MODE_TRACKS {
                         let abs = m.mode * crate::music::MODE_TRACKS + row;
@@ -4371,6 +4461,15 @@ impl Engine {
             Phase::Config(cfg, _) => {
                 let a = cfg.alpha();
                 let ac = [a; 4];
+                let layout = config_layout.unwrap_or(crate::config::ConfigLayout::Standard);
+                let geometry = crate::config::art_geometry(layout);
+                // 800x600 各作品的角色语音开关个数不同，只在底图画了方框的位置打勾。
+                let voice_base = (layout == crate::config::ConfigLayout::Classic)
+                    .then(|| self.resources.request_image("configBase.png"))
+                    .and_then(|state| match state {
+                        ResourceState::Ready(image) => Some(image),
+                        _ => None,
+                    });
                 sprites2
                     .push(SpriteDraw {
                         image: "configBase.png".into(),
@@ -4378,18 +4477,9 @@ impl Engine {
                         uv: [0.0, 0.0, 1.0, 1.0],
                         color: ac,
                     });
-                let hover_xy = if hd_ui {
-                    match cfg.hover {
-                        Some(100) => Some((584.0, 594.0)),
-                        Some(101) => Some((700.0, 594.0)),
-                        _ => None,
-                    }
-                } else {
-                    match cfg.hover {
-                        Some(100) => Some((679.0, 541.0)),
-                        Some(101) => Some((803.0, 541.0)),
-                        _ => None,
-                    }
+                let hover_xy = match cfg.hover {
+                    Some(cmd @ (100 | 101)) => Some(geometry.hover[usize::from(cmd - 100)]),
+                    _ => None,
                 };
                 if let Some((x, y)) = hover_xy {
                     let (cw, ch) = self
@@ -4421,8 +4511,7 @@ impl Engine {
                     .ready()
                     .map(|i| i.logical_size())
                     .unwrap_or((15.0, 25.0));
-                let sliders = if hd_ui { crate::config::SLIDERS_HD } else { crate::config::SLIDERS };
-                for (i, &(_cmd, _hit_x0, base_x, y)) in sliders.iter().enumerate() {
+                for (i, &(_cmd, _hit_x0, base_x, y)) in geometry.sliders.iter().enumerate() {
                     let v = vals[i].clamp(0, 100);
                     let x = base_x + (200 * v / 100) as f32;
                     sprites2
@@ -4439,8 +4528,7 @@ impl Engine {
                     .ready()
                     .map(|i| i.logical_size())
                     .unwrap_or((21.0, 32.0));
-                let mute_checks: &[(f32, f32)] = if hd_ui { &crate::config::MUTE_CHECKS_HD } else { &crate::config::MUTE_CHECKS };
-                for (i, &(x, y)) in mute_checks.iter().enumerate() {
+                for (i, &(x, y)) in geometry.mute_checks.iter().enumerate() {
                     if [s.mute_bgm, s.mute_voice, s.mute_se][i] {
                         sprites2
                             .push(SpriteDraw {
@@ -4451,9 +4539,11 @@ impl Engine {
                             });
                     }
                 }
-                let voice_checks: &[(f32, f32)] = if hd_ui { &crate::config::VOICE_CHECKS_HD } else { &crate::config::VOICE_CHECKS };
-                for (i, &(x, y)) in voice_checks.iter().enumerate() {
-                    if s.voice_chars[i] {
+                for (i, &(x, y)) in geometry.voice_checks.iter().enumerate() {
+                    let boxed = voice_base.as_ref().is_none_or(|base| {
+                        has_checkbox(&base.rgba, base.w, base.h, x as u32 + 1, y as u32 + 12)
+                    });
+                    if boxed && s.voice_chars[i] {
                         sprites2
                             .push(SpriteDraw {
                                 image: "checkmark.png".into(),
@@ -4463,8 +4553,7 @@ impl Engine {
                             });
                     }
                 }
-                let checks = if hd_ui { crate::config::CHECKS_HD } else { crate::config::CHECKS };
-                for &(cmd, x, y) in checks.iter() {
+                for &(cmd, x, y) in geometry.checks.iter() {
                     if crate::config::check_state(&s, cmd) {
                         sprites2
                             .push(SpriteDraw {
@@ -4475,11 +4564,7 @@ impl Engine {
                             });
                     }
                 }
-                let (sm_x, sm_y) = if hd_ui {
-                    (318.0, if cfg.screen_mode == 0 { 168.0 } else { 122.0 })
-                } else {
-                    (415.0, if cfg.screen_mode == 0 { 112.0 } else { 68.0 })
-                };
+                let (sm_x, sm_y) = geometry.screen[usize::from(cfg.screen_mode != 0)];
                 sprites2
                     .push(SpriteDraw {
                         image: "checkmark.png".into(),
@@ -4488,22 +4573,12 @@ impl Engine {
                         color: ac,
                     });
                 drop(s);
-                let (face_box, sample_box, sample_text, sample_size, sample_ruby) = if hd_ui {
-                    (
-                        TextBox { ox: 0.0, oy: 0.0, rect: [42.0, 422.0, 270.0, 466.0] },
-                        TextBox { ox: 0.0, oy: 0.0, rect: [48.0, 470.0, 240.0, 542.0] },
-                        if is_chinese { "字体预览\\n　简体中文" } else { "フォント表示\\n　サンプル" },
-                        18.0,
-                        0.0,
-                    )
-                } else {
-                    (
-                        TextBox { ox: 0.0, oy: 0.0, rect: [129.0, 374.0, 361.0, 422.0] },
-                        TextBox { ox: 0.0, oy: 0.0, rect: [145.0, 418.0, 323.0, 500.0] },
-                        "地球で最後の\\n　　　　恋物語",
-                        22.0,
-                        10.0,
-                    )
+                let face_box = TextBox { ox: 0.0, oy: 0.0, rect: geometry.face_box };
+                let sample_box = TextBox { ox: 0.0, oy: 0.0, rect: geometry.sample_box };
+                let (sample_text, sample_size, sample_ruby) = match layout {
+                    crate::config::ConfigLayout::Standard => ("地球で最後の\\n　　　　恋物語", 22.0, 10.0),
+                    _ if is_chinese => ("字体预览\\n　简体中文", 18.0, 0.0),
+                    _ => ("フォント表示\\n　サンプル", 18.0, 0.0),
                 };
                 glyphs2
                     .extend(
@@ -4610,6 +4685,17 @@ impl Engine {
                             color: [1.0; 4],
                         });
                 }
+            }
+        }
+        if let Some(stage) = stage {
+            // 铺满排版区的背景仍铺满画布，其余按比例摆放。
+            let canvas = [0.0, 0.0, self.logical_w, self.logical_h];
+            let full = [0.0, 0.0, crate::layout::STAGE_W, crate::layout::STAGE_H];
+            for sprite in sprites.iter_mut().skip(drawn.0).chain(sprites2.iter_mut().skip(drawn.1)) {
+                sprite.rect = if sprite.rect == full { canvas } else { stage.place(sprite.rect) };
+            }
+            for glyph in glyphs.iter_mut().skip(drawn.2).chain(glyphs2.iter_mut().skip(drawn.3)) {
+                glyph.rect = stage.place(glyph.rect);
             }
         }
         (
@@ -4960,7 +5046,7 @@ impl Engine {
     }
 }
 fn save_load_base(menu: &SaveLoadMenu) -> &'static str {
-    match (menu.hd, menu.mode) {
+    match (menu.family != UiFamily::Standard, menu.mode) {
         (true, _) => "saveloadBase.png",
         (false, 0) => "saveBase0.png",
         (false, _) => "loadBase0.png",
@@ -5069,6 +5155,14 @@ fn panel_asset(mode: i64) -> &'static str {
         _ => "",
     }
 }
+/// 800x600 的黑条与半透明条是另一套尺寸的图。
+fn panel_asset_for(family: UiFamily, mode: i64) -> &'static str {
+    match (family, mode) {
+        (UiFamily::Classic, 3 | 6) => "BLACK800x75.png",
+        (UiFamily::Classic, 5) => "TRANS800x75.png",
+        _ => panel_asset(mode),
+    }
+}
 fn panel_rect_for_mode(mode: i64) -> [f32; 4] {
     match mode {
         1 => [0.0, 457.0, 1024.0, 183.0],
@@ -5092,7 +5186,7 @@ fn push_panel_layer_ex(
     mode: i64,
     panel1_name: &str,
     panel1_rect: [f32; 4],
-    hd: bool,
+    family: UiFamily,
     font_size: f32,
     ruby_size: f32,
     alpha: f32,
@@ -5101,6 +5195,7 @@ fn push_panel_layer_ex(
     if !panel_text_visible(mode) || alpha <= 0.0 {
         return;
     }
+    let hd = family == UiFamily::Hd;
     let (lw, lh) = (vp.logical_w, vp.logical_h);
     let (
         panel_img,
@@ -5116,17 +5211,22 @@ fn push_panel_layer_ex(
             }
         }
         2 => {
-            if hd {
+            if family != UiFamily::Standard {
                 (panel_asset(2), [0.0, 0.0, lw, lh], &MSG_BOX_HD_FULL, Some(&NAME_BOX_HD_FULL))
             } else {
                 (panel_asset(2), panel_rect_for_mode(2), &MSG_BOX_FULL, Some(&NAME_BOX_FULL))
             }
         }
-        3 => (panel_asset(3), [0.0, lh - 75.0, lw, 75.0], &MSG_BOX_BAR, Some(&NAME_BOX_BAR)),
-        5 => (panel_asset(5), [0.0, lh - 75.0, lw, 75.0], &MSG_BOX_BAR, Some(&NAME_BOX_BAR)),
+        3 => (panel_asset_for(family, 3), [0.0, lh - 75.0, lw, 75.0], &MSG_BOX_BAR, Some(&NAME_BOX_BAR)),
+        5 => (panel_asset_for(family, 5), [0.0, lh - 75.0, lw, 75.0], &MSG_BOX_BAR, Some(&NAME_BOX_BAR)),
         4 => (panel_asset(4), [0.0, 0.0, lw, lh], if hd { &MSG_BOX_HD_FULL } else { &MSG_BOX_FULL2 }, None),
-        6 => (panel_asset(6), [0.0, lh - 75.0, lw, 75.0], &MSG_BOX_BAR, Some(&NAME_BOX_BAR)),
+        6 => (panel_asset_for(family, 6), [0.0, lh - 75.0, lw, 75.0], &MSG_BOX_BAR, Some(&NAME_BOX_BAR)),
         _ => return,
+    };
+    let classic = (family == UiFamily::Classic).then(|| classic_message_boxes(mode, panel1_rect[3]));
+    let (msg_box, name_box) = match &classic {
+        Some((body, name)) => (body, name.as_ref()),
+        None => (msg_box, name_box),
     };
     sprites
         .push(SpriteDraw {
@@ -5255,7 +5355,7 @@ fn config_widget(
             audio.borrow_mut().play_aux(name, vol, channel);
             return;
         }
-        26..=33 => {
+        26..=35 => {
             let i = (cmd - 26) as usize;
             s.voice_chars[i] = !s.voice_chars[i];
         }
@@ -5409,15 +5509,8 @@ fn select_choice_rect(logical_w: f32, logical_h: f32, count: usize, index: usize
 fn select_hit_test(logical_w: f32, logical_h: f32, count: usize, x: f32, y: f32) -> Option<usize> {
     (0..count).find(|&i| in_rect(x, y, select_choice_rect(logical_w, logical_h, count, i)))
 }
-fn title_hit_test_layout(hd: bool, subdir: bool, x: f32, y: f32) -> Option<usize> {
-    let table = if subdir {
-        &TITLE_HIT_SUBDIR
-    } else if hd {
-        &TITLE_HIT_HD
-    } else {
-        &TITLE_HIT
-    };
-    table
+fn title_hit_test(hits: &[[f32; 4]; 6], x: f32, y: f32) -> Option<usize> {
+    hits
         .iter()
         .position(|r| r[2] > r[0] && x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
 }

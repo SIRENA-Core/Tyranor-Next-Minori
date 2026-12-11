@@ -38,14 +38,14 @@ pub struct Settings {
     pub cls: i64,
     pub stretch_acc: i64,
     pub stretch_aa: i64,
-    pub voice_chars: [bool; 8],
+    pub voice_chars: [bool; 10],
     pub window_x: i64,
     pub window_y: i64,
     pub window_width: i64,
     pub window_height: i64,
     pub window_mode: i64,
 }
-pub const VOICE_KEYS: [&str; 8] = [
+pub const VOICE_KEYS: [&str; 10] = [
     "sio",
     "ryo",
     "eri",
@@ -54,6 +54,9 @@ pub const VOICE_KEYS: [&str; 8] = [
     "may",
     "nat",
     "etc",
+    // 部分作品的设置页有十个开关；前八个名字是 eden 的语音文件前缀。
+    "voice9",
+    "voice10",
 ];
 impl Default for Settings {
     fn default() -> Self {
@@ -95,7 +98,7 @@ impl Default for Settings {
             cls: 0,
             stretch_acc: 1,
             stretch_aa: 1,
-            voice_chars: [true; 8],
+            voice_chars: [true; 10],
             window_x: 0,
             window_y: 0,
             window_width: 0,
