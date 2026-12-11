@@ -312,7 +312,7 @@ impl ApplicationHandler for App {
             Ok(())
         })();
         if let Err(e) = result {
-            self.java.error(&format!("引擎初始化失败：{e:#}"));
+            self.java.error(&format!("{e:#}"));
         }
     }
     fn suspended(&mut self, _: &ActiveEventLoop) {
@@ -575,11 +575,17 @@ pub fn android_main(android: AndroidApp) {
     let java = Java(android.clone());
     let result = (|| -> anyhow::Result<()> {
         let root = java.field("gameDir")?;
-        std::env::set_var("MINORI_SAVE_DIR", java.field("saveDir")?);
-        std::env::set_var("MINORI_LANGUAGE", java.field("language")?);
+        let save_dir = PathBuf::from(java.field("saveDir")?);
+        let language = crate::launch_settings::apply(
+            &save_dir,
+            &java.field("settingsJson")?,
+            &java.field("language")?,
+        );
+        std::env::set_var("MINORI_SAVE_DIR", &save_dir);
+        std::env::set_var("MINORI_LANGUAGE", language);
         std::env::set_var("MINORI_PROFILE", java.field("gameProfile")?);
         std::env::set_var("MINORI_FONT_FILE", java.field("fontPath")?);
-        std::env::set_var("HOME", java.field("saveDir")?);
+        std::env::set_var("HOME", &save_dir);
         std::env::set_var("VLC_DATA_PATH", "/system/usr/share");
         let mut builder = EventLoop::builder();
         builder.with_android_app(android);
@@ -588,7 +594,7 @@ pub fn android_main(android: AndroidApp) {
         // 控件文字固定用内置字体，汉化补丁自带字体可能缺假名或汉字。
         let bar = QuickBar::new(
             GlyphAtlas::from_system()?,
-            Some(PathBuf::from(java.field("saveDir")?).join("quickbar.tsv")),
+            Some(save_dir.join("quickbar.tsv")),
             Instant::now(),
         );
         let mut app = App {
@@ -607,6 +613,6 @@ pub fn android_main(android: AndroidApp) {
         Ok(())
     })();
     if let Err(e) = result {
-        java.error(&format!("启动失败：{e:#}"));
+        java.error(&format!("{e:#}"));
     }
 }
