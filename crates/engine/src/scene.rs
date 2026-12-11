@@ -1334,6 +1334,7 @@ impl Scene {
         self.shake = Some(Shake {
             mode,
             amt,
+            // 0x4d9c8f / 0x5353a0：单位 10ms，与 100Hz 的 VM 调度器一致。
             ticks_left: dur.saturating_abs(),
             dir_t: 0,
             dx,
@@ -1364,6 +1365,9 @@ impl Scene {
         }
         if let Some(snow2) = &mut self.snow2 {
             snow2.fadeout();
+        }
+        if let Some(cutin) = &mut self.effect_cutin {
+            cutin.fadeout();
         }
     }
     pub fn end_effect(&mut self) {
@@ -1791,6 +1795,44 @@ fn random_shake_direction(amt: i64) -> (f32, f32) {
 
 #[cfg(test)]
 mod compat_scene_tests {
+    #[test]
+    fn shake_duration_uses_centiseconds_for_both_signs() {
+        for (mode, duration, seconds) in [("O", 200, 2), ("R", -1000, 10)] {
+            let mut scene = super::Scene::default();
+            scene.shake_screen(mode, 30, duration);
+            for _ in 1..seconds * eden_vm::Scheduler::DEFAULT_TPS {
+                scene.tick();
+            }
+            assert!(scene.shake.is_some());
+            scene.tick();
+            assert!(scene.shake.is_none());
+        }
+    }
+
+    #[test]
+    fn cutin_fadeout_skips_hold_without_interrupting_entry() {
+        for fade_during_entry in [true, false] {
+            let mut scene = super::Scene::default();
+            scene.start_effect_cutin(crate::stage_fx::EffectCutin::new(
+                "slide.png", 800, 300, -1, 1000,
+            ));
+            if fade_during_entry {
+                scene.fadeout_effect();
+            } else {
+                for _ in 0..100 {
+                    scene.tick();
+                }
+                assert_eq!(scene.effect_cutin.as_ref().unwrap().x, 0);
+                scene.fadeout_effect();
+            }
+            for _ in 0..100 {
+                scene.tick();
+            }
+            assert_eq!(scene.pending_sounds, ["slide.wav"]);
+            assert!(scene.effect_cutin.is_none());
+        }
+    }
+
     #[test]
     fn rebuild_applies_filters_before_stage_and_restores_finder() {
         let vars = [

@@ -162,7 +162,7 @@ impl CutinLayer {
 /// `.effect Cutin <图> <停留> <速度>`（ef first 0x50ea30 构造、0x50e470 更新）。
 /// 图片垂直居中（`max(0,(H-h)/2)`），速度为正从左滑入、向右滑出，为负从右滑入、向左滑出。
 /// 初速 ±2 像素/次，每次乘以 `|速度|/100`（不大于 1 时取 1.5）。滑到位后播放同名 `.wav`，
-/// 停留时间（毫秒）小于 0 就一直停着，直到被下一个 `.effect` 替换；停留结束后滑出并结束。
+/// 停留时间（毫秒）小于 0 时等到 fadeout 才滑出，也可被下一个特效直接替换。
 #[derive(Debug, Clone, PartialEq)]
 pub struct EffectCutin {
     pub image: String,
@@ -205,6 +205,10 @@ impl EffectCutin {
     }
     pub fn finished(&self) -> bool {
         self.state >= 3
+    }
+    /// 0x50e6e0 仅在停留阶段检查淡出标记。清掉停留时间即可，滑入和到位音效照常完成。
+    pub fn fadeout(&mut self) {
+        self.hold = 0;
     }
     fn step(&mut self) {
         self.x = self.x.saturating_add(self.vel as i32);
