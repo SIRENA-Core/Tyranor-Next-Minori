@@ -4,6 +4,6 @@ pub mod scheduler;
 pub mod text;
 pub mod trace;
 pub use exec::{atoi_def0, BacklogEntry, MessageView, RunState, SaveState, Step, Vm};
-pub use host::Host;
+pub use host::{Host, StageFilters};
 pub use scheduler::Scheduler;
 pub use trace::TraceHost;

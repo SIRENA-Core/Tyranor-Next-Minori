@@ -1,4 +1,6 @@
-use eden_formats::script::{Arg, BodyToken, CharCmd, NamedLayerCommand, NodeKind, ScriptIr};
+use eden_formats::script::{
+    Arg, BodyToken, CharCmd, Cutin, NamedLayerCommand, NoOpKind, NodeKind, ScriptIr,
+};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -67,6 +69,9 @@ pub struct CoverageReport {
     pub unimplemented_lines: usize,
     pub message_controls: BTreeMap<String, usize>,
     pub commands: BTreeMap<String, CommandStat>,
+    /// 原程序加载脚本时整行丢弃的行（首词不在命令表里），按首词计数。不计入命令行数。
+    pub ignored_lines: usize,
+    pub ignored: BTreeMap<String, usize>,
 }
 
 impl CoverageReport {
@@ -81,12 +86,21 @@ impl CoverageReport {
             unimplemented_lines: 0,
             message_controls: BTreeMap::new(),
             commands: BTreeMap::new(),
+            ignored_lines: 0,
+            ignored: BTreeMap::new(),
         }
     }
 
     pub fn analyze_script(&mut self, script_name: &str, ir: &ScriptIr) {
         self.scripts_total += 1;
         for node in &ir.nodes {
+            if let NodeKind::NoOp(eden_formats::script::NoOp { kind: NoOpKind::Unregistered(line) }) = &node.kind {
+                self.ignored_lines += 1;
+                let word = line.split_whitespace().next().unwrap_or_default();
+                let word = if word.starts_with(['.', ':']) { word } else { "(正文)" };
+                *self.ignored.entry(word.to_owned()).or_default() += 1;
+                continue;
+            }
             let Some((tag, status, shape, detail)) = classify_node(&node.kind) else {
                 continue;
             };
@@ -139,6 +153,19 @@ impl CoverageReport {
                 out.push_str(&format!(" {ctrl}={count}"));
             }
             out.push('\n');
+        }
+        if self.ignored_lines > 0 {
+            let words: Vec<String> = self
+                .ignored
+                .iter()
+                .take(12)
+                .map(|(k, v)| format!("{k}({v})"))
+                .collect();
+            out.push_str(&format!(
+                "ignored_by_original={} ({})\n",
+                self.ignored_lines,
+                words.join(", ")
+            ));
         }
         out.push_str("tag\tstatus\tcount\tscripts\tshapes\n");
         for stat in self.commands.values() {
@@ -344,11 +371,8 @@ fn classify_node(kind: &NodeKind) -> Option<(String, SupportStatus, String, Opti
             ))
         }
         NodeKind::PlayVoice(p) => {
-            let status = if p.rest.is_empty() || p.name == Arg::Star {
-                SupportStatus::Implemented
-            } else {
-                SupportStatus::Partial
-            };
+            // 原程序只读第一个参数（ef latter 0x47186e），多余参数一律不看。
+            let status = SupportStatus::Implemented;
             let rest_types: Vec<&str> = p.rest.iter().map(classify_arg).collect();
             let shape = if rest_types.is_empty() {
                 format!("1({})", classify_arg(&p.name))
@@ -418,10 +442,9 @@ fn classify_node(kind: &NodeKind) -> Option<(String, SupportStatus, String, Opti
         )),
         NodeKind::ShakeScreen(s) => {
             let mode = s.mode.to_string();
-            let known = matches!(
-                mode.to_ascii_lowercase().as_str(),
-                "0" | "1" | "2" | "3" | "r" | "z" | "v" | "h" | "random" | "zoom" | "vertical" | "horizontal"
-            );
+            // 原程序只看首字母（ef first 0x4d9bf0）：Z/V/H/O 各有模式，T 是另一种模式（本引擎未实现），
+            // 其余一律随机方向。
+            let known = !mode.as_bytes().first().is_some_and(|b| b.eq_ignore_ascii_case(&b'T'));
             let status = if known {
                 SupportStatus::Implemented
             } else {
@@ -435,7 +458,8 @@ fn classify_node(kind: &NodeKind) -> Option<(String, SupportStatus, String, Opti
             let name = e.name.to_string();
             let known = matches!(
                 name.as_str(),
-                "CrossFade" | "CrossFade2" | "Firefly" | "WScroll2" | "fadeout" | "end" | "*"
+                "CrossFade" | "CrossFade2" | "Firefly" | "WScroll2" | "Snow" | "SnowH" | "Snow2"
+                    | "Snow2H" | "Snow2HR" | "Cutin" | "fadeout" | "end" | "*"
             );
             let status = if known {
                 SupportStatus::Implemented
@@ -487,6 +511,41 @@ fn classify_node(kind: &NodeKind) -> Option<(String, SupportStatus, String, Opti
                 None,
             ))
         }
+        NodeKind::Screen(f) | NodeKind::Overlay(f) => Some((
+            kind.tag().into(),
+            SupportStatus::Implemented,
+            format!("argc={}", 2 + usize::from(f.fg.is_some())),
+            None,
+        )),
+        NodeKind::HsvFilter(_) => {
+            Some(("HSVfilter".into(), SupportStatus::Implemented, "argc=6".into(), None))
+        }
+        NodeKind::Frame(f) => Some((
+            "frame".into(),
+            SupportStatus::Implemented,
+            classify_word(&f.file).into(),
+            None,
+        )),
+        NodeKind::Cutin(c) => {
+            let shape = match c {
+                Cutin::Load(_) => "load",
+                Cutin::Present(_) => "present",
+                Cutin::Release(_) => "release",
+                Cutin::ReleaseAll => "releaseall",
+            };
+            Some(("cutin".into(), SupportStatus::Implemented, shape.into(), None))
+        }
+        NodeKind::RotateFg(r) => {
+            let status = if matches!((r.sub.as_str(), r.args.len()),
+                ("end" | "wait", 0) | ("start", 8) | ("set", 5)) {
+                SupportStatus::Implemented
+            } else {
+                SupportStatus::Partial
+            };
+            let shape = format!("{}(argc={})", r.sub, r.args.len());
+            let detail = (status != SupportStatus::Implemented).then(|| shape.clone());
+            Some(("rotateFG".into(), status, shape, detail))
+        }
         NodeKind::Raw(r) => {
             let tokens: Vec<&str> = r.text.split_whitespace().collect();
             let args: Vec<&str> = tokens.iter().skip(1).map(|t| classify_word(t)).collect();
@@ -533,5 +592,36 @@ mod tests {
             report.commands["@unknown_cmd"].status,
             SupportStatus::Unimplemented
         );
+    }
+
+    #[test]
+    fn classifies_stage_filters_frame_cutin_and_ignored_lines() {
+        let ir = ScriptIr::parse(
+            "\
+.screen * grad.png *\n\
+.overlay a.png b.png\n\
+.HSVfilter 0 -20 0 0 -20 0\n\
+.frame finder.png\n\
+.cutin present img.png\n\
+.rotateFG end\n\
+.rotateFG start 1 2\n\
+.effect Snow2HR leaf 40 -300\n\
+.effect Cutin c.png 0 200\n\
+.shakeScreen O 3 100\n\
+.shakeScreen T 3 100\n\
+.playVoice v001 extra 1\n\
+..message\n\
+.pwanel 1\n",
+        );
+        let mut report = CoverageReport::new("synthetic", "ja");
+        report.analyze_script("synthetic.sc", &ir);
+        for tag in ["screen", "overlay", "HSVfilter", "frame", "cutin", "playVoice", "effect"] {
+            assert_eq!(report.commands[tag].status, SupportStatus::Implemented, "{tag}");
+        }
+        assert_eq!(report.commands["rotateFG"].status, SupportStatus::Partial);
+        assert_eq!(report.commands["shakeScreen"].status, SupportStatus::Partial);
+        assert_eq!(report.partial_lines, 2);
+        assert_eq!(report.ignored_lines, 2);
+        assert_eq!(report.ignored.get(".pwanel"), Some(&1));
     }
 }

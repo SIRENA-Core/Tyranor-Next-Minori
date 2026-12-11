@@ -12,6 +12,7 @@ pub struct TraceHost {
     pub message_done: bool,
     pub voice_active: bool,
     pub panel_mode: i64,
+    pub edition: char,
 }
 impl TraceHost {
     pub fn new() -> Self {
@@ -22,6 +23,7 @@ impl TraceHost {
             message_done: true,
             voice_active: false,
             panel_mode: 0,
+            edition: 'e',
         }
     }
     pub fn add_script(&mut self, name: &str, ir: ScriptIr) {
@@ -40,6 +42,12 @@ fn args(a: &[Arg]) -> String {
     a.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")
 }
 impl Host for TraceHost {
+    fn script_edition(&self) -> char {
+        self.edition
+    }
+    fn stage_filters(&mut self, f: &crate::host::StageFilters) {
+        self.trace.push(format!("filters screen={:?} overlay={:?} hsv={:?}", f.screen, f.overlay, f.hsv));
+    }
     fn message(&mut self, m: &Message, _is_read: bool) {
         let voice = m
             .voice

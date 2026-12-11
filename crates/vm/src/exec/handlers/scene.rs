@@ -1,5 +1,5 @@
 use super::super::Vm;
-use crate::host::Host;
+use crate::host::{Host, StageFilters};
 use eden_formats::script::NodeKind;
 pub fn exec<H: Host>(vm: &mut Vm<H>) -> crate::Step {
     match &vm.ir.nodes[vm.pc as usize - 1].kind {
@@ -55,6 +55,35 @@ pub fn exec<H: Host>(vm: &mut Vm<H>) -> crate::Step {
         }
         NodeKind::Effect(e) => vm.host.effect(e),
         NodeKind::Effect2(e) => vm.host.effect2(e),
+        NodeKind::Screen(f) | NodeKind::Overlay(f) => {
+            let keys = if matches!(&vm.ir.nodes[vm.pc as usize - 1].kind, NodeKind::Screen(_)) {
+                StageFilters::SCREEN_KEYS
+            } else {
+                StageFilters::OVERLAY_KEYS
+            };
+            if let Some(fg) = &f.fg {
+                vm.system.insert(keys[0].into(), fg.clone());
+            }
+            vm.system.insert(keys[1].into(), f.bg.clone());
+            vm.system.insert(keys[2].into(), f.st.clone());
+            let filters = StageFilters::from_system(&vm.system);
+            vm.host.stage_filters(&filters);
+        }
+        NodeKind::HsvFilter(h) => {
+            // 原程序把 H 夹到 ±180、S/V 夹到 ±100 后保存（渲染器 +0x42c..0x440）。
+            for (i, (key, value)) in StageFilters::HSV_KEYS.iter().zip(h.values).enumerate() {
+                let limit = if i % 3 == 0 { 180 } else { 100 };
+                vm.system.insert((*key).into(), value.clamp(-limit, limit).to_string());
+            }
+            let filters = StageFilters::from_system(&vm.system);
+            vm.host.stage_filters(&filters);
+        }
+        NodeKind::Frame(f) => {
+            vm.system.insert("frameFilename".into(), f.file.clone());
+            vm.host.frame(&f.file);
+        }
+        NodeKind::Cutin(c) => vm.host.cutin(c),
+        NodeKind::RotateFg(r) => vm.host.rotate_fg(r),
         _ => {}
     }
     crate::Step::Continue

@@ -476,6 +476,8 @@ enum ShakeMode {
     Zoom,
     Vertical,
     Horizontal,
+    /// `O`：以画面中心为轴随机转动（ef first 模式 9，0x4e2ad5）。
+    Rotate,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Shake {
@@ -486,6 +488,10 @@ pub struct Shake {
     pub dx: f32,
     pub dy: f32,
     zoomed: bool,
+    /// 第二个参数不为正时，随机方向多一个“不动”（原程序模式 13，九选一）。
+    nine: bool,
+    /// 转动角度（弧度）。
+    pub angle: f32,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct FireflyParticle {
@@ -697,7 +703,8 @@ pub struct Scene {
     pub pending_chars: std::collections::BTreeMap<i64, PendingChar>,
     pub active_chars: std::collections::BTreeMap<i64, SceneStand>,
     pub(crate) layer_anims: Vec<LayerMoveAnim>,
-    pub wscroll2_active: bool,
+    pub walk: Option<crate::stage_fx::WalkScroll>,
+    pub rotation: Option<crate::stage_fx::FgRotation>,
     pub tr: TrSpec,
     pub active_tr: Option<ActiveTr>,
     pub panel_mode: i64,
@@ -713,6 +720,22 @@ pub struct Scene {
     pub cg_anim: Option<CgAnim>,
     pub msg_type_paused: bool,
     pub effect_tick: bool,
+    /// `.screen` / `.overlay` / `.HSVfilter` 的当前值，在 `.stage` 时烘焙进图层。
+    pub filters: eden_vm::host::StageFilters,
+    /// `.frame` 的帧图（画在前景之上、消息窗之下）。
+    pub frame: Option<String>,
+    pub finder: crate::stage_fx::FinderTimer,
+    pub cutin: crate::stage_fx::CutinLayer,
+    pub effect_cutin: Option<crate::stage_fx::EffectCutin>,
+    /// `.effect Snow` / `.effect SnowH`（与 `.effect2` 的雪分开，占 `.effect` 槽位）。
+    pub effect_snow: Option<SnowEffect>,
+    pub snow2: Option<crate::stage_fx::Snow2Effect>,
+    /// 特效触发、待宿主播放的音效。
+    pub pending_sounds: Vec<String>,
+    /// 最近一次写回局部变量 `finderCounter` 的秒数。
+    pub finder_written: i64,
+    /// 本帧处于快进（Ctrl 或跳过模式），由引擎每帧更新。
+    pub skipping: bool,
 }
 impl Default for Scene {
     fn default() -> Self {
@@ -730,7 +753,8 @@ impl Default for Scene {
             pending_chars: std::collections::BTreeMap::new(),
             active_chars: std::collections::BTreeMap::new(),
             layer_anims: Vec::new(),
-            wscroll2_active: false,
+            walk: None,
+            rotation: None,
             tr: TrSpec {
                 kind: 0,
                 mask: None,
@@ -750,6 +774,16 @@ impl Default for Scene {
             cg_anim: None,
             msg_type_paused: false,
             effect_tick: true,
+            filters: Default::default(),
+            frame: None,
+            finder: Default::default(),
+            cutin: Default::default(),
+            effect_cutin: None,
+            effect_snow: None,
+            snow2: None,
+            pending_sounds: Vec::new(),
+            finder_written: 0,
+            skipping: false,
         }
     }
 }
@@ -802,7 +836,7 @@ impl Scene {
     pub fn stage(&mut self, name: &str, x: i64, y: i64) {
         self.stage_layers(
             (!name.is_empty() && name != "*").then(|| BgSlot {
-                name: name.to_string(),
+                name: self.fx_name(name, crate::image_fx::LayerKind::Background, None),
                 win_x: x,
                 win_y: y,
             }),
@@ -811,9 +845,47 @@ impl Scene {
             None,
         );
     }
+    /// 按当前 `.screen` / `.overlay` / `.HSVfilter` 给舞台图层换上派生图名。
+    fn layer_fx(
+        &self,
+        kind: crate::image_fx::LayerKind,
+        stand: Option<&eden_formats::native_stage::StandFilter>,
+    ) -> crate::image_fx::LayerFx {
+        use crate::image_fx::{LayerFx, LayerKind};
+        let f = &self.filters;
+        let slot = match kind {
+            LayerKind::Foreground => 0,
+            LayerKind::Background => 1,
+            LayerKind::Stand => 2,
+        };
+        let (mut sat, mut val) = match kind {
+            LayerKind::Foreground => (0, 0),
+            LayerKind::Background => (f.hsv[1] as i32, f.hsv[2] as i32),
+            LayerKind::Stand => (f.hsv[4] as i32, f.hsv[5] as i32),
+        };
+        let mut overlay = f.overlay[slot].clone();
+        if let Some(sf) = stand {
+            if let Some([_, s, v]) = sf.hsv {
+                (sat, val) = (s, v);
+            }
+            if let Some(o) = &sf.overlay {
+                overlay = o.clone();
+            }
+        }
+        LayerFx { kind, sat, val, overlay, screen: f.screen[slot].clone() }
+    }
+    fn fx_name(
+        &self,
+        name: &str,
+        kind: crate::image_fx::LayerKind,
+        stand: Option<&eden_formats::native_stage::StandFilter>,
+    ) -> String {
+        crate::image_fx::decorate(name, &self.layer_fx(kind, stand))
+    }
     pub fn stage_native(&mut self, native: &eden_formats::native_stage::NativeStage) {
+        use crate::image_fx::LayerKind;
         let bg = native.background.as_ref().map(|b| BgSlot {
-            name: b.resource.clone(),
+            name: self.fx_name(&b.resource, LayerKind::Background, None),
             win_x: b.x as i64,
             win_y: b.y as i64,
         });
@@ -822,7 +894,7 @@ impl Scene {
             .iter()
             .enumerate()
             .map(|(idx, s)| SceneStand {
-                resource: s.resource.clone(),
+                resource: self.fx_name(&s.resource, LayerKind::Stand, s.filter.as_ref()),
                 x: s.position,
                 y_off: s.resource_parameter,
                 z: idx as i64,
@@ -839,10 +911,14 @@ impl Scene {
             &native.foreground.plus,
         ] {
             if let Some(name) = layer {
-                fg_layers.push(name.clone());
+                fg_layers.push(self.fx_name(name, LayerKind::Foreground, None));
             }
         }
-        let fg_prefix = native.foreground.prefix.clone();
+        let fg_prefix = native
+            .foreground
+            .prefix
+            .as_ref()
+            .map(|name| self.fx_name(name, LayerKind::Foreground, None));
         self.stage_layers(bg, stands, fg_layers, fg_prefix);
     }
     pub fn stage_layers(
@@ -911,6 +987,7 @@ impl Scene {
         self.stands = stands;
         self.fg_layers = fg_layers;
         self.fg_prefix = fg_prefix;
+        self.rotation = None;
         self.fg_x = 0;
         self.fg_y = 0;
     }
@@ -1235,27 +1312,35 @@ impl Scene {
             }
         }
     }
+    /// `.shakeScreen 模式 幅度 时长`。模式取首字母（ef first 0x4d9bf0 的跳转表）：
+    /// `Z` 缩放、`V` 竖、`H` 横、`O` 旋转，其它（`R`、数字等）随机方向。时长取绝对值；
+    /// 随机模式下时长不为正时改用九个方向（含不动）随机。
     pub fn shake_screen(&mut self, mode: &str, amt: i64, dur: i64) {
         let mode = match mode.as_bytes().first().map(|b| b.to_ascii_uppercase()) {
             Some(b'Z') => ShakeMode::Zoom,
             Some(b'V') => ShakeMode::Vertical,
             Some(b'H') => ShakeMode::Horizontal,
+            Some(b'O') => ShakeMode::Rotate,
             _ => ShakeMode::Random,
         };
+        let nine = mode == ShakeMode::Random && dur <= 0;
         let (dx, dy) = match mode {
+            ShakeMode::Random if nine => random_shake_direction9(amt),
             ShakeMode::Random => random_shake_direction(amt),
-            ShakeMode::Zoom => (0.0, 0.0),
+            ShakeMode::Zoom | ShakeMode::Rotate => (0.0, 0.0),
             ShakeMode::Vertical => (0.0, amt as f32),
             ShakeMode::Horizontal => (amt as f32, 0.0),
         };
         self.shake = Some(Shake {
             mode,
             amt,
-            ticks_left: dur.max(0),
+            ticks_left: dur.saturating_abs(),
             dir_t: 0,
             dx,
             dy,
             zoomed: mode == ShakeMode::Zoom,
+            nine,
+            angle: if mode == ShakeMode::Rotate { random_shake_angle(amt) } else { 0.0 },
         });
     }
     pub fn finish_shake(&mut self) {
@@ -1274,11 +1359,43 @@ impl Scene {
         if let Some(firefly) = &mut self.firefly {
             firefly.fading_out = true;
         }
+        if let Some(snow) = &mut self.effect_snow {
+            snow.fading_out = true;
+        }
+        if let Some(snow2) = &mut self.snow2 {
+            snow2.fadeout();
+        }
     }
     pub fn end_effect(&mut self) {
         self.cross_fade = None;
         self.firefly = None;
-        self.wscroll2_active = false;
+        self.walk = None;
+        self.effect_cutin = None;
+        self.effect_snow = None;
+        self.snow2 = None;
+    }
+    /// `.effect Snow` / `.effect SnowH`：50 个 snowS/M/L 粒子（ef first 0x50be70，SnowH 0x542320
+    /// 只是换了贴图载入方式，运动相同）；参数一律不用（latter 0x46002d 同样无参）。
+    pub fn start_effect_snow(&mut self) {
+        self.end_effect();
+        self.effect_snow = Some(SnowEffect::new(50));
+    }
+    pub fn start_snow2(&mut self, effect: crate::stage_fx::Snow2Effect) {
+        if let Some(current) = &mut self.snow2 {
+            if current.same_kind(&effect) && !current.fading {
+                current.target = effect.target;
+                return;
+            }
+        }
+        self.end_effect();
+        self.snow2 = Some(effect);
+    }
+    pub fn skip_effects(&self) -> bool {
+        self.skipping
+    }
+    pub fn start_effect_cutin(&mut self, cutin: crate::stage_fx::EffectCutin) {
+        self.end_effect();
+        self.effect_cutin = Some(cutin);
     }
     pub fn start_snow(&mut self) {
         self.snow = Some(SnowEffect::new(48));
@@ -1475,8 +1592,14 @@ impl Scene {
                 if sh.dir_t >= 3 {
                     sh.dir_t = 0;
                     match sh.mode {
+                        ShakeMode::Random if sh.nine => {
+                            (sh.dx, sh.dy) = random_shake_direction9(sh.amt);
+                        }
                         ShakeMode::Random => {
                             (sh.dx, sh.dy) = random_shake_direction(sh.amt);
+                        }
+                        ShakeMode::Rotate => {
+                            sh.angle = random_shake_angle(sh.amt);
                         }
                         ShakeMode::Vertical => {
                             sh.dy = -sh.dy;
@@ -1508,6 +1631,31 @@ impl Scene {
                     self.snow = None;
                 }
             }
+            if let Some(snow) = &mut self.effect_snow {
+                if !snow.tick() {
+                    self.effect_snow = None;
+                }
+            }
+            if let Some(snow2) = &mut self.snow2 {
+                if !snow2.tick() {
+                    self.snow2 = None;
+                }
+            }
+        }
+        if let Some(cutin) = &mut self.effect_cutin {
+            if let Some(sound) = cutin.tick() {
+                self.pending_sounds.push(sound);
+            }
+            if cutin.finished() {
+                self.effect_cutin = None;
+            }
+        }
+        if self.frame.as_deref() == Some(crate::stage_fx::FINDER_FRAME) {
+            self.finder.tick();
+        }
+        if let Some(rotation) = &mut self.rotation { rotation.tick(self.skipping); }
+        if self.effect_tick {
+            if let Some(walk) = &mut self.walk { walk.tick(); }
         }
     }
     fn set_win(&mut self, x: Option<i64>, y: Option<i64>) {
@@ -1525,6 +1673,17 @@ impl Scene {
     ) -> Scene {
         let g = |k: &str| system.get(k).cloned().unwrap_or_default();
         let mut s = Scene::default();
+        s.filters = eden_vm::host::StageFilters::from_system(system);
+        let frame = g("frameFilename");
+        if !frame.is_empty() && frame != "*" {
+            s.frame = Some(frame);
+        }
+        if let Ok(centis) = g("frameParam").trim().parse::<i64>() {
+            if centis >= 0 {
+                s.finder.centis = centis;
+                s.finder_written = s.finder.seconds();
+            }
+        }
         let stage_tokens = g("stage_Tokens");
         if !stage_tokens.is_empty() {
             let tokens: Vec<String> = stage_tokens.split(' ').map(str::to_string).collect();
@@ -1572,6 +1731,10 @@ impl Scene {
     pub fn shake_offset(&self) -> (f32, f32) {
         self.shake.as_ref().map(|s| (s.dx, s.dy)).unwrap_or((0.0, 0.0))
     }
+    /// 旋转震屏的当前角度（弧度），没有时为 0。
+    pub fn shake_rotation(&self) -> f32 {
+        self.shake.as_ref().map_or(0.0, |s| s.angle)
+    }
     pub fn shake_visual(&self) -> (f32, f32, bool, f32) {
         self.shake
             .as_ref()
@@ -1596,6 +1759,22 @@ fn rand_u32() -> u32 {
             (x >> 16) & 0x7fff
         })
 }
+/// 模式 13：九个方向（含原地）等概率（ef first 0x4e14d5）。
+fn random_shake_direction9(amt: i64) -> (f32, f32) {
+    let a = amt as f32;
+    const DIRS: [(f32, f32); 9] = [
+        (0.0, 0.0), (0.0, -1.0), (0.0, 1.0), (1.0, 0.0), (1.0, -1.0),
+        (1.0, 1.0), (-1.0, 0.0), (-1.0, -1.0), (-1.0, 1.0),
+    ];
+    let (x, y) = DIRS[(rand_u32() % 9) as usize];
+    (x * a, y * a)
+}
+/// 模式 9：在 `[-amt, amt)` 度里随机取一个角度（ef first 0x4e2b73，按度换算成弧度）。
+fn random_shake_angle(amt: i64) -> f32 {
+    let amt = amt.unsigned_abs().clamp(1, i32::MAX as u64) as i64;
+    let deg = (rand_u32() as i64 % (2 * amt)) - amt;
+    (deg % 180) as f32 / 180.0 * std::f32::consts::PI
+}
 fn random_shake_direction(amt: i64) -> (f32, f32) {
     let a = amt as f32;
     match rand_u32() % 8 {
@@ -1612,6 +1791,24 @@ fn random_shake_direction(amt: i64) -> (f32, f32) {
 
 #[cfg(test)]
 mod compat_scene_tests {
+    #[test]
+    fn rebuild_applies_filters_before_stage_and_restores_finder() {
+        let vars = [
+            ("stage_Tokens", "* bg.png 0 0 st.png:[0,5,-8]own.png 2"),
+            ("screen_BGFilename","light.png"),
+            ("overlay_STFilename","other.png"),
+            ("frameFilename","finder.png"),
+            ("frameParam","109934"),
+        ].map(|(k,v)| (k.to_string(),v.to_string())).into_iter().collect();
+        let scene = super::Scene::rebuild_from_system(&vars);
+        let (_,bg) = crate::image_fx::split(&scene.bg.unwrap().name).unwrap();
+        assert_eq!(bg.screen,"light.png");
+        let (_,st) = crate::image_fx::split(&scene.stands[0].resource).unwrap();
+        assert_eq!((st.sat,st.val,st.overlay.as_str()),(5,-8,"own.png"));
+        assert_eq!(scene.frame.as_deref(),Some("finder.png"));
+        assert_eq!(scene.finder.seconds(),1099);
+    }
+
     use super::*;
     use eden_formats::script::NamedLayerCommand;
 

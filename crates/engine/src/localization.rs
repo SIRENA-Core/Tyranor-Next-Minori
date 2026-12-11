@@ -202,7 +202,7 @@ pub(crate) fn restore_panel_lines(ir: &mut eden_formats::ScriptIr, original: imp
         if restored {
             let line = ir.nodes.len() as u32 + 1;
             use eden_formats::script::{Arg, Panel};
-            ir.nodes.push(Node { line, kind: NodeKind::Panel(Panel { args: vec![Arg::Int(0)] }) });
+            ir.nodes.push(Node { line, edition: None, kind: NodeKind::Panel(Panel { args: vec![Arg::Int(0)] }) });
         }
     }
 }

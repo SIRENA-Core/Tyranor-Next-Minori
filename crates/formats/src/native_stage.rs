@@ -52,6 +52,20 @@ pub struct StandLayer {
     pub resource: String,
     pub position: i32,
     pub resource_parameter: i32,
+    /// 立绘名后缀 `:[H,S,V]overlay.png` 给这一张立绘单独指定的 HSV 与覆盖图。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<StandFilter>,
+}
+
+/// 单张立绘的滤镜覆盖值（ef - the latter tale 0x423820 附近）。原程序用最后一个 `:` 拆开
+/// 文件名和后缀：后缀为空保持全局值；以 `[` 开头时 `[H,S,V]` 覆盖全局 HSV，`]` 之后是
+/// 覆盖图名（为空就不套覆盖图）；不以 `[` 开头时只清掉覆盖图。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StandFilter {
+    /// `None` 沿用 `.HSVfilter` 的立绘值。
+    pub hsv: Option<[i32; 3]>,
+    /// `None` 沿用 `.overlay` 的立绘值，`Some("")` 表示不套覆盖图。
+    pub overlay: Option<String>,
 }
 
 /// Parses the operands of one native stage command.
@@ -100,7 +114,8 @@ pub fn parse(tokens: &[String]) -> anyhow::Result<NativeStage> {
             cursor += 2;
             continue;
         }
-        let resource = resource(&tokens[cursor])?
+        let (stand_name, filter) = split_stand_filter(&tokens[cursor])?;
+        let resource = resource(stand_name)?
             .ok_or_else(|| anyhow::anyhow!("stage 站位 {cursor} 缺少资源名"))?;
         let spec = tokens
             .get(cursor + 1)
@@ -119,6 +134,7 @@ pub fn parse(tokens: &[String]) -> anyhow::Result<NativeStage> {
             resource,
             position,
             resource_parameter,
+            filter,
         });
         cursor += 2;
     }
@@ -156,6 +172,28 @@ fn parse_foreground(spec: &str) -> anyhow::Result<ForegroundLayers> {
         plus: resource(plus.unwrap_or(""))?,
         prefix: resource(prefix.unwrap_or(""))?,
     })
+}
+
+/// Splits `name.png:[H,S,V]overlay.png` at the last `:`; names without `:` carry no filter.
+fn split_stand_filter(token: &str) -> anyhow::Result<(&str, Option<StandFilter>)> {
+    let Some((name, suffix)) = token.rsplit_once(':') else {
+        return Ok((token, None));
+    };
+    if suffix.is_empty() {
+        return Ok((name, None));
+    }
+    let Some(inner) = suffix.strip_prefix('[') else {
+        return Ok((name, Some(StandFilter { hsv: None, overlay: Some(String::new()) })));
+    };
+    let (values, overlay) = inner
+        .split_once(']')
+        .ok_or_else(|| anyhow::anyhow!("stage 立绘滤镜缺少 `]`：{token:?}"))?;
+    let mut hsv = [0i32; 3];
+    for (slot, part) in hsv.iter_mut().zip(values.split(',')) {
+        *slot = scan_int(part.trim()).unwrap_or(0);
+    }
+    let overlay = resource(overlay)?.unwrap_or_default();
+    Ok((name, Some(StandFilter { hsv: Some(hsv), overlay: Some(overlay) })))
 }
 
 /// Native numeric scan (`sscanf("%d")`): optional sign then decimal digits from the
@@ -241,7 +279,8 @@ mod tests {
             StandLayer {
                 resource: "synthetic_st_a.png".to_owned(),
                 position: 3,
-                resource_parameter: 0
+                resource_parameter: 0,
+                filter: None,
             }
         );
         let two = parsed(&[
@@ -392,6 +431,28 @@ mod tests {
         }
         assert_eq!(longest.len(), 26);
         assert!(parse(&tokens(&longest)).is_err());
+    }
+
+    #[test]
+    fn parses_per_stand_hsv_and_overlay_suffix() {
+        let stage = parsed(&[
+            "*", "synthetic_bg.png", "0", "0",
+            "synthetic_st_a.png:[1,-2,3]synthetic_or.png", "2",
+            "synthetic_st_b.png:[0,0,0]", "4",
+            "synthetic_st_c.png:x", "6",
+            "synthetic_st_d.png:", "8",
+        ]);
+        assert_eq!(stage.stands[0].resource, "synthetic_st_a.png");
+        assert_eq!(
+            stage.stands[0].filter,
+            Some(StandFilter { hsv: Some([1, -2, 3]), overlay: Some("synthetic_or.png".into()) })
+        );
+        assert_eq!(stage.stands[1].filter, Some(StandFilter { hsv: Some([0, 0, 0]), overlay: Some(String::new()) }));
+        assert_eq!(stage.stands[2].filter, Some(StandFilter { hsv: None, overlay: Some(String::new()) }));
+        assert_eq!(stage.stands[3].resource, "synthetic_st_d.png");
+        assert_eq!(stage.stands[3].filter, None);
+        // 覆盖图名同样只能是平面文件名。
+        assert!(parse(&tokens(&["*", "synthetic_bg.png", "0", "0", "st.png:[0,0,0]../x.png", "1"])).is_err());
     }
 
     #[test]

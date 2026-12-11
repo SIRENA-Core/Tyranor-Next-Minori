@@ -101,6 +101,10 @@ mod translation_tests {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Node {
     pub line: u32,
+    /// 行首 `[x]` 版本前缀（如 ef - the first tale 的 `[e]` 优化演出脚本、`[j]` 初版演出脚本）。
+    /// 原程序解析时把前缀字母记在指令上（0x4ca5f1），执行时与设置页所选版本比对，不一致就跳过（0x4e3570）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edition: Option<char>,
     pub kind: NodeKind,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -133,6 +137,12 @@ pub enum NodeKind {
     Effect(Effect),
     Effect2(Effect),
     Movie(Movie),
+    Screen(ScreenFilter),
+    Overlay(ScreenFilter),
+    HsvFilter(HsvFilter),
+    Frame(Frame),
+    Cutin(Cutin),
+    RotateFg(Rotate),
     Raw(Raw),
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -143,6 +153,10 @@ pub struct NoOp {
 pub enum NoOpKind {
     Comment(String),
     Blank,
+    /// 行首第一个词不在原程序命令表里（如 `..message`、`.pwanel`、误入脚本的正文、
+    /// `[j]:.wait` 去掉前缀后的 `:.wait`）。原程序加载脚本时查不到这个词就整行丢弃、
+    /// 从不执行（ef first 0x4ca510 返回 false，主加载循环 0x4caea6 不检查返回值）。
+    Unregistered(String),
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Arg {
@@ -535,6 +549,38 @@ pub struct PlayVoice {
     pub name: Arg,
     pub rest: Vec<Arg>,
 }
+/// `.screen` / `.overlay`：两个参数是 `背景 立绘`，三个参数是 `前景 背景 立绘`；`*` 清空。
+/// 两个参数时前景保持原值（`fg` 为 `None`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScreenFilter {
+    pub fg: Option<String>,
+    pub bg: String,
+    pub st: String,
+}
+/// `.HSVfilter bgH bgS bgV stH stS stV`。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HsvFilter {
+    pub values: [i64; 6],
+}
+/// `.frame <图>`：`*` 清除（`file` 为空）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Frame {
+    pub file: String,
+}
+/// `.cutin load|present|release <图>` 与 `.cutin releaseall`。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Cutin {
+    Load(String),
+    Present(String),
+    Release(String),
+    ReleaseAll,
+}
+/// `.rotateFG start|wait|set|end ...`。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Rotate {
+    pub sub: String,
+    pub args: Vec<Arg>,
+}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShakeScreen {
     pub mode: Arg,
@@ -569,26 +615,16 @@ pub struct MovieAudio {
     pub rate: Arg,
     pub channels: Arg,
 }
-/// 部分作品（如 ef - the first tale）在同一份脚本里用 `[e]` / `[j]` 行前缀区分版本相关指令
-/// （转场时长、等待、控制开关等）。按所选版本去掉前缀，另一版本的行换成空行以保持行号；
-/// 前缀后可跟一个 `:`（如 `[j]:.wait 200`），同样去掉。没有前缀的行原样保留。
-pub fn select_edition_lines(bytes: &[u8], edition: u8) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    for (index, line) in bytes.split(|b| *b == b'\n').enumerate() {
-        if index > 0 {
-            out.push(b'\n');
-        }
-        let tagged = line.len() >= 3 && line[0] == b'[' && line[2] == b']' && matches!(line[1], b'e' | b'j');
-        if !tagged {
-            out.extend_from_slice(line);
-        } else if line[1] == edition {
-            let rest = &line[3..];
-            out.extend_from_slice(rest.strip_prefix(b":").unwrap_or(rest));
-        } else if line.ends_with(b"\r") {
-            out.push(b'\r');
-        }
+/// 拆出行首的 [e] / [j] 版本前缀（第 3 个字符是 `]`）。前缀之后的内容照常解析：
+/// `[e].wait 20` 是带 `e` 前缀的 `.wait 20`；`[j]:.wait 200` 去掉前缀后首词是 `:.wait`，
+/// 原程序的命令表里没有这个词，整行在加载时就被丢弃，两种版本都不执行。
+pub fn split_edition(line: &str) -> (Option<char>, &str) {
+    let b = line.as_bytes();
+    if b.len() >= 3 && b[0] == b'[' && b[2] == b']' && matches!(b[1], b'e' | b'j') {
+        (Some(b[1] as char), &line[3..])
+    } else {
+        (None, line)
     }
-    out
 }
 /// 统计脚本字节里的 GB2312 双字节字数与其它非 ASCII 字节数，用于判断原生简体中文版的脚本编码。
 /// 日文 CP932 文本里假名与多数汉字的尾字节会落到 GB2312 范围之外，很难全是 GB2312 双字节。
@@ -662,6 +698,11 @@ impl ScriptIr {
         let mut text = String::new();
         for line in bytes.split(|byte| *byte == b'\n') {
             let line = line.strip_suffix(b"\r").unwrap_or(line);
+            // 先拆版本标记，避免带标记的台词退回整行 CP932 解码。
+            let line = if line.starts_with(b"[e]") || line.starts_with(b"[j]") {
+                text.push_str(std::str::from_utf8(&line[..3]).unwrap());
+                &line[3..]
+            } else { line };
             let delimiter = if line.starts_with(b".message\t") {
                 b'\t'
             } else {
@@ -706,9 +747,13 @@ impl ScriptIr {
         let nodes = text
             .lines()
             .enumerate()
-            .map(|(i, line)| Node {
-                line: i as u32 + 1,
-                kind: parse_line(line),
+            .map(|(i, line)| {
+                let (edition, body) = split_edition(line);
+                Node {
+                    line: i as u32 + 1,
+                    edition,
+                    kind: parse_line(body),
+                }
             })
             .collect();
         ScriptIr { nodes }
@@ -716,6 +761,11 @@ impl ScriptIr {
     pub fn serialize(&self) -> String {
         let mut s = String::new();
         for n in &self.nodes {
+            if let Some(edition) = n.edition {
+                s.push('[');
+                s.push(edition);
+                s.push(']');
+            }
             s.push_str(&n.kind.to_line());
             s.push_str("\r\n");
         }
@@ -810,6 +860,12 @@ impl NodeKind {
             NodeKind::Effect2(_) => "effect2",
             NodeKind::Movie(m) if m.audio.is_some() => "movie2",
             NodeKind::Movie(_) => "movie",
+            NodeKind::Screen(_) => "screen",
+            NodeKind::Overlay(_) => "overlay",
+            NodeKind::HsvFilter(_) => "HSVfilter",
+            NodeKind::Frame(_) => "frame",
+            NodeKind::Cutin(_) => "cutin",
+            NodeKind::RotateFg(_) => "rotateFG",
             NodeKind::Raw(r) => r.tag.as_str(),
         }
     }
@@ -827,6 +883,7 @@ impl NodeKind {
                 match &n.kind {
                     NoOpKind::Comment(t) => format!(";{t}"),
                     NoOpKind::Blank => String::new(),
+                    NoOpKind::Unregistered(t) => t.clone(),
                 }
             }
             NodeKind::Message(m) => {
@@ -1040,12 +1097,40 @@ impl NodeKind {
                 }
                 join(".movie", &parts)
             }
+            NodeKind::Screen(f) | NodeKind::Overlay(f) => {
+                let star = |v: &String| if v.is_empty() { "*".to_string() } else { v.clone() };
+                let mut parts = Vec::new();
+                if let Some(fg) = &f.fg {
+                    parts.push(star(fg));
+                }
+                parts.push(star(&f.bg));
+                parts.push(star(&f.st));
+                join(&format!(".{}", self.tag()), &parts)
+            }
+            NodeKind::HsvFilter(h) => {
+                let parts: Vec<String> = h.values.iter().map(|v| v.to_string()).collect();
+                join(".HSVfilter", &parts)
+            }
+            NodeKind::Frame(f) => {
+                join(".frame", &[if f.file.is_empty() { "*".into() } else { f.file.clone() }])
+            }
+            NodeKind::Cutin(c) => match c {
+                Cutin::Load(n) => join(".cutin", &["load".into(), n.clone()]),
+                Cutin::Present(n) => join(".cutin", &["present".into(), n.clone()]),
+                Cutin::Release(n) => join(".cutin", &["release".into(), n.clone()]),
+                Cutin::ReleaseAll => ".cutin releaseall".into(),
+            },
+            NodeKind::RotateFg(r) => {
+                let mut parts = vec![r.sub.clone()];
+                parts.extend(r.args.iter().map(|a| a.to_string()));
+                join(".rotateFG", &parts)
+            }
             NodeKind::Raw(r) => r.text.clone(),
         }
     }
 }
 fn parse_line(line: &str) -> NodeKind {
-    if line.is_empty() {
+    if line.trim_matches([' ', '\t', '\r']).is_empty() {
         return NodeKind::NoOp(NoOp { kind: NoOpKind::Blank });
     }
     if let Some(rest) = line.strip_prefix(';') {
@@ -1076,6 +1161,10 @@ fn parse_line(line: &str) -> NodeKind {
         };
         match parse_command(tag, args_str) {
             Some(kind) => kind,
+            // 两个已核实的错词未登记，查表失败。保留其它未知命令供严格模式和覆盖报告诊断。
+            None if matches!(tag, ".message" | "pwanel") => NodeKind::NoOp(NoOp {
+                kind: NoOpKind::Unregistered(line.to_string()),
+            }),
             None => {
                 NodeKind::Raw(Raw {
                     tag: tag.to_string(),
@@ -1083,11 +1172,14 @@ fn parse_line(line: &str) -> NodeKind {
                 })
             }
         }
-    } else {
+    } else if !line.starts_with(":.") && line.trim_start().starts_with(|c: char| c.is_ascii()) {
         NodeKind::Raw(Raw {
             tag: line.split_whitespace().next().unwrap_or("").to_string(),
             text: line.to_string(),
         })
+    } else {
+        // 不以 `.` 开头的正文、`:.wait` 之类：原程序查不到首词，整行丢弃。
+        NodeKind::NoOp(NoOp { kind: NoOpKind::Unregistered(line.to_string()) })
     }
 }
 fn parse_named_layer(line: &str) -> Option<NamedLayerCommand> {
@@ -1501,6 +1593,52 @@ fn parse_command(tag: &str, args_str: &str) -> Option<NodeKind> {
                     })
                 })
         }
+        // 两个参数是 `背景 立绘`，三个参数是 `前景 背景 立绘`（ef first 0x4e8f70 / 0x4eb9a0）。
+        "screen" | "overlay" => {
+            let name = |a: &Arg| match a {
+                Arg::Star => String::new(),
+                other => other.to_string(),
+            };
+            let filter = match args.as_slice() {
+                [bg, st] => ScreenFilter { fg: None, bg: name(bg), st: name(st) },
+                [fg, bg, st] => ScreenFilter { fg: Some(name(fg)), bg: name(bg), st: name(st) },
+                _ => return None,
+            };
+            Some(if tag == "screen" { NodeKind::Screen(filter) } else { NodeKind::Overlay(filter) })
+        }
+        "HSVfilter" => {
+            (args.len() == 6).then(|| {
+                let mut values = [0i64; 6];
+                for (v, a) in values.iter_mut().zip(&args) {
+                    *v = a.script_int(0);
+                }
+                NodeKind::HsvFilter(HsvFilter { values })
+            })
+        }
+        // 原程序只取第一个参数（ef first 0x4ee1f0）。
+        "frame" => args.first().map(|a| {
+            NodeKind::Frame(Frame {
+                file: match a {
+                    Arg::Star => String::new(),
+                    other => other.to_string(),
+                },
+            })
+        }),
+        "cutin" => {
+            let sub = args.first().map(word)?;
+            let name = args.get(1).map(word);
+            match (sub.as_str(), name) {
+                ("load", Some(n)) => Some(NodeKind::Cutin(Cutin::Load(n))),
+                ("present", Some(n)) => Some(NodeKind::Cutin(Cutin::Present(n))),
+                ("release", Some(n)) => Some(NodeKind::Cutin(Cutin::Release(n))),
+                ("releaseall", _) => Some(NodeKind::Cutin(Cutin::ReleaseAll)),
+                _ => None,
+            }
+        }
+        "rotateFG" => {
+            let sub = args.first().map(word)?;
+            Some(NodeKind::RotateFg(Rotate { sub, args: args[1..].to_vec() }))
+        }
         _ => None,
     }
 }
@@ -1673,12 +1811,47 @@ mod generic_command_tests {
         assert!(matches!(&ir.nodes[7].kind, NodeKind::Effect2(e) if e.name == Arg::Word("fadeout".into())));
     }
     #[test]
-    fn select_edition_lines_keeps_selected_edition_and_blanks_the_other() {
-        let src = b".label a\r\n[e].transition 0 * 20\r\n[j].transition 0 * 10\r\n[j]:.wait 200\r\n[e]:.wait 100\r\n.end";
-        let out = select_edition_lines(src, b'e');
-        assert_eq!(out, b".label a\r\n.transition 0 * 20\r\n\r\n\r\n.wait 100\r\n.end".to_vec());
-        let ir = ScriptIr::parse(&String::from_utf8(out).unwrap());
-        assert_eq!(ir.nodes.len(), 6);
+    fn edition_prefix_is_kept_on_the_node_and_colon_lines_are_dropped() {
+        let src = ".label a\r\n[e].transition 0 * 20\r\n[j].transition 0 * 10\r\n[j]:.wait 200\r\n.end";
+        let ir = ScriptIr::parse(src);
+        assert_eq!(ir.nodes.len(), 5);
+        assert_eq!(ir.nodes[1].edition, Some('e'));
+        assert!(matches!(&ir.nodes[1].kind, NodeKind::Transition(_)));
+        assert_eq!(ir.nodes[2].edition, Some('j'));
+        assert_eq!(ir.nodes[3].edition, Some('j'));
+        assert!(matches!(&ir.nodes[3].kind, NodeKind::NoOp(NoOp { kind: NoOpKind::Unregistered(t) }) if t == ":.wait 200"));
+        assert!(ir.serialize().contains("[e].transition 0 * 20"));
+    }
+    #[test]
+    fn unregistered_first_words_become_ignored_lines() {
+        let ir = ScriptIr::parse("..message 5390 v a text\n.pwanel 0\n合成正文。\n.screen a.png\n#include x.sc\n@unknown 1\n.newOpcode 1");
+        for node in &ir.nodes[..3] {
+            assert!(matches!(&node.kind, NodeKind::NoOp(NoOp { kind: NoOpKind::Unregistered(_) })), "{:?}", node.kind);
+        }
+        // 登记过的命令参数不对仍按未实现处理；`#`、`@` 开头的行保持原样。
+        assert!(matches!(&ir.nodes[3].kind, NodeKind::Raw(r) if r.tag == "screen"));
+        assert!(matches!(&ir.nodes[4].kind, NodeKind::Raw(_)));
+        assert!(matches!(&ir.nodes[5].kind, NodeKind::Raw(_)));
+        assert!(matches!(&ir.nodes[6].kind, NodeKind::Raw(r) if r.tag == "newOpcode"));
+    }
+    #[test]
+    fn parses_screen_overlay_hsv_frame_cutin_and_rotate() {
+        let ir = ScriptIr::parse(
+            ".screen sc_a.png sc_b.png\n.overlay or_f.png * or_s.png\n.HSVfilter 0 0 0 0 5 -5\n\
+.frame finder.png\n.frame *\n.cutin load x.png\n.cutin present *\n.cutin releaseall\n.rotateFG end",
+        );
+        assert!(matches!(&ir.nodes[0].kind, NodeKind::Screen(f) if f.fg.is_none() && f.bg == "sc_a.png" && f.st == "sc_b.png"));
+        assert!(matches!(&ir.nodes[1].kind, NodeKind::Overlay(f) if f.fg.as_deref() == Some("or_f.png") && f.bg.is_empty()));
+        assert!(matches!(&ir.nodes[2].kind, NodeKind::HsvFilter(h) if h.values == [0, 0, 0, 0, 5, -5]));
+        assert!(matches!(&ir.nodes[3].kind, NodeKind::Frame(f) if f.file == "finder.png"));
+        assert!(matches!(&ir.nodes[4].kind, NodeKind::Frame(f) if f.file.is_empty()));
+        assert!(matches!(&ir.nodes[5].kind, NodeKind::Cutin(Cutin::Load(n)) if n == "x.png"));
+        assert!(matches!(&ir.nodes[6].kind, NodeKind::Cutin(Cutin::Present(n)) if n == "*"));
+        assert!(matches!(&ir.nodes[7].kind, NodeKind::Cutin(Cutin::ReleaseAll)));
+        assert!(matches!(&ir.nodes[8].kind, NodeKind::RotateFg(r) if r.sub == "end"));
+        for node in &ir.nodes {
+            assert_eq!(ScriptIr::parse(&node.kind.to_line()).nodes[0].kind, node.kind);
+        }
     }
     #[test]
     fn gb2312_pair_stats_separates_simplified_chinese_from_japanese() {

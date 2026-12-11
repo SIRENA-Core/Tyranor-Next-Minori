@@ -226,6 +226,14 @@ impl<H: Host> Vm<H> {
     pub fn locals(&self) -> &BTreeMap<String, String> {
         &self.locals
     }
+    /// 宿主回写局部变量（如取景框计时显示的 `finderCounter`）。
+    pub fn set_local(&mut self, name: &str, value: String) {
+        self.locals.insert(name.to_string(), value);
+    }
+    /// 宿主回写存档变量（如取景框计时 `frameParam`）。
+    pub fn set_system(&mut self, name: &str, value: String) {
+        self.system.insert(name.to_string(), value);
+    }
     /// 玩家跳过影片时调用：脚本里的 `movieInterrupted` 变为 1。
     pub fn mark_movie_interrupted(&mut self) {
         self.locals.insert(MOVIE_INTERRUPTED.into(), "1".into());
@@ -327,7 +335,13 @@ impl<H: Host> Vm<H> {
             self.state = RunState::Ended;
             return Step::Ended;
         }
-        let kind = self.ir.nodes[self.pc as usize - 1].kind.clone();
+        let node = &self.ir.nodes[self.pc as usize - 1];
+        // 另一演出脚本版本的指令跳过不执行（ef first 0x4e3570）。
+        let kind = if node.edition.is_some_and(|e| e != self.host.script_edition()) {
+            NodeKind::NoOp(eden_formats::script::NoOp { kind: eden_formats::script::NoOpKind::Blank })
+        } else {
+            node.kind.clone()
+        };
         let step = self.dispatch(kind);
         match step {
             Step::Continue => self.pc += 1,
@@ -451,7 +465,13 @@ impl<H: Host> Vm<H> {
             | EndScroll(_)
             | ShakeScreen(_)
             | Effect(_)
-            | Effect2(_) => handlers::scene::exec(self),
+            | Effect2(_)
+            | Screen(_)
+            | Overlay(_)
+            | HsvFilter(_)
+            | Frame(_)
+            | Cutin(_)
+            | RotateFg(_) => handlers::scene::exec(self),
             PlayBgm(_) | PlaySe(_) | PlayVoice(_) | Movie(_) => handlers::av::exec(self),
             SetGlobal(_) | Set(_) | Pragma(_) | Panel(_) | Wait(_) | Raw(_) => {
                 handlers::system::exec(self)
@@ -533,6 +553,7 @@ impl<H: Host> Vm<H> {
         if global {
             self.globals.insert(var.to_string(), v);
         } else {
+            self.host.local_var_set(var, &v);
             self.locals.insert(var.to_string(), v);
         }
     }
@@ -605,5 +626,44 @@ mod select_tests {
             vm.step();
         }
         assert_eq!(vm.locals().get("chosen").map(String::as_str), Some("2"));
+    }
+}
+
+#[cfg(test)]
+mod edition_and_filter_tests {
+    use super::*;
+    use crate::TraceHost;
+    fn run(edition: char, src: &str) -> Vm<TraceHost> {
+        let mut host = TraceHost::new();
+        host.edition = edition;
+        let mut vm = Vm::new(host, "synthetic.sc", ScriptIr::parse(src));
+        while matches!(vm.state(), RunState::Running) {
+            vm.step();
+        }
+        vm
+    }
+    #[test]
+    fn edition_prefixed_lines_follow_the_selected_script_edition() {
+        let src = "[e].set a = 1\n[j].set a = 2\n[j]:.set b = 3\n.set c = 4\n.end\n";
+        let e = run('e', src);
+        assert_eq!(e.locals().get("a").map(String::as_str), Some("1"));
+        assert_eq!(e.locals().get("b"), None);
+        assert_eq!(e.locals().get("c").map(String::as_str), Some("4"));
+        let j = run('j', src);
+        assert_eq!(j.locals().get("a").map(String::as_str), Some("2"));
+        assert_eq!(j.locals().get("b"), None);
+    }
+    #[test]
+    fn filter_commands_update_save_keys_and_host_state() {
+        let mut vm = run('e', ".screen sc_a.png sc_b.png\n.overlay or_f.png * or_s.png\n.HSVfilter 300 -200 5 0 0 -8\n.screen * *\n.end\n");
+        let snap = vm.system_snapshot();
+        assert_eq!(snap.get("screen_BGFilename").map(String::as_str), Some(""));
+        assert_eq!(snap.get("overlay_FGFilename").map(String::as_str), Some("or_f.png"));
+        assert_eq!(snap.get("bgH").map(String::as_str), Some("180"));
+        assert_eq!(snap.get("bgS").map(String::as_str), Some("-100"));
+        assert_eq!(snap.get("stV").map(String::as_str), Some("-8"));
+        let trace = vm.host_mut().take_trace();
+        assert!(trace[0].contains("screen=[\"\", \"sc_a.png\", \"sc_b.png\"]"), "{trace:?}");
+        assert!(trace[2].contains("hsv=[180, -100, 5, 0, 0, -8]"), "{trace:?}");
     }
 }

@@ -6,6 +6,8 @@ pub struct Settings {
     pub message_speed_autoplay: i64,
     pub fontname: String,
     pub play_mode: i64,
+    /// 演出脚本版本：0 = 初版（`[j]` 行），非 0 = 优化版（`[e]` 行，原程序默认）。
+    pub mode_nnl: i64,
     pub screen_mode: i64,
     pub screen_effect: i64,
     pub animation: i64,
@@ -66,6 +68,7 @@ impl Default for Settings {
             message_speed_autoplay: 50,
             fontname: "ＭＳ Ｐゴシック".into(),
             play_mode: 1,
+            mode_nnl: 1,
             screen_mode: 0,
             screen_effect: 1,
             animation: 1,
@@ -137,6 +140,7 @@ impl Settings {
                 "messageSpeedAutoPlay" => s.message_speed_autoplay = n(),
                 "fontname" => s.fontname = v.to_string(),
                 "playMode" => s.play_mode = n(),
+                "modeNNL" => s.mode_nnl = n(),
                 "screenMode" => s.screen_mode = n(),
                 "screenEffect" => s.screen_effect = n(),
                 "animation" => s.animation = n(),
@@ -204,6 +208,7 @@ impl Settings {
             out.push('\n');
         }
         line(&mut out, "playMode", self.play_mode);
+        line(&mut out, "modeNNL", self.mode_nnl);
         line(&mut out, "screenMode", self.screen_mode);
         line(&mut out, "screenEffect", self.screen_effect);
         line(&mut out, "animation", self.animation);

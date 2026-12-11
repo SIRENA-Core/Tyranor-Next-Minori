@@ -396,6 +396,10 @@ impl Engine {
             ),
             None => ("a001.sc".into(), 1024.0, 640.0, true),
         };
+        crate::stage_fx::set_canvas(logical_w as i32, logical_h as i32);
+        // 舞台滤镜（.screen/.overlay/.HSVfilter）用派生图名表示，由这一层按需烘焙。
+        let resources: Rc<dyn ResourceStore> =
+            Rc::new(crate::image_fx::FxResourceStore::new(resources));
         let scene = Rc::new(RefCell::new(Scene::default()));
         let host = EngineHost::with_read_history(
             Rc::clone(&resources),
@@ -655,6 +659,37 @@ impl Engine {
             self.vm.as_ref().map_or(message.clone(), |vm| format!("{message}\n{}:{}", vm.script_name(), vm.pc()))
         })
     }
+    /// 舞台附加层每帧的副作用：`.effect Cutin` 到位时的音效，以及取景框计时写回脚本变量。
+    fn sync_stage_fx(&mut self) {
+        let sounds = std::mem::take(&mut self.scene.borrow_mut().pending_sounds);
+        for name in sounds {
+            if !matches!(
+                self.resources.request_bytes(crate::resource::ResourceGroup::Se, &name),
+                crate::resource::ResourceState::Ready(_) | crate::resource::ResourceState::Pending
+            ) {
+                log::debug!("effect(Cutin) 音效 {name} 不存在，跳过");
+                continue;
+            }
+            let s = self.settings.borrow();
+            let (volume, muted) = (s.volume_se, s.mute_se);
+            drop(s);
+            // 用最后一路 SE，避免打断脚本自己在前几路放的音效。
+            self.audio.borrow_mut().play_se(
+                &name, volume, 0, eden_formats::script::MAX_SE_CHANNELS - 1, false, None, None, muted,
+            );
+        }
+        let finder = {
+            let scene = self.scene.borrow();
+            (scene.frame.as_deref() == Some(crate::stage_fx::FINDER_FRAME)
+                && scene.finder.seconds() != scene.finder_written)
+                .then(|| (scene.finder.seconds(), scene.finder.centis))
+        };
+        if let (Some((seconds, centis)), Some(vm)) = (finder, &mut self.vm) {
+            vm.set_local("finderCounter", seconds.to_string());
+            vm.set_system("frameParam", centis.to_string());
+            self.scene.borrow_mut().finder_written = seconds;
+        }
+    }
     fn tick(&mut self) {
         if self.runtime_error().is_some() {
             self.audio.borrow_mut().stop_all();
@@ -693,6 +728,7 @@ impl Engine {
             let skip = (self.fast_forward || self.adv_mode == 2) && !control_disabled
                 && background_ok;
             let movie_active = self.scene.borrow().movie.is_some();
+            self.scene.borrow_mut().skipping = skip;
             if !movie_active && skip
                 && matches!(
                     vm.state(), RunState::AwaitInput | RunState::AwaitAutoMessage { .. }
@@ -756,7 +792,7 @@ impl Engine {
             let mut chained = false;
             let mut ended = false;
             while matches!(vm.state(), RunState::Running) {
-                if self.scene.borrow().active_tr.is_some() {
+                if self.scene.borrow().active_tr.is_some() || self.scene.borrow().rotation.as_ref().is_some_and(|r| r.waiting) {
                     break;
                 }
                 guard += 1;
@@ -910,6 +946,7 @@ impl Engine {
         self.tick_cg_anim();
         self.scene.borrow_mut().effect_tick = self.settings.borrow().screen_effect != 0;
         self.scene.borrow_mut().tick();
+        self.sync_stage_fx();
         let mut gallery_dead = false;
         if let Phase::CgGallery(g) = &mut self.phase {
             if let Some(v) = &mut g.viewer {
@@ -982,6 +1019,8 @@ impl Engine {
                 names.extend(scene.visible_stands().into_iter().map(|s| s.resource));
                 names.extend(scene.fg_layers.iter().cloned());
                 names.extend(scene.fg_prefix.iter().cloned());
+                names.extend(scene.frame.iter().cloned());
+                names.extend(scene.cutin.shown.iter().cloned());
                 if let Some(mask) = scene
                     .active_tr
                     .as_ref()
@@ -1134,7 +1173,10 @@ impl Engine {
     fn tick_cg_anim(&mut self) {
         let (bg_name, need_build) = {
             let s = self.scene.borrow();
-            let name = s.bg.as_ref().map(|b| b.name.to_ascii_lowercase());
+            let name = s
+                .bg
+                .as_ref()
+                .map(|b| crate::image_fx::base_name(&b.name).to_ascii_lowercase());
             (name.clone(), name.is_some() && s.cg_anim.is_none())
         };
         if need_build {
@@ -1910,6 +1952,8 @@ impl Engine {
             .map(|i| self.title_item_enabled(i) && title_hits[i][2] > title_hits[i][0])
             .collect();
         let has_fb = self.has_flashbacks();
+        let edition_lines = matches!(self.phase, Phase::Config(..)) && self.has_edition_lines();
+        let mut apply_edition = false;
         match (&mut self.phase, input) {
             (Phase::Title { selection, hover }, Action::Up | Action::Left) => {
                 loop {
@@ -2356,7 +2400,9 @@ impl Engine {
                     return;
                 }
                 let Some((x, y)) = self.cursor else { return };
-                let Some(cmd) = crate::config::hit_layout(cfg_layout, x, y) else {
+                let Some(cmd) = crate::config::hit_layout(cfg_layout, x, y)
+                    .filter(|&cmd| !crate::config::is_edition_widget(cmd) || edition_lines)
+                else {
                     return;
                 };
                 cfg.hover = matches!(cmd, 100 | 101).then_some(cmd);
@@ -2393,6 +2439,8 @@ impl Engine {
                             Err(err) => log::warn!("字体切换失败: {err:#}"),
                         }
                     }
+                    36 => self.settings.borrow_mut().mode_nnl = 0,
+                    37 => self.settings.borrow_mut().mode_nnl = 1,
                     _ => config_widget(
                         &self.settings,
                         &self.audio,
@@ -2427,6 +2475,7 @@ impl Engine {
                                 self.storage.as_ref(),
                                 &self.settings.borrow(),
                             );
+                            apply_edition = true;
                             cfg.begin_close();
                         }
                         Some(101) => {
@@ -2452,6 +2501,7 @@ impl Engine {
                         cfg.screen_mode != 0,
                     );
                     persist_settings_to(self.storage.as_ref(), &self.settings.borrow());
+                    apply_edition = true;
                     cfg.begin_close();
                 }
             }
@@ -2574,6 +2624,25 @@ impl Engine {
             (_, Action::CtrlHeld(on)) => self.fast_forward = on,
             _ => {}
         }
+        if apply_edition && edition_lines {
+            self.apply_edition_setting();
+        }
+    }
+    /// 脚本带 `[e]`/`[j]` 两套演出写法时，设置页才有演出脚本选项。
+    fn has_edition_lines(&self) -> bool {
+        self.native_vfs.as_ref().is_some_and(|vfs| vfs.has_edition_lines())
+    }
+    /// 设置页确定后：原程序把演出脚本选项同时写进全局变量 `EYE_SEQ_DEFAULT = 2 + modeNNL`。
+    fn apply_edition_setting(&mut self) {
+        let value = (2 + i64::from(self.settings.borrow().mode_nnl != 0)).to_string();
+        if self.progress.get("EYE_SEQ_DEFAULT") == Some(&value) {
+            return;
+        }
+        self.progress.insert("EYE_SEQ_DEFAULT".into(), value.clone());
+        if let Some(vm) = &mut self.vm {
+            vm.seed_globals(&std::iter::once(("EYE_SEQ_DEFAULT".to_string(), value)).collect());
+        }
+        self.persist_progress();
     }
     fn key_pressed(&mut self, key: InputKey, repeat: bool) {
         if self.scene.borrow().movie.is_some() {
@@ -2937,6 +3006,11 @@ impl Engine {
         };
         let mut body = vm.save_data();
         let scene = self.scene.borrow();
+        // 显示每秒才更新一次；落盘取本帧的百分秒，包含刚执行 .set 的情况。
+        if scene.frame.as_deref() == Some(crate::stage_fx::FINDER_FRAME) {
+            body.variables.retain(|(key, _)| key != "frameParam");
+            body.variables.push(("frameParam".into(), scene.finder.centis.to_string()));
+        }
         body.variables.retain(|(key, _)| key != crate::scene::NamedLayers::SAVE_KEY);
         if !scene.named_layers.is_empty() {
             body.variables.push((crate::scene::NamedLayers::SAVE_KEY.into(), ron::to_string(&scene.named_layers)?));
@@ -3033,7 +3107,11 @@ impl Engine {
         let (snapshot, pc) = {
             let Some(vm) = &mut self.vm else { unreachable!() };
             vm.restore_save(&file.body);
-            *self.scene.borrow_mut() = Scene::rebuild_from_system(&vm.system_snapshot());
+            let scene = Scene::rebuild_from_system(&vm.system_snapshot());
+            if scene.frame.as_deref() == Some(crate::stage_fx::FINDER_FRAME) {
+                vm.set_local("finderCounter", scene.finder.seconds().to_string());
+            }
+            *self.scene.borrow_mut() = scene;
             let _ = vm.step();
             (vm.system_snapshot(), vm.pc())
         };
@@ -3080,6 +3158,7 @@ impl Engine {
         if shx != 0.0 || shy != 0.0 {
             translate_frame_draw(&mut draw, mask_tr.as_mut(), shx, shy);
         }
+        draw.rotation = self.scene.borrow().shake_rotation();
         let names: Vec<&str> = draw
             .sprites
             .iter()
@@ -3213,6 +3292,7 @@ impl Engine {
         mask_tr: &mut Option<MaskTransitionDraw>,
         effects: &mut Vec<EffectSpriteDraw>,
         layer_movies: &mut Vec<(String, crate::video::MovieFrame)>,
+        fg_rotation: &mut Option<(std::ops::Range<usize>, crate::stage_fx::FgRotation)>,
     ) {
         let scene = self
             .backlog
@@ -3230,7 +3310,7 @@ impl Engine {
             fg_y: scene.fg_y,
         };
         if let Some(prev) = &scene.prev_stage {
-            self.push_stage_layers(prev, 1.0, sprites, layer_movies, false);
+            self.push_stage_layers(prev, 1.0, sprites, layer_movies, false, None);
             if let Some(tr) = &scene.active_tr {
                 if tr.spec.kind == 1
                     && tr.spec.mask.is_some()
@@ -3246,7 +3326,8 @@ impl Engine {
                         progress: alpha,
                     });
                 } else {
-                    self.push_stage_layers(&cur_stage, alpha, sprites, layer_movies, false);
+                    let range = self.push_stage_layers(&cur_stage, alpha, sprites, layer_movies, false, Some(&scene));
+                    *fg_rotation = scene.rotation.clone().map(|r| (range, r));
                 }
             }
         } else if let Some(prev) = &scene.prev_bg {
@@ -3266,13 +3347,15 @@ impl Engine {
                 }
             }
         } else {
-            self.push_stage_layers(
+            let range = self.push_stage_layers(
                 &cur_stage,
                 1.0,
                 sprites,
                 layer_movies,
                 scene.active_tr.is_none(),
+                Some(&scene),
             );
+            *fg_rotation = scene.rotation.clone().map(|r| (range, r));
         }
         if let Some(effect) = &scene.cross_fade {
             for (image, alpha) in effect.layers() {
@@ -3282,6 +3365,7 @@ impl Engine {
                 }, alpha));
             }
         }
+        self.push_frame_layers(&scene, sprites);
         if scene.movie.is_some() {
             sprites.push(SpriteDraw::full_sized("BLACK.png", self.logical_w, self.logical_h));
         } else {
@@ -3555,7 +3639,7 @@ impl Engine {
                     });
             }
         }
-        if let Some(snow) = &scene.snow {
+        for snow in [&scene.snow, &scene.effect_snow].into_iter().flatten() {
             for p in &snow.particles {
                 if snow.alpha == 0 {
                     continue;
@@ -3568,6 +3652,98 @@ impl Engine {
                 });
             }
         }
+        if let Some(snow2) = &scene.snow2 {
+            self.push_snow2(snow2, effects);
+        }
+        // `.cutin` 图层 z=80100，比选项和消息窗都高。
+        if let Some(name) = &scene.cutin.shown {
+            if let Some(sprite) = self.natural_sprite(name, 0.0, 0.0) {
+                panel_sprites2.push(sprite);
+            }
+        }
+    }
+    /// 按图片自身的逻辑尺寸放在 (x, y)；图片还没读好就不画。
+    fn natural_sprite(&self, image: &str, x: f32, y: f32) -> Option<SpriteDraw> {
+        let img = self.resources.request_image(image).ready()?;
+        Some(SpriteDraw {
+            image: image.to_owned(),
+            rect: [x, y, img.logical_w, img.logical_h],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0; 4],
+        })
+    }
+    /// `.frame` 帧图（画在前景之上、消息窗之下）、取景框计时 HUD，以及 `.effect Cutin` 的滑入图。
+    fn push_frame_layers(&self, scene: &crate::scene::Scene, sprites: &mut Vec<SpriteDraw>) {
+        use crate::stage_fx::*;
+        if let Some(cutin) = &scene.effect_cutin {
+            sprites.push(SpriteDraw {
+                image: cutin.image.clone(),
+                rect: [cutin.x as f32, cutin.y as f32, cutin.w as f32, cutin.h as f32],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color: [1.0; 4],
+            });
+        }
+        let Some(frame) = &scene.frame else { return };
+        sprites.extend(self.natural_sprite(frame, 0.0, 0.0));
+        if frame != FINDER_FRAME {
+            return;
+        }
+        let [cw, ch] = FINDER_DIGIT_CELL;
+        let rows = self
+            .resources
+            .request_image(FINDER_DIGITS)
+            .ready()
+            .map_or(11.0, |img| (img.logical_h / ch).max(1.0));
+        for (digit, (x, y)) in scene.finder.digits().into_iter().zip(FINDER_DIGIT_POS) {
+            let v0 = digit as f32 / rows;
+            sprites.push(SpriteDraw {
+                image: FINDER_DIGITS.into(),
+                rect: [x, y, cw, ch],
+                uv: [0.0, v0, 1.0, v0 + 1.0 / rows],
+                color: [1.0; 4],
+            });
+        }
+        let [bx, by, bw, bh] = FINDER_BATTERY_RECT;
+        sprites.push(SpriteDraw {
+            image: scene.finder.battery().into(),
+            rect: [bx, by, bw, bh],
+            uv: [0.0, 0.0, 1.0, 1.0],
+            color: [1.0; 4],
+        });
+    }
+    fn push_snow2(&self, snow2: &crate::stage_fx::Snow2Effect, effects: &mut Vec<EffectSpriteDraw>) {
+        let (w, h) = (self.logical_w.round() as i32, self.logical_h.round() as i32);
+        let sizes: Vec<(i32, i32)> = (0..3u8)
+            .map(|tier| {
+                self.resources
+                    .request_image(&snow2.image(tier))
+                    .ready()
+                    .map_or((0, 0), |img| (img.logical_w.round() as i32, img.logical_h.round() as i32))
+            })
+            .collect();
+        let mut push = |tier: u8, x: i32, y: i32, alpha: i32| {
+            if alpha <= 0 {
+                return;
+            }
+            let (tw, th) = sizes[tier.min(2) as usize];
+            let (x, y) = if snow2.mirrored { (w - tw - x, h - th - y) } else { (x, y) };
+            effects.push(EffectSpriteDraw {
+                image: snow2.image(tier),
+                x,
+                y,
+                alpha: alpha.min(255) as u16,
+            });
+        };
+        if snow2.trails {
+            for &(tier, x, y, alpha) in &snow2.stamps {
+                push(tier, x, y, alpha);
+            }
+        } else {
+            let global = snow2.alpha.clamp(0, 256);
+            for p in snow2.particles.iter().filter(|p| p.alive) {
+                push(p.tier, p.x, p.y, p.alpha * global / 256);
+            }
+        }
     }
     fn compose(&mut self, vp: &Viewport) -> (FrameDraw, Option<MaskTransitionDraw>) {
         let mut sprites: Vec<SpriteDraw> = Vec::new();
@@ -3575,6 +3751,7 @@ impl Engine {
         let mut sprites2: Vec<SpriteDraw> = Vec::new();
         let mut glyphs2: Vec<GlyphQuad> = Vec::new();
         let mut effects: Vec<EffectSpriteDraw> = Vec::new();
+        let mut fg_rotation = None;
         let mut layer_movies: Vec<(String, crate::video::MovieFrame)> = Vec::new();
         let mut mask_tr: Option<MaskTransitionDraw> = None;
         let under = match &self.phase {
@@ -3593,6 +3770,7 @@ impl Engine {
                     &mut mask_tr,
                     &mut effects,
                     &mut layer_movies,
+                    &mut fg_rotation,
                 )
             }
             Some(false) => {
@@ -3622,6 +3800,7 @@ impl Engine {
         let is_chinese = self.native_vfs.as_ref().is_some_and(|v| v.is_chinese());
         let mem_unlocked = self.memories_unlocked();
         let has_fb = self.has_flashbacks();
+        let edition_lines = matches!(self.phase, Phase::Config(..)) && self.has_edition_lines();
         match &mut self.phase {
             Phase::Title { selection, hover } => {
                 let alpha = (self.title_fade as f32 / 255.0).clamp(0.0, 1.0);
@@ -4607,6 +4786,9 @@ impl Engine {
                     }
                 }
                 for &(cmd, x, y) in geometry.checks.iter() {
+                    if crate::config::is_edition_widget(cmd) && !edition_lines {
+                        continue;
+                    }
                     if crate::config::check_state(&s, cmd) {
                         sprites2
                             .push(SpriteDraw {
@@ -4655,6 +4837,7 @@ impl Engine {
                     &mut mask_tr,
                     &mut effects,
                     &mut layer_movies,
+                    &mut fg_rotation,
                 );
                 if self.scene.borrow().movie.is_some() {
                     self.push_movie_subtitles(vp, &mut sprites2, &mut glyphs2);
@@ -4739,6 +4922,8 @@ impl Engine {
                 effects,
                 movie: self.movie.borrow().current_frame(),
                 layer_movies,
+                rotation: 0.0,
+                fg_rotation,
             },
             mask_tr,
         )
@@ -4886,10 +5071,18 @@ impl Engine {
         sprites: &mut Vec<SpriteDraw>,
         layer_movies: &mut Vec<(String, crate::video::MovieFrame)>,
         draw_cg_anim: bool,
-    ) {
+        scene: Option<&Scene>,
+    ) -> std::ops::Range<usize> {
+        let walk = scene.and_then(|s| s.walk.as_ref());
+        let rotating = scene.is_some_and(|s| s.rotation.is_some());
         let (lw, lh) = (self.logical_w, self.logical_h);
         if let Some(bg) = &stage.bg {
-            sprites.push(self.bg_sprite_alpha(bg, alpha));
+            let sprite = self.bg_sprite_alpha(bg, alpha);
+            if let Some(walk) = walk {
+                push_wrapped(sprites, sprite, walk.far);
+            } else {
+                sprites.push(sprite);
+            }
             if draw_cg_anim {
                 let scene = self.scene.borrow();
                 self.push_cg_patches(&scene, sprites);
@@ -4951,12 +5144,17 @@ impl Engine {
                 let (tw, th) = img.logical_size();
                 let sx = bg_x.clamp(0.0, (tw - lw).max(0.0));
                 let sy = bg_y.clamp(0.0, (th - lh).max(0.0));
-                sprites.push(SpriteDraw {
+                let sprite = SpriteDraw {
                     image: stand.resource.clone(),
                     rect: [0.0, 0.0, lw, lh],
                     uv: [sx / tw, sy / th, lw.min(tw) / tw, lh.min(th) / th],
                     color: [sa; 4],
-                });
+                };
+                if let Some(walk) = walk {
+                    push_wrapped(sprites, sprite, walk.near);
+                } else {
+                    sprites.push(sprite);
+                }
             } else {
                 let full_w = ol as f32 + img.logical_w + or as f32;
                 let draw_x = stand.x as f32 - full_w * 0.5 + ol as f32;
@@ -4969,14 +5167,23 @@ impl Engine {
                 });
             }
         }
+        let fg_start = sprites.len();
         for name in &stage.fg_layers {
             let Some(img) = self.resources.request_image(name).ready() else {
                 continue;
             };
             let (tw, th) = img.logical_size();
-            if tw >= lw && th >= lh {
-                let sx = (stage.fg_x as f32).clamp(0.0, (tw - lw).max(0.0));
-                let sy = (stage.fg_y as f32).clamp(0.0, (th - lh).max(0.0));
+            if rotating {
+                sprites.push(SpriteDraw {
+                    image: name.clone(), rect: [0.0, 0.0, tw, th],
+                    uv: [0.0, 0.0, 1.0, 1.0], color: [alpha; 4],
+                });
+            } else if tw >= lw && th >= lh {
+                let (sx, sy) = if let Some(walk) = walk {
+                    ((walk.sway() * (tw-lw)).trunc(), (walk.sway() * (th-lh)).trunc())
+                } else {
+                    ((stage.fg_x as f32).clamp(0.0, tw-lw), (stage.fg_y as f32).clamp(0.0, th-lh))
+                };
                 sprites.push(SpriteDraw {
                     image: name.clone(),
                     rect: [0.0, 0.0, lw, lh],
@@ -5012,6 +5219,7 @@ impl Engine {
                 });
             }
         }
+        fg_start..sprites.len()
     }
     fn push_cg_patches(&self, scene: &Scene, sprites: &mut Vec<SpriteDraw>) {
         let (Some(bg), Some(anim), Some(ani)) = (&scene.bg, &scene.cg_anim, &self.cg_ani)
@@ -5076,6 +5284,24 @@ impl Engine {
             color: [alpha, alpha, alpha, alpha],
         }
     }
+}
+/// 水平循环取样，在纹理右边缘拆成两个四边形，避免改变全局采样器。
+fn push_wrapped(sprites: &mut Vec<SpriteDraw>, mut s: SpriteDraw, offset: i64) {
+    let span = s.uv[2];
+    let width = s.rect[2];
+    let u = (s.uv[0] + (offset as f64 * span as f64 / width as f64).rem_euclid(1.0) as f32).fract();
+    s.uv[0] = u;
+    if u + span > 1.0 {
+        let mut left = s.clone();
+        left.uv[2] = 1.0 - u;
+        left.rect[2] = width * left.uv[2] / span;
+        s.rect[0] += left.rect[2];
+        s.rect[2] -= left.rect[2];
+        s.uv[0] = 0.0;
+        s.uv[2] -= left.uv[2];
+        sprites.push(left);
+    }
+    sprites.push(s);
 }
 fn save_load_base(menu: &SaveLoadMenu) -> &'static str {
     match (menu.family != UiFamily::Standard, menu.mode) {
