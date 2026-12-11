@@ -2,7 +2,7 @@
 
 为 [`Tyranor-Next`](https://github.com/SIRENA-Core/Tyranor-Next)（下称 TYN）提供 **Minori** 引擎（PAZ 封包）的 Android 外置宿主 APK。引擎是 Rust 实现，源自 [`luoyily/ReMinori`](https://github.com/luoyily/ReMinori)。
 
-当前版本 `0.3.0-dev`（versionCode 3），开发中：还没发布 Release，也没有正式签名。
+当前版本为 `0.3.0`（versionCode 3）。
 
 ## 仓库结构
 
@@ -62,9 +62,9 @@ Tyranor-Next-Minori/
 
 ## 在 TYN 里使用
 
-TYN 侧的 Minori 支持还没有随正式版发布。合入后的用法：
+请使用已接入 Minori 的 TYN 版本。
 
-1. 安装宿主 APK。TYN 会从本仓库的 Release 下载 `Tyranor-Next-Minori.apk`；目前没有 Release，需要按下文自己构建并安装 debug 包。
+1. 从本仓库的正式 Release 安装 `Tyranor-Next-Minori.apk`，也可在 TYN 里下载。
 2. 在 TYN 里扫描游戏目录。目录根下有 `scr.paz`，另有至少两个核心封包（`bg`、`sys`、`bgm`、`voice`、`se`、`mov`、`st`）且头部对得上，就识别为 Minori。TYN 不维护作品清单。
 3. 启动游戏。第一次启动时宿主会请求“所有文件访问权限”，授权后返回即可。
 4. 在 TYN 里改过的设置会在下次启动时下发。游戏还挂在后台时，参数有变化会重启游戏进程（没存档的进度会丢），没变化就直接回到原画面。游戏语言默认 `auto`：目录里有可用的汉化数据就用汉化版，否则用原版。

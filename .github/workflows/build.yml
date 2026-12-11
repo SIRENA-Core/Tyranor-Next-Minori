@@ -4,11 +4,16 @@ on:
     branches: [main, dev/perseus]
   pull_request:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '正式发布标签（如 v0.3.0；留空仅构建）'
+        type: string
+        required: false
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.release_tag || 'ci' }}
+  cancel-in-progress: ${{ inputs.release_tag == '' }}
 jobs:
   windows:
     runs-on: windows-latest
@@ -60,3 +65,82 @@ jobs:
         with:
           name: Minori-development-apks
           path: android/app/build/outputs/apk/**/*.apk
+  release:
+    if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+    needs: [windows, wasm, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: 核对发布分支、标签与说明
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          existing_tag="$(git ls-remote origin "refs/tags/$RELEASE_TAG")"
+          if [[ -n "$existing_tag" ]]; then
+            echo "::error::标签 $RELEASE_TAG 已存在"
+            exit 1
+          fi
+          version="${RELEASE_TAG#v}"
+          grep -Fxq "        versionName = \"$version\"" android/app/build.gradle.kts
+          heading="## $version（"
+          awk -v heading="$heading" '
+            /^## / { if (found) exit; if (index($0, heading) == 1) found = 1; next }
+            found { print }
+            END { if (!found) exit 1 }
+          ' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+      - uses: actions/download-artifact@v4
+        with:
+          name: Minori-development-apks
+          path: unsigned
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: build-tools;36.0.0
+      - name: 签名并校验 APK
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          for name in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::缺少正式签名配置 $name"
+              exit 1
+            fi
+          done
+          build_tools="$ANDROID_HOME/build-tools/36.0.0"
+          umask 077
+          keystore="$(mktemp)"
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$keystore"
+          mkdir -p dist
+          apk=dist/Tyranor-Next-Minori.apk
+          "$build_tools/zipalign" -P 16 -f 4 unsigned/release/app-release-unsigned.apk "$RUNNER_TEMP/aligned.apk"
+          "$build_tools/apksigner" sign --ks "$keystore" --ks-key-alias "$ANDROID_KEY_ALIAS" \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD --key-pass env:ANDROID_KEY_PASSWORD \
+            --out "$apk" "$RUNNER_TEMP/aligned.apk"
+          "$build_tools/apksigner" verify --print-certs "$apk"
+          version_code="$(sed -nE 's/^ +versionCode = ([0-9]+)$/\1/p' android/app/build.gradle.kts)"
+          "$build_tools/aapt2" dump badging "$apk" > "$RUNNER_TEMP/badging.txt"
+          grep -F "package: name='com.tyranor.next.minori' versionCode='$version_code' versionName='${RELEASE_TAG#v}'" "$RUNNER_TEMP/badging.txt"
+          grep -E "^native-code: ('arm64-v8a' 'x86_64'|'x86_64' 'arm64-v8a') *$" "$RUNNER_TEMP/badging.txt"
+          cp LICENSE NOTICE dist/
+          (cd dist && sha256sum Tyranor-Next-Minori.apk LICENSE NOTICE > SHA256SUMS.txt)
+      - name: 发布 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          gh release create "$RELEASE_TAG" dist/* --target "$GITHUB_SHA" \
+            --title "Tyranor Next Minori $RELEASE_TAG" --notes-file "$RUNNER_TEMP/release-notes.md" --latest

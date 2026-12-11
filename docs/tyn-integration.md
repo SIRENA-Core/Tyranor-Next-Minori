@@ -12,7 +12,7 @@ Minori 外置宿主与 TYN 之间只通过 Intent 和共享存储路径通信。
 | 唯一 exported 入口 | `com.tyranor.next.minori.MinoriLaunchActivity` |
 | Action | `com.tyranor.next.minori.action.RUN` |
 | minSdk / ABI | 30 / `arm64-v8a`、`x86_64` |
-| versionCode / versionName | 3 / `0.3.0-dev` |
+| versionCode / versionName | 3 / `0.3.0` |
 | 启动协议 `PROTOCOL_VERSION` | 1 |
 | Release | 标签 `v<版本>`，资产名固定 `Tyranor-Next-Minori.apk`（尚未发布） |
 
