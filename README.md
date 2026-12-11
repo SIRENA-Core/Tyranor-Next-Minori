@@ -16,7 +16,7 @@ Tyranor-Next-Minori/
 │   ├── tools/          # eden-paz、minori-probe 等只读诊断工具
 │   └── web/            # WASM 后端
 ├── android/            # Java 宿主层、Gradle 工程与 JVM 契约测试
-├── tools/              # Android 构建脚本、字体生成脚本
+├── tools/              # Android 构建脚本、字体生成脚本、样本排序检查
 ├── docs/               # 启动协议、兼容范围、验收记录
 ├── .github/workflows/  # Windows / WASM / Android CI
 └── LICENSE / NOTICE / AGENTS.md
@@ -87,12 +87,26 @@ Tyranor-Next-Minori/
 
 在 MuMu 模拟器（Android 15 / `x86_64`）上做过原版和汉化两种模式的功能与界面检查，没有通关。
 
-| 作品 | 封包 | 汉化形态 |
-| :--- | :--- | :--- |
-| eden\* | v1 | `*_cn.paz` |
-| 夏空のペルセウス（夏空的英仙座） | v2，分卷 | `.mys` |
-| ソレヨリノ前奏詩（永不落幕的前奏诗） | v2，分卷 | `cn*.paz` + FUYINPAK + `name.acr` |
-| 同上，BugBug 序章 | v2 | `cn*.paz` |
+按原版（日文版）发售日排列。BugBug 序章是 BugBug 2015 年 7 月号附录的「アペンドH」，按该刊发售日记。
+
+### 2009 年
+
+| 作品 | 发售日 | 封包 | 汉化形态 |
+| :--- | :--- | :--- | :--- |
+| eden\* | 2009-09-18 | v1 | `*_cn.paz` |
+
+### 2012 年
+
+| 作品 | 发售日 | 封包 | 汉化形态 |
+| :--- | :--- | :--- | :--- |
+| 夏空のペルセウス（夏空的英仙座） | 2012-12-21 | v2，分卷 | `.mys` |
+
+### 2015 年
+
+| 作品 | 发售日 | 封包 | 汉化形态 |
+| :--- | :--- | :--- | :--- |
+| ソレヨリノ前奏詩（永不落幕的前奏诗） | 2015-02-27 | v2，分卷 | `cn*.paz` + FUYINPAK + `name.acr` |
+| 同上，BugBug 序章 | 2015-06-03 | v2 | `cn*.paz` |
 
 每项具体测了什么见 [验收记录](docs/validation.md)。
 
@@ -123,6 +137,9 @@ Tyranor-Next-Minori/
 cargo test --workspace --locked -j 2
 cargo build -p eden --locked -j 2
 cargo build -p eden-web --target wasm32-unknown-unknown --locked -j 2
+
+# README 样本表排序检查
+python tools/check-samples-order.py
 
 # Java 契约测试
 javac -encoding UTF-8 -d target/profile-tests -sourcepath android/app/src/main/java android/tests/MinoriProfileTest.java android/tests/MinoriLaunchRequestTest.java
