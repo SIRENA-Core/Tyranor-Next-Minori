@@ -319,10 +319,14 @@ pub struct Vfs {
     override_mount: Option<OverrideMount>,
     xor_key: u8,
     archives: RefCell<HashMap<&'static str, Option<Rc<PazArchive>>>>,
-    translations: HashMap<&'static str, PazArchive>,
+    /// 引擎自带的编号补丁包，按优先级从低到高。
+    patches: HashMap<&'static str, Vec<PazArchive>>,
+    /// 汉化覆盖层，按优先级从低到高。
+    translations: HashMap<&'static str, Vec<PazArchive>>,
     background_patch: Option<crate::fuyinpak::BackgroundPatch>,
     speaker_patch: Option<crate::localization::SpeakerPatch>,
-    translated_movie: Option<PathBuf>,
+    /// 影片覆盖层（编号补丁与汉化），按优先级从低到高。
+    movie_layers: Vec<PathBuf>,
     chinese: bool,
     native_chinese: bool,
     localization: Option<crate::localization::LocalizationMount>,
@@ -331,11 +335,43 @@ pub struct Vfs {
     images: RefCell<ByteLru<Rc<Image>>>,
     anis: RefCell<ByteLru<Rc<Ani>>>,
 }
-fn translation_path(root: &Path, group: &str) -> Option<PathBuf> {
-    [format!("{group}_cn.paz"), format!("cn{group}.paz")]
+/// 引擎自带的编号补丁包 `{group}1.paz`..`{group}9.paz`，按编号升序。
+/// 原版引擎打开 `{group}.paz` 后按编号依次叠加，同名条目由编号大的覆盖。
+fn patch_paths(root: &Path, group: &str) -> Vec<PathBuf> {
+    (1..=9)
+        .map(|number| root.join(format!("{group}{number}.paz")))
+        .filter(|path| path.is_file())
+        .collect()
+}
+
+/// 汉化覆盖层，按优先级从低到高：`{group}_cn.paz` 或 `cn{group}.paz`，
+/// 然后是对应引擎编号补丁包的 `{group}1_cn.paz`..`{group}9_cn.paz`（编号大的优先）。
+fn translation_paths(root: &Path, group: &str) -> Vec<PathBuf> {
+    let single = [format!("{group}_cn.paz"), format!("cn{group}.paz")]
         .into_iter()
         .map(|name| root.join(name))
-        .find(|path| path.is_file())
+        .find(|path| path.is_file());
+    single
+        .into_iter()
+        .chain((1..=9).map(|number| root.join(format!("{group}{number}_cn.paz"))).filter(|path| path.is_file()))
+        .collect()
+}
+
+fn open_layers(paths: &[PathBuf], slot: usize, material: bool, strict: bool) -> anyhow::Result<Vec<PazArchive>> {
+    let mut layers = Vec::with_capacity(paths.len());
+    for path in paths {
+        match PazArchive::open_auto(path, slot, material) {
+            Ok(archive) => {
+                if let Some(wrapper) = archive.wrapper_title() {
+                    log::info!("{}：外层加密 {wrapper}，方案 {}", path.display(), archive.scheme_title());
+                }
+                layers.push(archive);
+            }
+            Err(error) if !strict => log::warn!("覆盖封包 {} 打不开，已跳过：{error}", path.display()),
+            Err(error) => return Err(anyhow::anyhow!("覆盖封包 {} 打不开：{error}", path.display())),
+        }
+    }
+    Ok(layers)
 }
 
 /// 原生简体中文版：基础 scr.paz 里的脚本本身就是 GBK 文本（没有再套 `*_cn.paz`）。
@@ -403,42 +439,67 @@ impl Vfs {
         if native_chinese && language == "ja" {
             log::warn!("Minori：脚本本身是简体中文，没有日文版可切换，忽略 ja");
         }
-        let paz_chinese = !native_chinese && language != "ja" && translation_path(&root, "scr").is_some();
+        let strict = crate::host::strict_mode_from_env() || language == "zh-CN";
+        let mut patches = HashMap::new();
+        for &(group, slot) in SLOT_NAMES {
+            let layers = open_layers(&patch_paths(&root, group), slot, false, crate::host::strict_mode_from_env())?;
+            if !layers.is_empty() {
+                log::info!("Minori 编号补丁包 {group}：{} 个", layers.len());
+                patches.insert(group, layers);
+            }
+        }
+        let script_layers = if !native_chinese && language != "ja" {
+            open_layers(&translation_paths(&root, "scr"), 0, false, strict)?
+        } else { Vec::new() };
+        let mut script_layers_valid = Vec::with_capacity(script_layers.len());
+        for archive in script_layers {
+            let belongs = scripts.iter().any(|name| archive.find(name).is_some());
+            let decoded = archive.entries.iter().filter(|entry| entry.name.to_ascii_lowercase().ends_with(".sc")).try_for_each(|entry| {
+                let mut bytes = archive.read(&entry.name)?;
+                archive.decode_resource(&entry.name, entry.size, ResourceKind::Script, &mut bytes);
+                ScriptIr::try_parse_chinese_bytes(&bytes)
+                    .map(|_| ())
+                    .map_err(anyhow::Error::msg)
+                    .with_context(|| format!("汉化脚本解码失败：{}", entry.name))
+            });
+            let problem = if !belongs { Some(anyhow::anyhow!("汉化 PAZ 不包含当前游戏的脚本")) } else { decoded.err() };
+            match problem {
+                None => script_layers_valid.push(archive),
+                Some(error) if strict => return Err(error),
+                Some(error) => log::warn!("汉化脚本封包不可用，已跳过：{error:#}"),
+            }
+        }
+        let paz_chinese = !script_layers_valid.is_empty();
         let localization = if language != "ja" && !paz_chinese && !native_chinese {
             crate::localization::LocalizationMount::discover(&root, &scripts)?
         } else { None };
         let chinese = native_chinese || paz_chinese || localization.is_some();
         ensure!(language != "zh-CN" || chinese, "未发现可验证的中文脚本数据（PAZ 或 MYS）");
-        let mut translations = HashMap::new();
+        let mut translations: HashMap<&'static str, Vec<PazArchive>> = HashMap::new();
         let mut background_patch = None;
-        let mut translated_movie = None;
+        let mut movie_layers = patch_paths(&root, "mov");
         if paz_chinese {
-            for &(group, slot) in SLOT_NAMES {
-                let Some(path) = translation_path(&root, group) else { continue };
+            translations.insert("scr", script_layers_valid);
+            for &(group, slot) in SLOT_NAMES.iter().filter(|(group, _)| *group != "scr") {
+                let mut paths = translation_paths(&root, group);
                 if group == "bg" {
-                    background_patch = crate::fuyinpak::BackgroundPatch::open(&path)?;
-                    if background_patch.is_some() { continue; }
-                }
-                let archive = PazArchive::open_auto(&path, slot, false)?;
-                if group == "scr" {
-                    ensure!(
-                        scripts.iter().any(|name| archive.find(name).is_some()),
-                        "汉化 PAZ 不包含当前游戏的脚本"
-                    );
-                    for entry in &archive.entries {
-                        if entry.name.to_ascii_lowercase().ends_with(".sc") {
-                            let mut bytes = archive.read(&entry.name)?;
-                            archive.decode_resource(&entry.name, entry.size, ResourceKind::Script, &mut bytes);
-                            ScriptIr::try_parse_chinese_bytes(&bytes)
-                                .map_err(anyhow::Error::msg)
-                                .with_context(|| format!("汉化脚本解码失败：{}", entry.name))?;
-                        }
+                    if let Some(first) = paths.first() {
+                        background_patch = crate::fuyinpak::BackgroundPatch::open(first)?;
+                        if background_patch.is_some() { paths.remove(0); }
                     }
                 }
-                translations.insert(group, archive);
+                let layers = open_layers(&paths, slot, false, strict)?;
+                if !layers.is_empty() {
+                    translations.insert(group, layers);
+                }
             }
-            translated_movie = translation_path(&root, "mov");
-            if let Some(path) = &translated_movie { PazArchive::open_auto(path, 9, true)?; }
+            for path in translation_paths(&root, "mov") {
+                match PazArchive::open_auto(&path, 9, true) {
+                    Ok(_) => movie_layers.push(path),
+                    Err(error) if !strict => log::warn!("汉化影片封包 {} 打不开，已跳过：{error}", path.display()),
+                    Err(error) => return Err(anyhow::anyhow!("汉化影片封包 {} 打不开：{error}", path.display())),
+                }
+            }
         }
         if native_chinese {
             if let Some(dir) = overlay_dir(&root) {
@@ -446,7 +507,7 @@ impl Vfs {
                     let path = dir.join(format!("{group}.paz"));
                     if !path.is_file() { continue; }
                     match PazArchive::open_auto(&path, slot, false) {
-                        Ok(archive) => { translations.insert(group, archive); }
+                        Ok(archive) => { translations.insert(group, vec![archive]); }
                         Err(error) => log::warn!("附加目录 {} 的 {group}.paz 打开失败，已跳过：{error}", dir.display()),
                     }
                 }
@@ -472,10 +533,11 @@ impl Vfs {
             override_mount,
             xor_key: 0xAA,
             archives: RefCell::new(HashMap::from([("scr", Some(Rc::new(script_archive)))])),
+            patches,
             translations,
             background_patch,
             speaker_patch,
-            translated_movie,
+            movie_layers,
             chinese,
             native_chinese,
             localization,
@@ -492,13 +554,27 @@ impl Vfs {
         }
         Ok(vfs)
     }
+    /// 合并基础封包、编号补丁包和汉化覆盖层里的条目名（不区分大小写去重，保持首次出现的顺序）。
     pub fn entry_names(&self, group: &'static str) -> Vec<String> {
-        self.archive(group)
-            .map(|arc| arc.entries.iter().map(|e| e.name.clone()).collect())
-            .unwrap_or_default()
+        let mut seen = std::collections::HashSet::new();
+        let base = self.archive(group);
+        base.iter()
+            .map(|arc| arc.as_ref())
+            .chain(self.patches.get(group).into_iter().flatten())
+            .chain(self.translations.get(group).into_iter().flatten())
+            .flat_map(|arc| arc.entries.iter())
+            .filter(|entry| seen.insert(entry.name.to_ascii_lowercase()))
+            .map(|entry| entry.name.clone())
+            .collect()
     }
     pub fn script_names(&self) -> Vec<String> {
-        self.archive("scr").map(|arc| arc.entries.iter().filter(|e| e.name.to_ascii_lowercase().ends_with(".sc")).map(|e| e.name.clone()).collect()).unwrap_or_default()
+        self.entry_names("scr").into_iter().filter(|name| name.to_ascii_lowercase().ends_with(".sc")).collect()
+    }
+    fn translation_for(&self, group: &str, name: &str) -> Option<&PazArchive> {
+        self.translations.get(group)?.iter().rev().find(|arc| arc.find(name).is_some())
+    }
+    fn patch_for(&self, group: &str, name: &str) -> Option<&PazArchive> {
+        self.patches.get(group)?.iter().rev().find(|arc| arc.find(name).is_some())
     }
     pub fn profile(&self) -> &crate::profile::GameProfile { &self.profile }
     pub fn has_override(&self) -> bool {
@@ -543,13 +619,19 @@ impl Vfs {
         opened
     }
     fn read_entry(&self, group: &'static str, name: &str) -> Option<Vec<u8>> {
-        let base;
-        let arc = if let Some(translated) = self.translations.get(group).filter(|arc| arc.find(name).is_some()) {
-            translated
-        } else {
-            base = self.archive(group)?;
-            &base
-        };
+        match self.translation_for(group, name) {
+            Some(translated) => Self::read_from(translated, group, name),
+            None => self.read_untranslated(group, name),
+        }
+    }
+    /// 不看汉化覆盖层：编号补丁包优先，否则取基础封包。
+    fn read_untranslated(&self, group: &'static str, name: &str) -> Option<Vec<u8>> {
+        match self.patch_for(group, name) {
+            Some(patch) => Self::read_from(patch, group, name),
+            None => Self::read_from(self.archive(group)?.as_ref(), group, name),
+        }
+    }
+    fn read_from(arc: &PazArchive, group: &str, name: &str) -> Option<Vec<u8>> {
         let entry = arc.find(name)?;
         let entry_name = entry.name.clone();
         let mut data = arc
@@ -610,7 +692,7 @@ impl Vfs {
                 }
             }
             for group in ["sys", "scr"] {
-                if let Some(arc) = self.translations.get(group) {
+                if let Some(arc) = self.translation_for(group, &ass_name) {
                     if let Some(entry) = arc.find(&ass_name) {
                         if let Ok(bytes) = arc.read(&entry.name) {
                             return Some(bytes);
@@ -670,10 +752,10 @@ impl Vfs {
                 return MovieSource::File(candidate);
             }
         }
-        if let Some(translated) = &self.translated_movie {
-            if let Ok(archive) = PazArchive::open_auto(translated, 9, true) {
+        for layer in self.movie_layers.iter().rev() {
+            if let Ok(archive) = PazArchive::open_auto(layer, 9, true) {
                 if archive.find(safe_name).is_some() {
-                    return MovieSource::Archive { archive: translated.clone(), name: safe_name.to_ascii_lowercase(), xor_key: archive.xor_key };
+                    return MovieSource::Archive { archive: layer.clone(), name: safe_name.to_ascii_lowercase(), xor_key: archive.xor_key };
                 }
             }
         }
@@ -726,14 +808,10 @@ impl Vfs {
                 .map(|bytes| if self.native_chinese {
                     // 原生中文版由英文版改制，脚本里的 `[e]` / `[j]` 行取英文版一侧。
                     ScriptIr::parse_chinese_bytes(&eden_formats::script::select_edition_lines(&bytes, b'e'))
-                } else if self.translations.get("scr").is_some_and(|archive| archive.find(&key).is_some()) {
+                } else if self.translation_for("scr", &key).is_some() {
                     let mut ir = ScriptIr::parse_chinese_bytes(&bytes);
                     crate::localization::restore_panel_lines(&mut ir, || {
-                        let archive = self.archive("scr")?;
-                        let entry = archive.find(&key)?;
-                        let mut original = archive.read(&entry.name).ok()?;
-                        archive.decode_resource(&entry.name, entry.size, ResourceKind::Script, &mut original);
-                        Some(ScriptIr::parse_bytes(&original))
+                        self.read_untranslated("scr", &key).map(|original| ScriptIr::parse_bytes(&original))
                     });
                     if let Some(speakers) = &self.speaker_patch {
                         speakers.apply(&mut ir);
@@ -1117,13 +1195,34 @@ pub fn composite_ani(img: &mut Image, ani: &Ani, frame: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_native_chinese_sample, overlay_dir, ByteLru};
+    use super::{is_native_chinese_sample, overlay_dir, patch_paths, translation_paths, ByteLru};
 
     #[test]
     fn native_chinese_sample_needs_many_gb_pairs_and_few_other_bytes() {
         assert!(is_native_chinese_sample(32562, 678));
         assert!(!is_native_chinese_sample(199, 0), "样本太少不下结论");
         assert!(!is_native_chinese_sample(1000, 400), "日文 CP932 的非 GB2312 字节多");
+    }
+
+    #[test]
+    fn numbered_layers_are_ordered_from_low_to_high_priority() {
+        let root = std::env::temp_dir().join(format!("minori-layers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["scr.paz", "scr2.paz", "scr1.paz", "scr2_cn.paz", "scr1_cn.paz", "scr_cn.paz", "cnscr.paz", "bgm1_cn.paz", "scr10.paz", "scrx_cn.paz"] {
+            std::fs::write(root.join(name), b"x").unwrap();
+        }
+        assert_eq!(patch_paths(&root, "scr"), vec![root.join("scr1.paz"), root.join("scr2.paz")]);
+        assert_eq!(
+            translation_paths(&root, "scr"),
+            vec![root.join("scr_cn.paz"), root.join("scr1_cn.paz"), root.join("scr2_cn.paz")],
+            "单个 `_cn` 包在前，编号包按编号升序，编号大的优先级最高"
+        );
+        assert_eq!(translation_paths(&root, "bgm"), vec![root.join("bgm1_cn.paz")]);
+        assert!(translation_paths(&root, "sys").is_empty());
+        std::fs::remove_file(root.join("scr_cn.paz")).unwrap();
+        assert_eq!(translation_paths(&root, "scr")[0], root.join("cnscr.paz"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
