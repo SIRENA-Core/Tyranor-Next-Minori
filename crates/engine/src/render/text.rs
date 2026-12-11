@@ -88,7 +88,7 @@ fn body_tokens(body: &str) -> Vec<Vec<BaseTok>> {
                         out.push(Vec::new());
                         continue;
                     }
-                    'v' | 'a' | 'p' | 'w' => {
+                    'v' | 'a' | 'p' | 'w' | 'x' => {
                         chars.next();
                         continue;
                     }

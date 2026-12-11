@@ -4,6 +4,7 @@ pub mod cgdata;
 pub mod cgmode;
 pub mod config;
 pub mod engine;
+pub mod flashback;
 pub mod font;
 pub mod gamemenu;
 pub mod host;

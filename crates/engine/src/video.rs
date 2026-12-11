@@ -55,6 +55,7 @@ pub enum MovieStatus {
 pub trait VideoBackend {
     fn set_paused(&mut self, _paused: bool) {}
     fn take_error(&mut self) -> Option<String> { None }
+    fn position(&self) -> Option<Duration> { None }
     fn play(
         &mut self,
         source: MovieSource,
@@ -304,6 +305,9 @@ impl VideoBackend for NativeVideoBackend {
     }
     fn current_frame(&self) -> Option<MovieFrame> {
         NativeVideoBackend::current_frame(self)
+    }
+    fn position(&self) -> Option<Duration> {
+        self.session.as_ref().map(MovieSession::playback_position)
     }
     fn cleanup(&mut self, audio: &mut dyn AudioBackend) {
         NativeVideoBackend::cleanup(self, audio);

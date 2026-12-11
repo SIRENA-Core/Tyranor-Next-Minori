@@ -15,6 +15,8 @@ pub fn exec<H: Host>(vm: &mut Vm<H>) -> crate::Step {
             let changed = vm.host.panel(p);
             if let Some(mode) = p.args.first() {
                 vm.system.insert("panel_Mode".into(), mode.to_string());
+            } else {
+                vm.system.insert("panel_Mode".into(), "0".into());
             }
             if changed {
                 let speed = p.args.get(1).map_or(-1, |a| a.script_int(-1));
@@ -59,7 +61,7 @@ pub fn exec<H: Host>(vm: &mut Vm<H>) -> crate::Step {
             }
         }
         NodeKind::Raw(r) => {
-            log::error!("Minori unsupported instruction {} at {}:{}", r.tag, vm.script_name, vm.pc);
+            log::warn!("Minori unsupported instruction {} at {}:{}", r.tag, vm.script_name, vm.pc);
             vm.host.unknown(r);
         },
         _ => {}

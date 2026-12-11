@@ -4,18 +4,56 @@ pub struct BgSlot {
     pub win_x: i64,
     pub win_y: i64,
 }
+fn default_alpha() -> u8 { 255 }
+fn default_true() -> bool { true }
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SceneStand {
     pub resource: String,
     pub x: i32,
     pub y_off: i32,
     pub z: i64,
+    #[serde(default = "default_alpha")]
+    pub alpha: u8,
+    #[serde(default = "default_true")]
+    pub visible: bool,
 }
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PendingChar {
     pub resource: Option<String>,
     pub x: i32,
     pub y_off: i32,
+    pub z_override: Option<i64>,
+    pub alpha: u8,
+    pub visible: bool,
+}
+impl Default for PendingChar {
+    fn default() -> Self {
+        Self {
+            resource: None,
+            x: 0,
+            y_off: 0,
+            z_override: None,
+            alpha: 255,
+            visible: true,
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum LayerTarget {
+    Named(String),
+    Char(i64),
+}
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct LayerMoveAnim {
+    target: LayerTarget,
+    start_x: i32,
+    start_y: i32,
+    end_x: i32,
+    end_y: i32,
+    start_alpha: u8,
+    end_alpha: Option<u8>,
+    duration: u32,
+    elapsed: u32,
 }
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct NamedLayers {
@@ -647,6 +685,8 @@ pub struct Scene {
     pub prev_stage: Option<StageLayers>,
     pub pending_chars: std::collections::BTreeMap<i64, PendingChar>,
     pub active_chars: std::collections::BTreeMap<i64, SceneStand>,
+    pub(crate) layer_anims: Vec<LayerMoveAnim>,
+    pub wscroll2_active: bool,
     pub tr: TrSpec,
     pub active_tr: Option<ActiveTr>,
     pub panel_mode: i64,
@@ -678,6 +718,8 @@ impl Default for Scene {
             prev_stage: None,
             pending_chars: std::collections::BTreeMap::new(),
             active_chars: std::collections::BTreeMap::new(),
+            layer_anims: Vec::new(),
+            wscroll2_active: false,
             tr: TrSpec {
                 kind: 0,
                 mask: None,
@@ -703,6 +745,11 @@ impl Default for Scene {
 impl Scene {
     pub fn set_transition(&mut self, kind: i64, mask: Option<String>, frames: u32) {
         self.tr = TrSpec { kind, mask, frames };
+    }
+    pub fn finish_transition(&mut self) {
+        self.active_tr = None;
+        self.prev_bg = None;
+        self.prev_stage = None;
     }
     pub fn set_panel(&mut self, mode: i64, speed: i64) -> bool {
         self.set_panel_with_override(mode, speed, None)
@@ -768,6 +815,8 @@ impl Scene {
                 x: s.position,
                 y_off: s.resource_parameter,
                 z: idx as i64,
+                alpha: 255,
+                visible: true,
             })
             .collect();
         let mut fg_layers = Vec::new();
@@ -813,7 +862,9 @@ impl Scene {
                     resource,
                     x: pc.x,
                     y_off: pc.y_off,
-                    z: id,
+                    z: pc.z_override.unwrap_or(id),
+                    alpha: pc.alpha,
+                    visible: pc.visible,
                 };
                 new_active.insert(id, stand.clone());
                 stands.push(stand);
@@ -827,10 +878,15 @@ impl Scene {
             || old_stage.fg_layers != fg_layers
             || old_stage.fg_prefix != fg_prefix;
         if self.tr.frames > 0 && old_has_content && changed {
+            let duration_ticks = transition_duration_ticks(self.tr.frames);
             self.prev_bg = old_stage.bg.clone();
             self.prev_stage = Some(old_stage);
             self.active_tr = Some(ActiveTr {
-                spec: self.tr.clone(),
+                spec: TrSpec {
+                    kind: self.tr.kind,
+                    mask: self.tr.mask.clone(),
+                    frames: duration_ticks,
+                },
                 t: 0,
             });
         } else {
@@ -852,15 +908,30 @@ impl Scene {
     }
 
     pub(crate) fn visible_stands(&self) -> Vec<SceneStand> {
-        Self::combined_stands(&self.stands, &self.named_layers.visible)
+        let mut combined = Self::combined_stands(&self.stands, &self.named_layers.visible);
+        for (id, active) in &self.active_chars {
+            if !self.stands.iter().any(|s| s.resource == active.resource && s.z == active.z) {
+                let _ = id;
+                combined.push(active.clone());
+            }
+        }
+        combined.sort_by_key(|stand| stand.z);
+        combined
     }
 
     pub(crate) fn named_layer(&mut self, command: &eden_formats::script::NamedLayerCommand) {
         use eden_formats::script::NamedLayerCommand::*;
         match command {
-            Define { name, z, position: [x, y] } => {
+            Define { name, z, position: [x, y], keep_x } => {
+                let prev_x = self.named_layers.pending.get(name).map(|s| s.x).unwrap_or(*x);
+                let final_x = if *keep_x { prev_x } else { *x };
                 self.named_layers.pending.insert(name.clone(), SceneStand {
-                    resource: String::new(), x: *x, y_off: y.saturating_neg(), z: *z,
+                    resource: String::new(),
+                    x: final_x,
+                    y_off: y.saturating_neg(),
+                    z: *z,
+                    alpha: 255,
+                    visible: true,
                 });
             }
             Load { name, file, position } => {
@@ -874,16 +945,61 @@ impl Scene {
                     layer.y_off = y.saturating_neg();
                 }
             }
-            Finish { name } => { self.named_layers.pending.remove(name); }
-            FinishAll => self.named_layers.pending.clear(),
+            MoveOfs { name, dx, dy, duration, target_alpha } => {
+                if let Some(layer) = self.named_layers.pending.get_mut(name) {
+                    let end_x = layer.x.saturating_add(*dx);
+                    let end_y = layer.y_off.saturating_sub(*dy);
+                    if *duration == 0 {
+                        layer.x = end_x;
+                        layer.y_off = end_y;
+                        if let Some(a) = target_alpha {
+                            layer.alpha = *a;
+                        }
+                        self.named_layers.commit();
+                    } else {
+                        let start_x = layer.x;
+                        let start_y = layer.y_off;
+                        let start_alpha = layer.alpha;
+                        self.layer_anims.retain(|a| a.target != LayerTarget::Named(name.clone()));
+                        self.layer_anims.push(LayerMoveAnim {
+                            target: LayerTarget::Named(name.clone()),
+                            start_x,
+                            start_y,
+                            end_x,
+                            end_y,
+                            start_alpha,
+                            end_alpha: *target_alpha,
+                            duration: (*duration).max(1),
+                            elapsed: 0,
+                        });
+                    }
+                } else {
+                    log::debug!("@moveofs 目标图层未定义，跳过：{name}");
+                }
+            }
+            Finish { name } => {
+                self.named_layers.pending.remove(name);
+                self.layer_anims.retain(|a| a.target != LayerTarget::Named(name.clone()));
+            }
+            FinishAll => {
+                self.named_layers.pending.clear();
+                self.layer_anims.retain(|a| !matches!(a.target, LayerTarget::Named(_)));
+            }
             Update => self.named_layers.commit(),
         }
     }
 
     pub fn char_load(&mut self, id: i64, file: &str) {
+        self.char_load_ex(id, file, None);
+    }
+    pub fn char_load_ex(&mut self, id: i64, file: &str, position: Option<[i32; 2]>) {
         let key = id.abs();
         let entry = self.pending_chars.entry(key).or_default();
-        entry.resource = Some(file.to_string());
+        entry.resource = (file != "*").then(|| file.to_string());
+        if let Some([x, y]) = position {
+            entry.x = x;
+            entry.y_off = y.saturating_neg();
+        }
     }
     pub fn char_pos(&mut self, id: i64, x: i64, y: i64) {
         let key = id.abs();
@@ -900,8 +1016,108 @@ impl Scene {
                     resource: Some(active.resource),
                     x: active.x,
                     y_off: active.y_off,
+                    z_override: Some(active.z),
+                    alpha: active.alpha,
+                    visible: active.visible,
                 },
             );
+        }
+    }
+    pub fn char_order2(&mut self, id: i64, z: i64) {
+        let key = id.abs();
+        let entry = self.pending_chars.entry(key).or_default();
+        entry.z_override = Some(z);
+        if let Some(active) = self.active_chars.get_mut(&key) {
+            active.z = z;
+        }
+    }
+    pub fn char_available(&mut self, id: i64) {
+        let key = id.abs();
+        if let Some(pc) = self.pending_chars.get(&key).cloned() {
+            if let Some(resource) = pc.resource {
+                let stand = SceneStand {
+                    resource,
+                    x: pc.x,
+                    y_off: pc.y_off,
+                    z: pc.z_override.unwrap_or(key),
+                    alpha: pc.alpha,
+                    visible: pc.visible,
+                };
+                self.active_chars.insert(key, stand);
+            }
+        }
+    }
+    pub fn char_blendrate(&mut self, target: &str, rate: u8) {
+        if let Some(name) = target.strip_prefix("@@").or_else(|| target.strip_prefix('@')) {
+            if let Some(layer) = self.named_layers.pending.get_mut(name) {
+                layer.alpha = rate;
+                self.named_layers.commit();
+            }
+        } else if let Ok(id) = target.parse::<i64>() {
+            let key = id.abs();
+            self.pending_chars.entry(key).or_default().alpha = rate;
+            if let Some(active) = self.active_chars.get_mut(&key) {
+                active.alpha = rate;
+            }
+        }
+    }
+    pub fn char_visible(&mut self, target: &str, visible: bool) {
+        if let Some(name) = target.strip_prefix("@@").or_else(|| target.strip_prefix('@')) {
+            if let Some(layer) = self.named_layers.pending.get_mut(name) {
+                layer.visible = visible;
+                self.named_layers.commit();
+            }
+        } else if let Ok(id) = target.parse::<i64>() {
+            let key = id.abs();
+            self.pending_chars.entry(key).or_default().visible = visible;
+            if let Some(active) = self.active_chars.get_mut(&key) {
+                active.visible = visible;
+            }
+        }
+    }
+    pub fn char_moveofs(
+        &mut self,
+        id: i64,
+        dx: i32,
+        dy: i32,
+        duration: u32,
+        target_alpha: Option<u8>,
+    ) {
+        let key = id.abs();
+        let Some(active) = self.active_chars.get_mut(&key) else {
+            if let Some(pc) = self.pending_chars.get_mut(&key) {
+                pc.x = pc.x.saturating_add(dx);
+                pc.y_off = pc.y_off.saturating_sub(dy);
+                if let Some(a) = target_alpha {
+                    pc.alpha = a;
+                }
+            }
+            return;
+        };
+        let end_x = active.x.saturating_add(dx);
+        let end_y = active.y_off.saturating_sub(dy);
+        if duration == 0 {
+            active.x = end_x;
+            active.y_off = end_y;
+            if let Some(a) = target_alpha {
+                active.alpha = a;
+            }
+        } else {
+            let start_x = active.x;
+            let start_y = active.y_off;
+            let start_alpha = active.alpha;
+            self.layer_anims.retain(|a| a.target != LayerTarget::Char(key));
+            self.layer_anims.push(LayerMoveAnim {
+                target: LayerTarget::Char(key),
+                start_x,
+                start_y,
+                end_x,
+                end_y,
+                start_alpha,
+                end_alpha: target_alpha,
+                duration: duration.max(1),
+                elapsed: 0,
+            });
         }
     }
     pub fn scroll_xf(&mut self, s: &eden_formats::script::ScrollXf) {
@@ -1026,6 +1242,7 @@ impl Scene {
     pub fn end_effect(&mut self) {
         self.cross_fade = None;
         self.firefly = None;
+        self.wscroll2_active = false;
     }
     pub fn start_snow(&mut self) {
         self.snow = Some(SnowEffect::new(48));
@@ -1041,6 +1258,53 @@ impl Scene {
     pub fn tick(&mut self) {
         if let Some(effect) = &mut self.cross_fade {
             effect.tick();
+        }
+        if !self.layer_anims.is_empty() {
+            let mut named_dirty = false;
+            let mut i = 0;
+            while i < self.layer_anims.len() {
+                let anim = &mut self.layer_anims[i];
+                anim.elapsed = anim.elapsed.saturating_add(1);
+                let frac = (anim.elapsed as f32 / anim.duration.max(1) as f32).clamp(0.0, 1.0);
+                let nx = anim.start_x + ((anim.end_x - anim.start_x) as f32 * frac).round() as i32;
+                let ny = anim.start_y + ((anim.end_y - anim.start_y) as f32 * frac).round() as i32;
+                let na = anim.end_alpha.map(|end_a| {
+                    let s = anim.start_alpha as f32;
+                    let e = end_a as f32;
+                    (s + (e - s) * frac).round().clamp(0.0, 255.0) as u8
+                });
+                let done = anim.elapsed >= anim.duration;
+                let target = anim.target.clone();
+                match target {
+                    LayerTarget::Named(ref name) => {
+                        if let Some(layer) = self.named_layers.pending.get_mut(name) {
+                            layer.x = nx;
+                            layer.y_off = ny;
+                            if let Some(a) = na {
+                                layer.alpha = a;
+                            }
+                            named_dirty = true;
+                        }
+                    }
+                    LayerTarget::Char(key) => {
+                        if let Some(active) = self.active_chars.get_mut(&key) {
+                            active.x = nx;
+                            active.y_off = ny;
+                            if let Some(a) = na {
+                                active.alpha = a;
+                            }
+                        }
+                    }
+                }
+                if done {
+                    self.layer_anims.remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+            if named_dirty {
+                self.named_layers.commit();
+            }
         }
         if !self.msg_type_paused {
             if let Some(msg) = &mut self.message {
@@ -1279,6 +1543,11 @@ impl Scene {
             .unwrap_or((0.0, 0.0, false, 0.0))
     }
 }
+fn transition_duration_ticks(frames: u32) -> u32 {
+    // Musica `.transition <kind> <mask> <frames>` 的第 3 参数越大过渡越慢（如 5/10 快速切换、30 正常、60 慢淡入）。
+    // 按 60Hz tick 计帧，并设 180 帧（3 秒）上限避免异常大数值长时间阻塞。
+    frames.clamp(1, 180)
+}
 fn rand_u32() -> u32 {
     use std::cell::Cell;
     thread_local! {
@@ -1302,6 +1571,74 @@ fn random_shake_direction(amt: i64) -> (f32, f32) {
         5 => (0.0, -a),
         6 => (-a, a),
         _ => (0.0, a),
+    }
+}
+
+#[cfg(test)]
+mod compat_scene_tests {
+    use super::*;
+    use eden_formats::script::NamedLayerCommand;
+
+    #[test]
+    fn transition_duration_follows_frame_count_semantics() {
+        assert_eq!(transition_duration_ticks(0), 1);
+        assert_eq!(transition_duration_ticks(5), 5);
+        assert_eq!(transition_duration_ticks(30), 30);
+        assert_eq!(transition_duration_ticks(60), 60);
+        assert_eq!(transition_duration_ticks(900), 180);
+        assert!(transition_duration_ticks(5) < transition_duration_ticks(30));
+        assert!(transition_duration_ticks(30) < transition_duration_ticks(60));
+    }
+
+    #[test]
+    fn named_layer_and_char_extensions_animate_offset_alpha_and_visibility() {
+        let mut scene = Scene::default();
+        scene.named_layer(&NamedLayerCommand::Define {
+            name: "flash".into(),
+            z: 100,
+            position: [10, 20],
+            keep_x: false,
+        });
+        scene.named_layer(&NamedLayerCommand::Load {
+            name: "flash".into(),
+            file: "WHITE.png".into(),
+            position: None,
+        });
+        scene.named_layer(&NamedLayerCommand::Update);
+        assert_eq!(scene.visible_stands().len(), 1);
+        assert_eq!(scene.visible_stands()[0].alpha, 255);
+
+        scene.char_blendrate("@flash", 200);
+        assert_eq!(scene.visible_stands()[0].alpha, 200);
+
+        scene.char_visible("@flash", false);
+        assert!(!scene.visible_stands()[0].visible);
+        scene.char_visible("@flash", true);
+
+        scene.named_layer(&NamedLayerCommand::MoveOfs {
+            name: "flash".into(),
+            dx: 20,
+            dy: 0,
+            duration: 4,
+            target_alpha: Some(0),
+        });
+        for _ in 0..4 {
+            scene.tick();
+        }
+        let st = &scene.visible_stands()[0];
+        assert_eq!(st.x, 30);
+        assert_eq!(st.alpha, 0);
+
+        scene.char_load_ex(-2000, "WHITE.png", Some([640, 0]));
+        scene.char_blendrate("-2000", 0);
+        scene.char_order2(-2000, 1000000);
+        scene.char_available(2000);
+        scene.char_moveofs(2000, 0, 0, 2, Some(255));
+        scene.tick();
+        scene.tick();
+        let active = scene.active_chars.get(&2000).unwrap();
+        assert_eq!(active.z, 1000000);
+        assert_eq!(active.alpha, 255);
     }
 }
 

@@ -509,6 +509,70 @@ impl Vfs {
     pub fn read_entry_debug(&self, group: &'static str, name: &str) -> Option<Vec<u8>> {
         self.read_resource(group, name)
     }
+    pub fn movie_subtitle(&self, movie_name: &str) -> Option<Vec<u8>> {
+        const MAX_SUBTITLE_BYTES: u64 = 4 * 1024 * 1024;
+        let safe_name = Path::new(movie_name)
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or(movie_name);
+        let stem = Path::new(safe_name)
+            .file_stem()
+            .and_then(|value| value.to_str())?;
+        let read_bounded = |path: &Path| -> Option<Vec<u8>> {
+            let meta = fs::metadata(path).ok()?;
+            if !meta.is_file() || meta.len() > MAX_SUBTITLE_BYTES {
+                return None;
+            }
+            fs::read(path).ok()
+        };
+        let ass_name = format!("{stem}.ass");
+        if self.chinese {
+            let zh_name = format!("{stem}.zh-CN.ass");
+            if let Some(bytes) = self.read_override("mov", &zh_name).or_else(|| self.read_override("mov", &ass_name)) {
+                return Some(bytes);
+            }
+            for candidate in [
+                self.root.join("movie").join(&zh_name),
+                self.root.join(&zh_name),
+                self.root.join("movie").join(&ass_name),
+                self.root.join(&ass_name),
+            ] {
+                if let Some(bytes) = read_bounded(&candidate) {
+                    return Some(bytes);
+                }
+            }
+            if let Some(mount) = self.localization.as_ref().filter(|m| m.contains(&ass_name)) {
+                match mount.read(&ass_name) {
+                    Ok(Some(bytes)) if (bytes.len() as u64) <= MAX_SUBTITLE_BYTES => return Some(bytes),
+                    Ok(_) => {}
+                    Err(error) => log::warn!("读取 MYS 字幕 {ass_name} 失败（跳过字幕）：{error}"),
+                }
+            }
+            for group in ["sys", "scr"] {
+                if let Some(arc) = self.translations.get(group) {
+                    if let Some(entry) = arc.find(&ass_name) {
+                        if let Ok(bytes) = arc.read(&entry.name) {
+                            return Some(bytes);
+                        }
+                    }
+                }
+            }
+        } else {
+            let ja_name = format!("{stem}.ja.ass");
+            if let Some(bytes) = self.read_override("mov", &ja_name) {
+                return Some(bytes);
+            }
+            for candidate in [
+                self.root.join("movie").join(&ja_name),
+                self.root.join(&ja_name),
+            ] {
+                if let Some(bytes) = read_bounded(&candidate) {
+                    return Some(bytes);
+                }
+            }
+        }
+        None
+    }
     pub(crate) fn movie_source(&self, name: &str) -> MovieSource {
         let safe_name = Path::new(name)
             .file_name()
@@ -696,13 +760,18 @@ impl Vfs {
                 if group == "bg" {
                     if let Some(patch) = self.background_patch.as_ref().filter(|p| p.contains(resource_key)) {
                         match patch.read(resource_key).and_then(|bytes| crate::localization::bitmap(&bytes, None)) {
-                            Ok(image) => img = Some(Rc::new(image)),
+                            Ok(image) => {
+                                img = Some(Rc::new(image));
+                                break;
+                            }
                             Err(error) => {
-                                self.localization_failure(resource_key, error);
-                                return None;
+                                if crate::host::strict_mode_from_env() {
+                                    self.localization_failure(resource_key, error);
+                                    return None;
+                                }
+                                log::warn!("汉化背景补丁解码失败 {resource_key}（回退原版）：{error}");
                             }
                         }
-                        break;
                     }
                 }
                 if let Some(bytes) = self.read_entry(group, resource_key) {
@@ -716,7 +785,17 @@ impl Vfs {
                         })();
                         match localized {
                             Ok(image) => img = Some(Rc::new(image)),
-                            Err(error) => { self.localization_failure(resource_key, error); return None; }
+                            Err(error) => {
+                                if crate::host::strict_mode_from_env() {
+                                    self.localization_failure(resource_key, error);
+                                    return None;
+                                }
+                                log::warn!("汉化 MYS 图像解码失败 {resource_key}（回退原版）：{error}");
+                                img = decode_png(&bytes)
+                                    .map_err(|e| log::warn!("原版 PNG 解码失败 {resource_key}: {e}"))
+                                    .ok()
+                                    .map(Rc::new);
+                            }
                         }
                     } else {
                         img = decode_png(&bytes)

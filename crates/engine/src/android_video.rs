@@ -39,6 +39,7 @@ struct Api {
     stop: unsafe extern "C" fn(P),
     pause: unsafe extern "C" fn(P, i32),
     state: unsafe extern "C" fn(P) -> i32,
+    get_time: Option<unsafe extern "C" fn(P) -> i64>,
     video: unsafe extern "C" fn(P, Lock, Option<Unlock>, Option<Display>, P),
     format: unsafe extern "C" fn(P, Format, Option<Close>),
     audio: unsafe extern "C" fn(
@@ -68,6 +69,7 @@ impl Api {
             stop: get(lib, b"libvlc_media_player_stop\0")?,
             pause: get(lib, b"libvlc_media_player_set_pause\0")?,
             state: get(lib, b"libvlc_media_player_get_state\0")?,
+            get_time: get(lib, b"libvlc_media_player_get_time\0").ok(),
             video: get(lib, b"libvlc_video_set_callbacks\0")?,
             format: get(lib, b"libvlc_video_set_format_callbacks\0")?,
             audio: get(lib, b"libvlc_audio_set_callbacks\0")?,
@@ -388,6 +390,16 @@ impl VideoBackend for AndroidVideoBackend {
     }
     fn current_frame(&self) -> Option<MovieFrame> {
         self.session.as_ref()?.ctx.current.lock().ok()?.clone()
+    }
+    fn position(&self) -> Option<std::time::Duration> {
+        let s = self.session.as_ref()?;
+        if let Some(get_time) = s.api.get_time {
+            let ms = unsafe { get_time(s.player) };
+            if ms >= 0 {
+                return Some(std::time::Duration::from_millis(ms as u64));
+            }
+        }
+        Some(s.ctx.audio.position())
     }
     fn cleanup(&mut self, audio: &mut dyn AudioBackend) {
         self.session = None;

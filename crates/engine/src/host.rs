@@ -12,6 +12,11 @@ use eden_formats::script::{
 use eden_vm::Host;
 use std::cell::RefCell;
 use std::rc::Rc;
+pub fn strict_mode_from_env() -> bool {
+    std::env::var("MINORI_STRICT")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
 pub struct EngineHost {
     pub resources: Rc<dyn ResourceStore>,
     pub scene: Rc<RefCell<Scene>>,
@@ -20,6 +25,7 @@ pub struct EngineHost {
     pub settings: Rc<RefCell<Settings>>,
     pub read_history: Rc<RefCell<ReadHistory>>,
     pub storage: Rc<dyn StorageBackend>,
+    pub strict_mode: bool,
 }
 impl EngineHost {
     pub fn new<R: ResourceStore + 'static>(
@@ -57,6 +63,7 @@ impl EngineHost {
             settings,
             read_history,
             storage,
+            strict_mode: strict_mode_from_env(),
         }
     }
     fn persist_read_history(&self) {
@@ -181,11 +188,23 @@ impl Host for EngineHost {
         let mut scene = self.scene.borrow_mut();
         match c {
             CharCmd::Named { command, .. } => scene.named_layer(command),
-            CharCmd::Load { id, file } => scene.char_load(*id, file),
+            CharCmd::Load { id, file, position } => scene.char_load_ex(*id, file, *position),
             CharCmd::Pos { id, x, y } => scene.char_pos(*id, *x, *y),
             CharCmd::Keep { id } => scene.char_keep(*id),
+            CharCmd::Order2 { id, z } => scene.char_order2(*id, *z),
+            CharCmd::Available { id } => scene.char_available(*id),
+            CharCmd::BlendRate { target, rate } => scene.char_blendrate(target, *rate),
+            CharCmd::Visible { target, visible } => scene.char_visible(target, *visible),
+            CharCmd::MoveOfs { id, dx, dy, duration, target_alpha } => {
+                scene.char_moveofs(*id, *dx, *dy, *duration, *target_alpha)
+            }
+            CharCmd::Movie { target, file } => {
+                // Layer-embedded videos are paired with a still PNG loaded via `@load`;
+                // keep the static layer image rendered instead of stalling playback.
+                log::info!("图层内嵌视频降级为静态图层显示：target={target} file={file}");
+            }
             CharCmd::Other { subcmd, .. } => {
-                log::debug!("忽略未使用的 .char 子命令: {subcmd}");
+                log::warn!("跳过未实现的 .char 子命令: {subcmd}");
             }
         }
     }
@@ -234,6 +253,10 @@ impl Host for EngineHost {
                 let count = e.ints.first().map(arg_i).unwrap_or(45);
                 let life = e.ints.get(1).map(arg_i).unwrap_or(6000);
                 self.scene.borrow_mut().start_firefly_prefix(&prefix, count, life);
+            }
+            "WScroll2" => {
+                self.scene.borrow_mut().wscroll2_active = true;
+                log::debug!("effect(WScroll2) 已登记背景滚屏状态（静帧兼容模式）");
             }
             "fadeout" => self.scene.borrow_mut().fadeout_effect(),
             "end" | "*" => self.scene.borrow_mut().end_effect(),
@@ -312,7 +335,7 @@ impl Host for EngineHost {
     }
     fn panel(&mut self, p: &Panel) -> bool {
         let Some(mode) = p.args.first() else {
-            return false;
+            return self.scene.borrow_mut().set_panel_with_override(0, -1, None);
         };
         let speed = p.args.get(1).map_or(-1, |a| a.script_int(-1));
         let override_img = p
@@ -353,9 +376,13 @@ impl Host for EngineHost {
         script
     }
     fn unknown(&mut self, raw: &Raw) {
-        let message = format!("Minori 未实现脚本指令：{}。已暂停推进，请提供日志以补充该指令支持。", raw.tag);
-        log::error!("{message}");
-        self.scene.borrow_mut().runtime_error.get_or_insert(message);
+        if self.strict_mode {
+            let message = format!("Minori 未实现脚本指令：{}。严格模式已暂停推进，请提供日志以补充该指令支持。", raw.tag);
+            log::error!("{message}");
+            self.scene.borrow_mut().runtime_error.get_or_insert(message);
+        } else {
+            log::warn!("Minori 跳过未实现脚本指令（优雅降级）：{}", raw.tag);
+        }
     }
 }
 fn arg_i(a: &Arg) -> i64 {
@@ -382,12 +409,24 @@ mod unsupported_script_tests {
             Rc::new(RefCell::new(Settings::default())))
     }
     #[test]
-    fn an_unknown_game_instruction_reports_a_fault_without_panicking() {
+    fn an_unknown_game_instruction_degrades_gracefully_by_default_and_halts_in_strict_mode() {
         let scene = Rc::new(RefCell::new(Scene::default()));
-        let mut vm = eden_vm::Vm::new(host(scene.clone()), "synthetic.sc",
-            eden_formats::ScriptIr::parse(".future_command 1\n.end"));
+        let mut h = host(scene.clone());
+        h.strict_mode = false;
+        let mut vm = eden_vm::Vm::new(h, "synthetic.sc",
+            eden_formats::ScriptIr::parse(".future_command 1\n.set ok = 1\n.end"));
         vm.step();
-        assert!(scene.borrow().runtime_error.as_deref().unwrap().contains("future_command"));
+        assert!(scene.borrow().runtime_error.is_none());
+        vm.step();
+        assert_eq!(vm.locals().get("ok").map(String::as_str), Some("1"));
+
+        let strict_scene = Rc::new(RefCell::new(Scene::default()));
+        let mut sh = host(strict_scene.clone());
+        sh.strict_mode = true;
+        let mut svm = eden_vm::Vm::new(sh, "synthetic.sc",
+            eden_formats::ScriptIr::parse(".future_command 1\n.end"));
+        svm.step();
+        assert!(strict_scene.borrow().runtime_error.as_deref().unwrap().contains("future_command"));
     }
     #[test]
     fn missing_chain_target_is_a_visible_fault() {
