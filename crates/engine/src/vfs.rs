@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Image {
     pub w: u32,
     pub h: u32,
@@ -639,6 +639,28 @@ impl Vfs {
             });
         if let Some(hit) = self.images.borrow_mut().get(&key) {
             return Some(hit);
+        }
+        if let Some((filter, source)) = canonical.as_deref().and_then(|key| {
+            key.strip_prefix("[mono]").map(|name| (false, name))
+                .or_else(|| key.strip_prefix("[sepia]").map(|name| (true, name)))
+        }) {
+            if let Some(mut image) = self.image(source).map(|image| (*image).clone()) {
+                for pixel in image.rgba.chunks_exact_mut(4) {
+                    let [r, g, b] = std::array::from_fn(|i| u32::from(pixel[i]));
+                    if filter {
+                        pixel[0] = ((393 * r + 769 * g + 189 * b) / 1000).min(255) as u8;
+                        pixel[1] = ((349 * r + 686 * g + 168 * b) / 1000).min(255) as u8;
+                        pixel[2] = ((272 * r + 534 * g + 131 * b) / 1000).min(255) as u8;
+                    } else {
+                        let gray = ((299 * r + 587 * g + 114 * b) / 1000) as u8;
+                        pixel[..3].fill(gray);
+                    }
+                }
+                let image = Rc::new(image);
+                let cost = image_cost(&key, &image);
+                self.images.borrow_mut().insert(key, Rc::clone(&image), cost);
+                return Some(image);
+            }
         }
         let mut img: Option<Rc<Image>> = None;
         if let Some(resource_key) = canonical.as_deref() {

@@ -369,7 +369,17 @@ pub struct Stage {
     pub native: Option<crate::native_stage::NativeStage>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum NamedLayerCommand {
+    Define { name: String, z: i64, position: [i32; 2] },
+    Load { name: String, file: String, position: Option<[i32; 2]> },
+    Finish { name: String },
+    FinishAll,
+    Update,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CharCmd {
+    Named { command: NamedLayerCommand, source: String },
     Load { id: i64, file: String },
     Pos { id: i64, x: i64, y: i64 },
     Keep { id: i64 },
@@ -798,6 +808,7 @@ impl NodeKind {
                 }
             }
             NodeKind::Char(c) => match c {
+                CharCmd::Named { source, .. } => source.clone(),
                 CharCmd::Load { id, file } => join(".char", &["load".into(), id.to_string(), file.clone()]),
                 CharCmd::Pos { id, x, y } => join(".char", &["pos".into(), id.to_string(), x.to_string(), y.to_string()]),
                 CharCmd::Keep { id } => join(".char", &["keep".into(), id.to_string()]),
@@ -920,6 +931,14 @@ fn parse_line(line: &str) -> NodeKind {
             kind: NoOpKind::Comment(rest.to_string()),
         });
     }
+    if let Some(args) = line.strip_prefix("@stage ") {
+        if let Some(stage) = parse_command("stage", args) {
+            return stage;
+        }
+    }
+    if let Some(command) = parse_named_layer(line) {
+        return NodeKind::Char(CharCmd::Named { command, source: line.to_owned() });
+    }
     if let Some(rest) = line.strip_prefix('.') {
         let (tag, args_str) = match rest.find(' ') {
             Some(i) => (&rest[..i], &rest[i + 1..]),
@@ -936,11 +955,34 @@ fn parse_line(line: &str) -> NodeKind {
         }
     } else {
         NodeKind::Raw(Raw {
-            tag: String::new(),
+            tag: line.split_whitespace().next().unwrap_or("").to_string(),
             text: line.to_string(),
         })
     }
 }
+fn parse_named_layer(line: &str) -> Option<NamedLayerCommand> {
+    let (tag, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+    let position = |x: &str, y: &str| Some([x.parse().ok()?, y.parse().ok()?]);
+    // Named layers are declared before composition and take effect at a stage
+    // or update boundary. A star unloads the image while retaining its slot.
+    let args: Vec<_> = args.split_ascii_whitespace().collect();
+    match (tag, args.as_slice()) {
+        ("@define", [name, z, x, y]) => Some(NamedLayerCommand::Define {
+            name: (*name).to_owned(), z: z.parse().ok()?, position: position(x, y)?,
+        }),
+        ("@load", [name, file, x, y]) => Some(NamedLayerCommand::Load {
+            name: (*name).to_owned(), file: (*file).to_owned(), position: Some(position(x, y)?),
+        }),
+        ("@load" | ".load", [name, file]) => Some(NamedLayerCommand::Load {
+            name: (*name).to_owned(), file: (*file).to_owned(), position: None,
+        }),
+        ("@finish", [name]) => Some(NamedLayerCommand::Finish { name: (*name).to_owned() }),
+        ("@finish_all", []) => Some(NamedLayerCommand::FinishAll),
+        ("@update", []) => Some(NamedLayerCommand::Update),
+        _ => None,
+    }
+}
+
 fn parse_command(tag: &str, args_str: &str) -> Option<NodeKind> {
     if tag == "message" {
         return parse_message(args_str).map(NodeKind::Message);
@@ -1004,7 +1046,7 @@ fn parse_command(tag: &str, args_str: &str) -> Option<NodeKind> {
                 .then(|| { NodeKind::Chain(Chain { script: word(&args[0]) }) })
         }
         "end" => (args.is_empty()).then_some(NodeKind::End),
-        "stage" => {
+        "stage" | "@stage" => {
             let tokens: Vec<String> = args.iter().map(|a| a.to_string()).collect();
             if let Ok(native) = crate::native_stage::parse(&tokens) {
                 let (file, x, y) = match &native.background {

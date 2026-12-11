@@ -4,7 +4,7 @@ pub struct BgSlot {
     pub win_x: i64,
     pub win_y: i64,
 }
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SceneStand {
     pub resource: String,
     pub x: i32,
@@ -17,6 +17,24 @@ pub struct PendingChar {
     pub x: i32,
     pub y_off: i32,
 }
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct NamedLayers {
+    pending: std::collections::BTreeMap<String, SceneStand>,
+    visible: Vec<SceneStand>,
+}
+
+impl NamedLayers {
+    pub(crate) const SAVE_KEY: &'static str = "host_NamedLayers";
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pending.is_empty() && self.visible.is_empty()
+    }
+
+    fn commit(&mut self) {
+        self.visible = self.pending.values().filter(|layer| !layer.resource.is_empty()).cloned().collect();
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StageLayers {
     pub bg: Option<BgSlot>,
@@ -574,6 +592,7 @@ pub struct Scene {
     pub bg: Option<BgSlot>,
     pub prev_bg: Option<BgSlot>,
     pub stands: Vec<SceneStand>,
+    pub(crate) named_layers: NamedLayers,
     pub fg_layers: Vec<String>,
     pub fg_prefix: Option<String>,
     pub fg_x: i64,
@@ -603,6 +622,7 @@ impl Default for Scene {
             bg: None,
             prev_bg: None,
             stands: Vec::new(),
+            named_layers: NamedLayers::default(),
             fg_layers: Vec::new(),
             fg_prefix: None,
             fg_x: 0,
@@ -726,7 +746,7 @@ impl Scene {
         self.cg_anim = None;
         let old_stage = StageLayers {
             bg: self.bg.clone(),
-            stands: self.stands.clone(),
+            stands: self.visible_stands(),
             fg_layers: self.fg_layers.clone(),
             fg_prefix: self.fg_prefix.clone(),
             fg_x: self.fg_x,
@@ -752,8 +772,9 @@ impl Scene {
         }
         stands.sort_by_key(|s| s.z);
         self.active_chars = new_active;
+        self.named_layers.commit();
         let changed = old_stage.bg != new_bg
-            || old_stage.stands != stands
+            || old_stage.stands != Self::combined_stands(&stands, &self.named_layers.visible)
             || old_stage.fg_layers != fg_layers
             || old_stage.fg_prefix != fg_prefix;
         if self.tr.frames > 0 && old_has_content && changed {
@@ -775,6 +796,41 @@ impl Scene {
         self.fg_x = 0;
         self.fg_y = 0;
     }
+    fn combined_stands(base: &[SceneStand], named: &[SceneStand]) -> Vec<SceneStand> {
+        let mut stands: Vec<_> = base.iter().chain(named).cloned().collect();
+        stands.sort_by_key(|stand| stand.z);
+        stands
+    }
+
+    pub(crate) fn visible_stands(&self) -> Vec<SceneStand> {
+        Self::combined_stands(&self.stands, &self.named_layers.visible)
+    }
+
+    pub(crate) fn named_layer(&mut self, command: &eden_formats::script::NamedLayerCommand) {
+        use eden_formats::script::NamedLayerCommand::*;
+        match command {
+            Define { name, z, position: [x, y] } => {
+                self.named_layers.pending.insert(name.clone(), SceneStand {
+                    resource: String::new(), x: *x, y_off: y.saturating_neg(), z: *z,
+                });
+            }
+            Load { name, file, position } => {
+                let Some(layer) = self.named_layers.pending.get_mut(name) else {
+                    log::warn!("命名图层未定义：{name}");
+                    return;
+                };
+                layer.resource = if file == "*" { String::new() } else { file.clone() };
+                if let Some([x, y]) = position {
+                    layer.x = *x;
+                    layer.y_off = y.saturating_neg();
+                }
+            }
+            Finish { name } => { self.named_layers.pending.remove(name); }
+            FinishAll => self.named_layers.pending.clear(),
+            Update => self.named_layers.commit(),
+        }
+    }
+
     pub fn char_load(&mut self, id: i64, file: &str) {
         let key = id.abs();
         let entry = self.pending_chars.entry(key).or_default();
@@ -1145,6 +1201,12 @@ impl Scene {
             g("tr_Param").parse().unwrap_or(0),
         );
         s.panel_mode = g("panel_Mode").parse().unwrap_or(0);
+        if let Some(value) = system.get(NamedLayers::SAVE_KEY) {
+            match ron::from_str(value) {
+                Ok(layers) => s.named_layers = layers,
+                Err(error) => log::warn!("无法恢复存档命名图层：{error}"),
+            }
+        }
         s
     }
     pub fn transition_alpha(&self) -> f32 {

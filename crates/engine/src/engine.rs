@@ -873,7 +873,7 @@ impl Engine {
                 let scene = self.scene.borrow();
                 names.extend(scene.bg.iter().map(|bg| bg.name.clone()));
                 names.extend(scene.prev_bg.iter().map(|bg| bg.name.clone()));
-                names.extend(scene.stands.iter().map(|s| s.resource.clone()));
+                names.extend(scene.visible_stands().into_iter().map(|s| s.resource));
                 names.extend(scene.fg_layers.iter().cloned());
                 names.extend(scene.fg_prefix.iter().cloned());
                 if let Some(mask) = scene
@@ -2512,12 +2512,19 @@ impl Engine {
         let Some(vm) = &self.vm else {
             anyhow::bail!("VM 未运行");
         };
+        let mut body = vm.save_data();
+        let scene = self.scene.borrow();
+        body.variables.retain(|(key, _)| key != crate::scene::NamedLayers::SAVE_KEY);
+        if !scene.named_layers.is_empty() {
+            body.variables.push((crate::scene::NamedLayers::SAVE_KEY.into(), ron::to_string(&scene.named_layers)?));
+        }
+        drop(scene);
         let file = eden_formats::SaveFile {
             header: eden_formats::SaveHeader {
                 comment: comment.into(),
                 route: [0; 4],
             },
-            body: vm.save_data(),
+            body,
         };
         let bytes = if self
             .native_vfs
@@ -2791,7 +2798,7 @@ impl Engine {
         let alpha = scene.transition_alpha();
         let cur_stage = crate::scene::StageLayers {
             bg: scene.bg.clone(),
-            stands: scene.stands.clone(),
+            stands: scene.visible_stands(),
             fg_layers: scene.fg_layers.clone(),
             fg_prefix: scene.fg_prefix.clone(),
             fg_x: scene.fg_x,
@@ -3173,7 +3180,7 @@ impl Engine {
                 };
                 self.renderer.prefetch(self.resources.as_ref(), &names);
                 let fallback = menu_asset_missing(&*self.resources, &base_name);
-                let base_name = if fallback { "topmenu/topmenu.png".into() } else { base_name };
+                let base_name = if fallback { "~host-panel".into() } else { base_name };
                 sprites
                     .push(SpriteDraw {
                         image: base_name,

@@ -180,6 +180,7 @@ impl Host for EngineHost {
     fn char_cmd(&mut self, c: &CharCmd) {
         let mut scene = self.scene.borrow_mut();
         match c {
+            CharCmd::Named { command, .. } => scene.named_layer(command),
             CharCmd::Load { id, file } => scene.char_load(*id, file),
             CharCmd::Pos { id, x, y } => scene.char_pos(*id, *x, *y),
             CharCmd::Keep { id } => scene.char_keep(*id),
