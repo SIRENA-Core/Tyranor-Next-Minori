@@ -1211,9 +1211,10 @@ impl Engine {
                     log::info!("CG 鉴赏：发现 {} 张 CG", entries.len());
                     let unlock_all = self.has_progress();
                     let hd = self.is_hd_ui();
-                    self.phase = Phase::CgGallery(Box::new(CgGallery::open_dynamic(
-                        entries, unlock_all, hd,
-                    )));
+                    let mut gallery = CgGallery::open_dynamic(entries, unlock_all, hd);
+                    gallery.host_layout =
+                        !hd && menu_asset_missing(&*self.resources, &format!("cgmode{}.png", gallery.mode));
+                    self.phase = Phase::CgGallery(Box::new(gallery));
                 }
             }
             "Music" => {

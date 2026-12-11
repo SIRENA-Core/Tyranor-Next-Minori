@@ -7,6 +7,8 @@ pub const GRID_XS: [f32; 5] = [96.0, 272.0, 448.0, 624.0, 800.0];
 pub const GRID_YS: [f32; 5] = [32.0, 144.0, 256.0, 368.0, 480.0];
 pub const GRID_XS_HD: [f32; 5] = [64.0, 214.0, 364.0, 514.0, 664.0];
 pub const GRID_YS_HD: [f32; 3] = [110.0, 260.0, 410.0];
+/// 宿主自绘（没有 `cgmode*.png` 底图）的非 HD 版面：顶上留给标题，底下留给翻页按钮。
+pub const GRID_YS_HOST: [f32; 5] = [88.0, 182.0, 276.0, 370.0, 464.0];
 pub const CELL_W: f32 = 140.0;
 pub const CELL_H: f32 = 90.0;
 pub const THUMB_W: f32 = 128.0;
@@ -171,6 +173,8 @@ pub struct CgGallery {
     pub dynamic_entries: Option<Vec<DynamicCg>>,
     pub unlock_all: bool,
     pub hd: bool,
+    /// 宿主自绘的非 HD 版面，格子下移给标题让位；有底图时按原作美术坐标。
+    pub host_layout: bool,
     pub viewer: Option<CgViewer>,
     pub fade: u8,
     closing: bool,
@@ -191,6 +195,7 @@ impl CgGallery {
             dynamic_entries: None,
             unlock_all: false,
             hd: false,
+            host_layout: false,
             viewer: None,
             fade: 0,
             closing: false,
@@ -208,6 +213,7 @@ impl CgGallery {
             dynamic_entries: Some(entries),
             unlock_all,
             hd,
+            host_layout: false,
             viewer: None,
             fade: 0,
             closing: false,
@@ -222,6 +228,8 @@ impl CgGallery {
     pub fn cell_xy(&self, cell: usize) -> (f32, f32) {
         if self.hd {
             (GRID_XS_HD[cell % 5], GRID_YS_HD[cell / 5])
+        } else if self.host_layout {
+            (GRID_XS[cell % 5], GRID_YS_HOST[cell / 5])
         } else {
             (GRID_XS[cell % 5], GRID_YS[cell / 5])
         }
@@ -403,6 +411,20 @@ mod dynamic_cg_tests {
     use super::*;
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+    #[test]
+    fn host_layout_keeps_grid_clear_of_title_and_buttons() {
+        let mut g = CgGallery::open_dynamic(Vec::new(), false, false);
+        // 原作美术坐标不变。
+        assert_eq!(g.cell_xy(0), (GRID_XS[0], GRID_YS[0]));
+        g.host_layout = true;
+        // 标题占 y 24..76，翻页按钮从 y 570 起。
+        assert!(g.cell_xy(0).1 >= 80.0);
+        assert!(g.cell_xy(24).1 + CELL_H <= BTN_BACK[1]);
+        assert_eq!(g.cell_xy(6).0, GRID_XS[1]);
+        // HD 版面不受影响。
+        g.hd = true;
+        assert_eq!(g.cell_xy(0), (GRID_XS_HD[0], GRID_YS_HD[0]));
     }
     #[test]
     fn discovers_thumbnails_under_known_layouts_and_requires_the_original() {
