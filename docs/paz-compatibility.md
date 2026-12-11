@@ -4,7 +4,7 @@
 
 ## 来源
 
-密钥和资源口令表来自 [GARbro Formats.dat](https://github.com/morkt/GARbro/blob/8ad1c652c6f73e18c611bf6e8a7d09d881876375/ArcFormats/Resources/Formats.dat)（数据库版本 148），BugBug 序章的方案另按原版程序核对。全部收录在 `crates/formats/src/paz_schemes.rs`。算法参考 [Musica/ArcPAZ.cs](https://github.com/morkt/GARbro/blob/master/ArcFormats/Musica/ArcPAZ.cs)。本仓库不包含游戏脚本、图片、声音或存档。
+密钥和资源口令表来自 [GARbro Formats.dat](https://github.com/morkt/GARbro/blob/8ad1c652c6f73e18c611bf6e8a7d09d881876375/ArcFormats/Resources/Formats.dat)（数据库版本 148），《永不落幕的前奏诗 序曲》的方案另按原版程序核对。全部收录在 `crates/formats/src/paz_schemes.rs`。算法参考 [Musica/ArcPAZ.cs](https://github.com/morkt/GARbro/blob/master/ArcFormats/Musica/ArcPAZ.cs)。本仓库不包含游戏脚本、图片、声音或存档。
 
 ## 档案版本
 
