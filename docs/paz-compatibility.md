@@ -4,7 +4,7 @@
 
 ## 来源
 
-密钥和资源口令表来自 [GARbro Formats.dat](https://github.com/morkt/GARbro/blob/8ad1c652c6f73e18c611bf6e8a7d09d881876375/ArcFormats/Resources/Formats.dat)（数据库版本 148），《永不落幕的前奏诗 序曲》的方案另按原版程序核对。全部收录在 `crates/formats/src/paz_schemes.rs`。算法参考 [Musica/ArcPAZ.cs](https://github.com/morkt/GARbro/blob/master/ArcFormats/Musica/ArcPAZ.cs)。本仓库不包含游戏脚本、图片、声音或存档。
+密钥和资源口令表来自 [GARbro Formats.dat](https://github.com/morkt/GARbro/blob/8ad1c652c6f73e18c611bf6e8a7d09d881876375/ArcFormats/Resources/Formats.dat)（数据库版本 148），《永不落幕的前奏诗 序曲》的方案另按原版程序核对。全部收录在 `crates/formats/src/paz_schemes.rs`。`ef - the first tale` 不在该库中，其密钥和口令是从游戏自带可执行文件的密钥表读出的（索引密钥与数据密钥各 10 行，按字节取负存放）。算法参考 [Musica/ArcPAZ.cs](https://github.com/morkt/GARbro/blob/master/ArcFormats/Musica/ArcPAZ.cs)。本仓库不包含游戏脚本、图片、声音或存档。
 
 ## 档案版本
 
@@ -24,6 +24,7 @@
 | --- | --- |
 | `*_cn.paz` / `cn*.paz` | 按条目覆盖原档，缺的回退原版；`bg` 可以是 FUYINPAK 背景包 |
 | `name.acr` | 姓名表，随汉化 PAZ 一起加载 |
+| 原生中文版 + `*_cn` 子目录 | 根目录脚本本身是 GBK 文本（抽样 GB2312 双字节占绝大多数）时按中文版处理；名字以 `_cn` 结尾、内含同名 PAZ 的一级子目录（如 `r18_cn`）作附加内容覆盖层，同名条目优先。脚本里的 `[e]` / `[j]` 行前缀取 `[e]` 一侧 |
 | `.mys`（MoleBox / STELPACK） | 根目录唯一一个；从同目录或一级子目录的 PE 容器、ZIP 里静态读出目录密钥，不执行任何 Windows 程序 |
 
 ## 收录的方案
@@ -38,6 +39,7 @@
 | Soreyori no Prologue [BugBug] | 2 | 已验证 |
 | Haru no Ashioto | 0 | 只收录，未实测 |
 | Sakura no Sakukoro | 0 | 只收录，未实测 |
+| ef - the first tale | 1 | 只收录，未实测；密钥与口令来自游戏自带 exe 的密钥表，不在 GARbro 库里 |
 | ef - the latter tale | 1 | 只收录，未实测 |
 | eden\* PLUS+MOSAIC | 1 | 只收录，未实测 |
 | Mashiro Iro Symphony | 1 | 只收录，未实测 |

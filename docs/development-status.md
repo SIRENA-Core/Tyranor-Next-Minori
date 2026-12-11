@@ -19,6 +19,10 @@ CI 在 Windows 上跑 Java 契约测试和 `cargo test`，并编译 WASM 与 And
 
 正式 APK 在 MuMu Android 15 / `x86_64` 上通过了 TYN 1.77 Debug 冒烟检查。TYN 扫描并识别四个样本目录，启动《夏空的英仙座》进入汉化开场，并在关闭单游戏屏上快捷栏后重启游戏并应用该设置。
 
+## 开发中（`dev/ef-compat`，未发布）
+
+ef - the first tale / the latter tale 的摸底：Tab 分隔指令、first tale 的封包方案、原生简体中文版与 `*_cn` 附加目录已在代码里接上，静态覆盖统计见 PR 说明；**还没有在模拟器和 TYN 里验证**，不算已验证样本。latter tale 的 `*1_cn.paz` / `*2_cn.paz` 汉化封包是另一种加密，当前解不开。
+
 ## 未验证与限制
 
 - `arm64-v8a` 真机。

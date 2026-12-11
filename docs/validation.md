@@ -10,6 +10,18 @@
 - 游戏目录只读；存档、解锁数据和设置写在宿主 `filesDir/games/<GAME_KEY>/userdata/`。
 - 日志和截图保存在仓库外，不提交游戏数据。
 
+## 新作品验收门槛
+
+新作品要进 README「已验证样本」和下面的功能表，必须先过这一关：
+
+1. 用当前 TYN `origin/main` 构建的 Debug 包，在 MuMu 里扫描游戏所在目录，确认该作品被识别为 Minori。目录里的体验版、汉化目录（如 `*_cn` 子目录）和多余文件，不能造成误识别或漏识别。
+2. 从 TYN 启动，确认能进游戏；有汉化的，默认进的是汉化版。
+3. 截图放在仓库外，记录里写明 TYN 版本、设备和语言。
+
+识别失败时写清是 `EngineScanner` 还是 `MinoriPazProbe` 的哪条规则没过（核心封包组合、头部校验、伴生包前缀一致等）。TYN 侧不在本仓库修。只通过 `am start` 直接启动跑通的，只能写成「宿主可运行，TYN 识别待验证」，不进样本表。
+
+已在 TYN 里扫描并启动过的作品见 [开发状态](development-status.md)；其余作品当前都是「TYN 识别待验证」。
+
 ## 自动检查（versionCode 3）
 
 - `cargo test --workspace --exclude eden-web`：107 项通过。
