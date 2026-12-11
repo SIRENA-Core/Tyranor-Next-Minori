@@ -28,6 +28,16 @@ impl ResourceKind {
 pub fn key_string(name: &str, size: u32, kind: ResourceKind) -> String {
     format!("{} {:08X} {}", name.to_ascii_lowercase(), size, kind.rc4_string())
 }
+/// Build resource RC4 key bytes using CP932 encoding for the filename (matching
+/// original Windows Minori engines for full-width/Japanese entry names), falling
+/// back to UTF-8 only when the name is not representable in CP932.
+pub fn key_bytes(name: &str, size: u32, password: &str) -> Vec<u8> {
+    let lower = name.to_ascii_lowercase();
+    let mut out = crate::encoding::string_to_cp932_strict(&lower)
+        .unwrap_or_else(|| lower.into_bytes());
+    out.extend_from_slice(format!(" {size:08X} {password}").as_bytes());
+    out
+}
 pub fn rc4_xor(key: &[u8], data: &mut [u8]) { rc4_xor_skip(key, 0, data); }
 pub fn rc4_xor_skip(key: &[u8], skip: usize, data: &mut [u8]) {
     let mut s: [u8; 256] = core::array::from_fn(|i| i as u8);
@@ -48,7 +58,21 @@ pub fn rc4_xor_skip(key: &[u8], skip: usize, data: &mut [u8]) {
     }
 }
 pub fn decode(name: &str, size: u32, kind: ResourceKind, data: &mut [u8]) {
-    let ks = key_string(name, size, kind);
-    rc4_xor(ks.as_bytes(), data);
+    let key = key_bytes(name, size, kind.rc4_string());
+    rc4_xor(&key, data);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_bytes_uses_cp932_for_fullwidth_filenames() {
+        let kb = key_bytes("BG_0030ｍ52.PNG", 0x100, "p37j344s");
+        let mut expected = b"bg_0030".to_vec();
+        expected.extend_from_slice(&[0x82, 0x8d]); // CP932 full-width 'ｍ'
+        expected.extend_from_slice(b"52.png 00000100 p37j344s");
+        assert_eq!(kb, expected);
+    }
 }
 
