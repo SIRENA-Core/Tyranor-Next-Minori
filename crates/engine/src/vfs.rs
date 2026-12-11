@@ -1,3 +1,4 @@
+use anyhow::{Context, ensure};
 use eden_formats::script::ScriptIr;
 use eden_formats::{Ani, PazArchive, ResourceKind};
 use std::cell::RefCell;
@@ -121,7 +122,7 @@ fn canonical_relative_path(path: &Path) -> anyhow::Result<String> {
     }
     Ok(parts.join("/"))
 }
-fn canonical_resource_name(name: &str) -> Option<String> {
+pub(crate) fn canonical_resource_name(name: &str) -> Option<String> {
     let name = name.replace('\\', "/");
     let mut parts = Vec::new();
     for part in name.split('/') {
@@ -318,7 +319,10 @@ pub struct Vfs {
     override_mount: Option<OverrideMount>,
     xor_key: u8,
     archives: RefCell<HashMap<&'static str, Option<Rc<PazArchive>>>>,
-    translations: RefCell<HashMap<&'static str, Option<Rc<PazArchive>>>>,
+    translations: HashMap<&'static str, PazArchive>,
+    background_patch: Option<crate::fuyinpak::BackgroundPatch>,
+    speaker_patch: Option<crate::localization::SpeakerPatch>,
+    translated_movie: Option<PathBuf>,
     chinese: bool,
     localization: Option<crate::localization::LocalizationMount>,
     localization_error: RefCell<Option<String>>,
@@ -326,6 +330,13 @@ pub struct Vfs {
     images: RefCell<ByteLru<Rc<Image>>>,
     anis: RefCell<ByteLru<Rc<Ani>>>,
 }
+fn translation_path(root: &Path, group: &str) -> Option<PathBuf> {
+    [format!("{group}_cn.paz"), format!("cn{group}.paz")]
+        .into_iter()
+        .map(|name| root.join(name))
+        .find(|path| path.is_file())
+}
+
 impl Vfs {
     pub fn open(root: impl Into<PathBuf>) -> anyhow::Result<Self> {
         Self::open_with_override(root, None)
@@ -346,20 +357,42 @@ impl Vfs {
         log::info!("Minori profile={}, entry={}, canvas={:?}", profile.id, profile.entry_script, profile.canvas);
         let language = std::env::var("MINORI_LANGUAGE").unwrap_or_else(|_| "auto".into());
         anyhow::ensure!(matches!(language.as_str(), "auto" | "ja" | "zh-CN"), "不支持的语言：{language}");
-        let paz_chinese = language != "ja" && root.join("scr_cn.paz").is_file();
+        let paz_chinese = language != "ja" && translation_path(&root, "scr").is_some();
         let localization = if language != "ja" && !paz_chinese {
             crate::localization::LocalizationMount::discover(&root, &scripts)?
         } else { None };
         let chinese = paz_chinese || localization.is_some();
-        anyhow::ensure!(language != "zh-CN" || chinese, "未发现可验证的中文脚本数据（PAZ 或 MYS）");
+        ensure!(language != "zh-CN" || chinese, "未发现可验证的中文脚本数据（PAZ 或 MYS）");
+        let mut translations = HashMap::new();
+        let mut background_patch = None;
+        let mut translated_movie = None;
         if paz_chinese {
-            // Validate every present translated archive before choosing Chinese.
-            for (group, slot) in SLOT_NAMES {
-                let path = root.join(format!("{group}_cn.paz"));
-                if path.is_file() { PazArchive::open_auto(&path, *slot, false)?; }
+            for &(group, slot) in SLOT_NAMES {
+                let Some(path) = translation_path(&root, group) else { continue };
+                if group == "bg" {
+                    background_patch = crate::fuyinpak::BackgroundPatch::open(&path)?;
+                    if background_patch.is_some() { continue; }
+                }
+                let archive = PazArchive::open_auto(&path, slot, false)?;
+                if group == "scr" {
+                    ensure!(
+                        scripts.iter().any(|name| archive.find(name).is_some()),
+                        "汉化 PAZ 不包含当前游戏的脚本"
+                    );
+                    for entry in &archive.entries {
+                        if entry.name.to_ascii_lowercase().ends_with(".sc") {
+                            let mut bytes = archive.read(&entry.name)?;
+                            archive.decode_resource(&entry.name, entry.size, ResourceKind::Script, &mut bytes);
+                            ScriptIr::try_parse_chinese_bytes(&bytes)
+                                .map_err(anyhow::Error::msg)
+                                .with_context(|| format!("汉化脚本解码失败：{}", entry.name))?;
+                        }
+                    }
+                }
+                translations.insert(group, archive);
             }
-            let movie = root.join("mov_cn.paz");
-            if movie.is_file() { PazArchive::open_auto(&movie, 9, true)?; }
+            translated_movie = translation_path(&root, "mov");
+            if let Some(path) = &translated_movie { PazArchive::open_auto(path, 9, true)?; }
         }
         log::info!("Minori language={} source={}", if chinese { "zh-CN" } else { "ja" }, if localization.is_some() { "MYS" } else if paz_chinese { "PAZ" } else { "original" });
         let explicit_override = override_root.is_some();
@@ -371,13 +404,19 @@ impl Vfs {
         } else {
             None
         };
+        let speaker_patch = if paz_chinese {
+            crate::localization::SpeakerPatch::open(&root.join("name.acr"))?
+        } else { None };
         let mut vfs = Vfs {
             root,
             profile,
             override_mount,
             xor_key: 0xAA,
             archives: RefCell::new(HashMap::from([("scr", Some(Rc::new(script_archive)))])),
-            translations: RefCell::new(HashMap::new()),
+            translations,
+            background_patch,
+            speaker_patch,
+            translated_movie,
             chinese,
             localization,
             localization_error: RefCell::new(None),
@@ -385,7 +424,7 @@ impl Vfs {
             images: RefCell::new(ByteLru::new(IMAGE_CACHE_BUDGET)),
             anis: RefCell::new(ByteLru::new(ANI_CACHE_BUDGET)),
         };
-        if let Some(title) = vfs.image("topMenu0.png") {
+        if let Some(title) = vfs.image("topMenu0.png").or_else(|| vfs.image("topmenu/topmenu.png")) {
             if (640..=3840).contains(&title.w) && (480..=2160).contains(&title.h) {
                 vfs.profile.canvas = [title.w, title.h];
             }
@@ -442,22 +481,14 @@ impl Vfs {
         arcs.insert(group, opened.clone());
         opened
     }
-    fn translation_archive(&self, group: &'static str) -> Option<Rc<PazArchive>> {
-        if !self.chinese { return None; }
-        if let Some(cached) = self.translations.borrow().get(group) { return cached.clone(); }
-        let slot = SLOT_NAMES.iter().find(|(g, _)| *g == group).map(|(_, s)| *s)?;
-        let path = self.root.join(format!("{group}_cn.paz"));
-        let opened = if path.is_file() {
-            match PazArchive::open_auto(&path, slot, false) {
-                Ok(archive) => Some(Rc::new(archive)),
-                Err(error) => { log::error!("汉化归档 {group}: {error}"); None }
-            }
-        } else { None };
-        self.translations.borrow_mut().insert(group, opened.clone());
-        opened
-    }
     fn read_entry(&self, group: &'static str, name: &str) -> Option<Vec<u8>> {
-        let arc = self.translation_archive(group).filter(|archive| archive.find(name).is_some()).or_else(|| self.archive(group))?;
+        let base;
+        let arc = if let Some(translated) = self.translations.get(group).filter(|arc| arc.find(name).is_some()) {
+            translated
+        } else {
+            base = self.archive(group)?;
+            &base
+        };
         let entry = arc.find(name)?;
         let entry_name = entry.name.clone();
         let mut data = arc
@@ -514,11 +545,10 @@ impl Vfs {
                 return MovieSource::File(candidate);
             }
         }
-        if self.chinese {
-            let translated = self.root.join("mov_cn.paz");
-            if let Ok(archive) = PazArchive::open_auto(&translated, 9, true) {
+        if let Some(translated) = &self.translated_movie {
+            if let Ok(archive) = PazArchive::open_auto(translated, 9, true) {
                 if archive.find(safe_name).is_some() {
-                    return MovieSource::Archive { archive: translated, name: safe_name.to_ascii_lowercase(), xor_key: archive.xor_key };
+                    return MovieSource::Archive { archive: translated.clone(), name: safe_name.to_ascii_lowercase(), xor_key: archive.xor_key };
                 }
             }
         }
@@ -568,8 +598,12 @@ impl Vfs {
             }
         } else {
             self.read_entry("scr", &key)
-                .map(|bytes| if self.translation_archive("scr").is_some_and(|archive| archive.find(&key).is_some()) {
-                    ScriptIr::parse_chinese_bytes(&bytes)
+                .map(|bytes| if self.translations.get("scr").is_some_and(|archive| archive.find(&key).is_some()) {
+                    let mut ir = ScriptIr::parse_chinese_bytes(&bytes);
+                    if let Some(speakers) = &self.speaker_patch {
+                        speakers.apply(&mut ir);
+                    }
+                    ir
                 } else { ScriptIr::parse_bytes(&bytes) })
         }
     }
@@ -629,6 +663,18 @@ impl Vfs {
                         .ok()
                         .map(Rc::new);
                     break;
+                }
+                if group == "bg" {
+                    if let Some(patch) = self.background_patch.as_ref().filter(|p| p.contains(resource_key)) {
+                        match patch.read(resource_key).and_then(|bytes| crate::localization::bitmap(&bytes, None)) {
+                            Ok(image) => img = Some(Rc::new(image)),
+                            Err(error) => {
+                                self.localization_failure(resource_key, error);
+                                return None;
+                            }
+                        }
+                        break;
+                    }
                 }
                 if let Some(bytes) = self.read_entry(group, resource_key) {
                     if let Some(mount) = self.localization.as_ref().filter(|m| m.contains(resource_key)) {
@@ -702,8 +748,8 @@ impl Vfs {
         if let Some(hit) = self.anis.borrow_mut().get(&ani_key) {
             return Some(hit);
         }
-        if self.has_override_entry("bg", &key)
-            && !self.has_override_entry("bg", &ani_key)
+        if self.background_patch.as_ref().is_some_and(|patch| patch.contains(&key))
+            || (self.has_override_entry("bg", &key) && !self.has_override_entry("bg", &ani_key))
         {
             return None;
         }

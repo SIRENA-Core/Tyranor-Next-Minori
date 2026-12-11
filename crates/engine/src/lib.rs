@@ -9,6 +9,7 @@ pub mod gamemenu;
 pub mod host;
 pub mod input;
 mod localization;
+mod fuyinpak;
 pub mod music;
 pub mod platform;
 pub mod profile;
