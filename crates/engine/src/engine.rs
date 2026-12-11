@@ -2843,6 +2843,14 @@ impl Engine {
         } else {
             self.push_stage_layers(&cur_stage, 1.0, sprites, scene.active_tr.is_none());
         }
+        if let Some(effect) = &scene.cross_fade {
+            for (image, alpha) in effect.layers() {
+                let Some(image) = image.filter(|_| alpha > 0.0) else { continue };
+                sprites.push(self.bg_sprite_alpha(&crate::scene::BgSlot {
+                    name: image.to_owned(), win_x: 0, win_y: 0,
+                }, alpha));
+            }
+        }
         if scene.movie.is_some() {
             sprites.push(SpriteDraw::full_sized("BLACK.png", self.logical_w, self.logical_h));
         } else {
@@ -3228,53 +3236,54 @@ impl Engine {
                     }
                 }
             }
+            Phase::SaveLoad(menu) if menu_asset_missing(&*self.resources, save_load_base(menu)) => {
+                let a = menu.alpha();
+                let ac = [a; 4];
+                sprites2.push(menu_rect([0.0, 0.0, lw, lh], "~host-panel", a));
+                let labels = if is_chinese {
+                    ["保存", "读档", "空存档", "上一页", "下一页", "返回", "删除"]
+                } else {
+                    ["セーブ", "ロード", "空き", "前へ", "次へ", "戻る", "削除"]
+                };
+                let title = format!("{}  ·  {}/10", labels[usize::from(menu.mode != 0)], menu.page + 1);
+                menu_label(&mut self.atlas, vp, &mut glyphs2, [65.0, 10.0, lw, 43.0], &title, a);
+                for (i, slot) in menu.slots.iter().enumerate() {
+                    let mut rect = crate::saveload::slot_rects(menu.hd)[i];
+                    if !menu.hd { rect[1] -= 21.0; rect[3] -= 21.0; }
+                    let label = format!("{:02}  {}", menu.page * 10 + i + 1,
+                        if slot.exists { &slot.comment } else { labels[2] });
+                    menu_button(&mut self.atlas, vp, &mut sprites2, &mut glyphs2,
+                        rect, if slot.exists { "" } else { &label }, menu.selection == i as i32, a);
+                    if slot.exists {
+                        let text_rect = [rect[0], rect[1], rect[2] - 148.0, rect[3]];
+                        menu_label(&mut self.atlas, vp, &mut glyphs2, text_rect, &label, a);
+                        sprites2.push(SpriteDraw {
+                            image: slot.thumb.to_string_lossy().into_owned(),
+                            rect: [rect[2] - 142.0, rect[1] + 8.0, 128.0, 80.0],
+                            uv: [0.0, 0.0, 1.0, 1.0], color: ac,
+                        });
+                    }
+                }
+                let controls = if menu.hd {
+                    [[440.0, 628.0, 562.0, 692.0], [562.0, 628.0, 682.0, 692.0], [682.0, 628.0, 810.0, 692.0]]
+                } else {
+                    [[532.0, 580.0, 662.0, 612.0], [662.0, 580.0, 800.0, 612.0], [800.0, 580.0, 894.0, 612.0]]
+                };
+                for (rect, label) in controls.into_iter().zip(&labels[3..6]) {
+                    menu_button(&mut self.atlas, vp, &mut sprites2, &mut glyphs2, rect, label, false, a);
+                }
+                if menu.selection >= 0 && menu.slots[menu.selection as usize].exists {
+                    menu_button(&mut self.atlas, vp, &mut sprites2, &mut glyphs2,
+                        crate::saveload::delete_btn_rect(menu.hd), labels[6], false, a);
+                }
+            }
             Phase::SaveLoad(menu) => {
                 let a = menu.alpha();
-                let ac = [a, a, a, a];
-                let base = if menu.hd { "saveloadBase.png" } else if menu.mode == 0 {
-                    "saveBase0.png"
-                } else { "loadBase0.png" };
-                if menu_asset_missing(&*self.resources, base) {
-                    sprites2.push(menu_rect([0.0, 0.0, lw, lh], "~host-panel", a));
-                    let labels = if is_chinese {
-                        ["保存", "读档", "空存档", "上一页", "下一页", "返回", "删除"]
-                    } else {
-                        ["セーブ", "ロード", "空き", "前へ", "次へ", "戻る", "削除"]
-                    };
-                    let title = format!("{}  ·  {}/10", labels[usize::from(menu.mode != 0)], menu.page + 1);
-                    menu_label(&mut self.atlas, vp, &mut glyphs2, [65.0, 10.0, lw, 43.0], &title, a);
-                    for (i, slot) in menu.slots.iter().enumerate() {
-                        let mut rect = crate::saveload::slot_rects(menu.hd)[i];
-                        if !menu.hd { rect[1] -= 21.0; rect[3] -= 21.0; }
-                        let label = format!("{:02}  {}", menu.page * 10 + i + 1,
-                            if slot.exists { &slot.comment } else { labels[2] });
-                        menu_button(&mut self.atlas, vp, &mut sprites2, &mut glyphs2,
-                            rect, &label, menu.selection == i as i32, a);
-                        if slot.exists {
-                            sprites2.push(SpriteDraw {
-                                image: slot.thumb.to_string_lossy().into_owned(),
-                                rect: [rect[2] - 142.0, rect[1] + 8.0, 128.0, 80.0],
-                                uv: [0.0, 0.0, 1.0, 1.0], color: ac,
-                            });
-                        }
-                    }
-                    let controls = if menu.hd {
-                        [[440.0, 628.0, 562.0, 692.0], [562.0, 628.0, 682.0, 692.0], [682.0, 628.0, 810.0, 692.0]]
-                    } else {
-                        [[532.0, 580.0, 662.0, 612.0], [662.0, 580.0, 800.0, 612.0], [800.0, 580.0, 894.0, 612.0]]
-                    };
-                    for (rect, label) in controls.into_iter().zip(&labels[3..6]) {
-                        menu_button(&mut self.atlas, vp, &mut sprites2, &mut glyphs2, rect, label, false, a);
-                    }
-                    if menu.selection >= 0 && menu.slots[menu.selection as usize].exists {
-                        menu_button(&mut self.atlas, vp, &mut sprites2, &mut glyphs2,
-                            crate::saveload::delete_btn_rect(menu.hd), labels[6], false, a);
-                    }
-                } else {
+                let ac = [a; 4];
                 let slot_rects = crate::saveload::slot_rects(menu.hd);
                 if menu.hd {
                     sprites2.push(SpriteDraw {
-                        image: "saveloadBase.png".into(),
+                        image: save_load_base(menu).into(),
                         rect: [0.0, 0.0, lw, lh],
                         uv: [0.0, 0.0, 1.0, 1.0],
                         color: ac,
@@ -3287,14 +3296,9 @@ impl Engine {
                         color: ac,
                     });
                 } else {
-                    let base = if menu.mode == 0 {
-                        "saveBase0.png"
-                    } else {
-                        "loadBase0.png"
-                    };
                     sprites2
                         .push(SpriteDraw {
-                            image: base.into(),
+                            image: save_load_base(menu).into(),
                             rect: [0.0, 0.0, lw, lh],
                             uv: [0.0, 0.0, 1.0, 1.0],
                             color: ac,
@@ -3428,7 +3432,6 @@ impl Engine {
                         sprites2.push(seg(176.0, 280.0));
                     }
                     sprites2.push(seg(280.0, 512.0));
-                }
                 }
             }
             Phase::Memories { hover } => {
@@ -3699,56 +3702,57 @@ impl Engine {
                     }
                 }
             }
+            Phase::Config(cfg, _) if menu_asset_missing(&*self.resources, "configBase.png") => {
+                let a = cfg.alpha();
+                sprites2.push(menu_rect([0.0, 0.0, lw, lh], "~host-panel", a));
+                let settings = self.settings.borrow();
+                let widgets = if hd_ui { crate::config::WIDGETS_HD } else { crate::config::WIDGETS };
+                let labels = if is_chinese {
+                    ["未读速度", "已读速度", "自动速度", "↑", "↓", "自动", "手动",
+                        "全屏", "窗口", "快进动画", "画面效果", "文字阴影", "立绘动画", "回看语音",
+                        "推进时停止语音", "后台推进", "BGM", "语音", "音效",
+                        "静音", "试听", "角色", "保存", "取消", "设置"]
+                } else {
+                    ["未読速度", "既読速度", "自動速度", "↑", "↓", "自動", "手動",
+                        "全画面", "ウィンドウ", "スキップ表示", "画面効果", "文字の影", "立ち絵演出",
+                        "履歴の音声", "送りで音声を停止", "背景で進行", "BGM", "音声", "効果音",
+                        "消音", "試聴", "音声", "保存", "取消", "設定"]
+                };
+                menu_label(&mut self.atlas, vp, &mut glyphs2, [40.0, 16.0, lw, 49.0], labels[24], a);
+                for &(x0, y0, x1, y1, cmd) in widgets {
+                    let (label, checked, value) = match cmd {
+                        1..=3 | 17..=19 => {
+                            let value = match cmd {
+                                1 => settings.message_speed_tbr,
+                                2 => settings.message_speed_read,
+                                3 => settings.message_speed_autoplay,
+                                17 => settings.volume_bgm,
+                                18 => settings.volume_voice,
+                                _ => settings.volume_se,
+                            };
+                            (labels[(cmd - 1) as usize], false, Some(value.clamp(0, 100)))
+                        }
+                        8 | 9 => (labels[(cmd - 1) as usize], cfg.screen_mode == i64::from(cmd == 8), None),
+                        20..=22 => (labels[19], [settings.mute_bgm, settings.mute_voice, settings.mute_se][(cmd - 20) as usize], None),
+                        23..=25 => (labels[20], false, None),
+                        26..=33 => (labels[21], settings.voice_chars[(cmd - 26) as usize], None),
+                        100 | 101 => (labels[(cmd - 78) as usize], cfg.hover == Some(cmd), None),
+                        _ => (labels[(cmd - 1) as usize], crate::config::check_state(&settings, cmd), None),
+                    };
+                    let label = if let Some(value) = value { format!("{label}  {value}%") }
+                        else if (26..=33).contains(&cmd) { format!("{label} {}", cmd - 25) }
+                        else { label.to_owned() };
+                    menu_button(&mut self.atlas, vp, &mut sprites2, &mut glyphs2,
+                        [x0, y0, x1, y1], &label, checked, a);
+                    if let Some(value) = value {
+                        let edge = x0 + (x1 - x0) * value as f32 / 100.0;
+                        sprites2.push(menu_rect([x0, y1 - 4.0, edge, y1], "~select-hover", a));
+                    }
+                }
+            }
             Phase::Config(cfg, _) => {
                 let a = cfg.alpha();
-                let ac = [a, a, a, a];
-                if menu_asset_missing(&*self.resources, "configBase.png") {
-                    sprites2.push(menu_rect([0.0, 0.0, lw, lh], "~host-panel", a));
-                    let settings = self.settings.borrow();
-                    let widgets = if hd_ui { crate::config::WIDGETS_HD } else { crate::config::WIDGETS };
-                    let labels = if is_chinese {
-                        ["未读速度", "已读速度", "自动速度", "字体 ↑", "字体 ↓", "自动播放", "手动播放",
-                            "全屏", "窗口", "快进动画", "画面效果", "文字阴影", "立绘动画", "回看语音",
-                            "推进时停止语音", "后台推进", "BGM", "语音", "音效",
-                            "静音", "试听", "角色语音", "保存", "取消", "设置"]
-                    } else {
-                        ["未読速度", "既読速度", "自動速度", "書体 ↑", "書体 ↓", "自動再生", "手動再生",
-                            "全画面", "ウィンドウ", "スキップ表示", "画面効果", "文字の影", "立ち絵演出",
-                            "履歴の音声", "送りで音声を停止", "背景で進行", "BGM", "音声", "効果音",
-                            "消音", "試聴", "キャラ音声", "保存", "取消", "設定"]
-                    };
-                    menu_label(&mut self.atlas, vp, &mut glyphs2, [40.0, 16.0, lw, 49.0], labels[24], a);
-                    for &(x0, y0, x1, y1, cmd) in widgets {
-                        let (label, checked, value) = match cmd {
-                            1..=3 | 17..=19 => {
-                                let value = match cmd {
-                                    1 => settings.message_speed_tbr,
-                                    2 => settings.message_speed_read,
-                                    3 => settings.message_speed_autoplay,
-                                    17 => settings.volume_bgm,
-                                    18 => settings.volume_voice,
-                                    _ => settings.volume_se,
-                                };
-                                (labels[(cmd - 1) as usize], false, Some(value.clamp(0, 100)))
-                            }
-                            8 | 9 => (labels[(cmd - 1) as usize], cfg.screen_mode == i64::from(cmd == 8), None),
-                            20..=22 => (labels[19], [settings.mute_bgm, settings.mute_voice, settings.mute_se][(cmd - 20) as usize], None),
-                            23..=25 => (labels[20], false, None),
-                            26..=33 => (labels[21], settings.voice_chars[(cmd - 26) as usize], None),
-                            100 | 101 => (labels[(cmd - 78) as usize], cfg.hover == Some(cmd), None),
-                            _ => (labels[(cmd - 1) as usize], crate::config::check_state(&settings, cmd), None),
-                        };
-                        let label = if let Some(value) = value { format!("{label}  {value}%") }
-                            else if (26..=33).contains(&cmd) { format!("{label} {}", cmd - 25) }
-                            else { label.to_owned() };
-                        menu_button(&mut self.atlas, vp, &mut sprites2, &mut glyphs2,
-                            [x0, y0, x1, y1], &label, checked, a);
-                        if let Some(value) = value {
-                            let edge = x0 + (x1 - x0) * value as f32 / 100.0;
-                            sprites2.push(menu_rect([x0, y1 - 4.0, edge, y1], "~select-hover", a));
-                        }
-                    }
-                } else {
+                let ac = [a; 4];
                 sprites2
                     .push(SpriteDraw {
                         image: "configBase.png".into(),
@@ -3911,7 +3915,6 @@ impl Engine {
                             )
                             .quads,
                     );
-                }
             }
             Phase::Game => {
                 self.compose_scene_layer(
@@ -4162,6 +4165,14 @@ impl Engine {
         }
     }
 }
+fn save_load_base(menu: &SaveLoadMenu) -> &'static str {
+    match (menu.hd, menu.mode) {
+        (true, _) => "saveloadBase.png",
+        (false, 0) => "saveBase0.png",
+        (false, _) => "loadBase0.png",
+    }
+}
+
 fn menu_asset_missing(resources: &dyn ResourceStore, name: &str) -> bool {
     matches!(resources.request_image(name), ResourceState::Missing | ResourceState::Failed(_))
 }
@@ -4176,10 +4187,19 @@ fn menu_rect(r: [f32; 4], image: &str, alpha: f32) -> SpriteDraw {
 fn menu_label(atlas: &mut GlyphAtlas, vp: &Viewport, glyphs: &mut Vec<GlyphQuad>,
     r: [f32; 4], label: &str, alpha: f32,
 ) {
-    let size = (r[3] - r[1] - 4.0).clamp(14.0, 20.0);
-    let rect = [r[0] + 5.0, r[1] + 2.0, r[2], r[3]];
+    let width = (r[2] - r[0] - 10.0).max(1.0);
+    let height = r[3] - r[1];
+    let max_chars = ((width / 12.0) as usize).saturating_sub(1).max(1);
+    let mut text: String = label.lines().next().unwrap_or("").chars().take(max_chars).collect();
+    if label.lines().next().is_some_and(|line| line.chars().count() > max_chars) {
+        text.pop();
+        text.push('…');
+    }
+    // The dialogue line breaker reserves an additional character cell.
+    let size = (width / (text.chars().count() as f32 + 1.0)).min(20.0).min(height - 4.0);
+    let rect = [r[0] + 5.0, r[1] + (height - size) / 2.0, r[2] - 5.0, r[3]];
     let textbox = TextBox { ox: 0.0, oy: 0.0, rect };
-    glyphs.extend(layout_ex(atlas, vp, label, &textbox, size, 0.0,
+    glyphs.extend(layout_ex(atlas, vp, &text, &textbox, size, 0.0,
         [1.0, 1.0, 1.0, alpha], false, 0, None).quads);
 }
 

@@ -215,6 +215,15 @@ impl Host for EngineHost {
     }
     fn effect(&mut self, e: &Effect) {
         match e.name.to_string().as_str() {
+            "CrossFade" | "CrossFade2" => {
+                let mut scene = self.scene.borrow_mut();
+                scene.end_effect();
+                if let Some((list, [step, interval])) = e.name2.as_ref().zip(e.ints.get(..2)) {
+                    scene.cross_fade = crate::scene::BackgroundCrossFade::parse(
+                        &list.to_string(), arg_i(step), arg_i(interval),
+                    );
+                }
+            }
             "Firefly" => {
                 let prefix = e
                     .name2

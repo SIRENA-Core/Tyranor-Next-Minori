@@ -50,6 +50,53 @@ pub struct TrSpec {
     pub mask: Option<String>,
     pub frames: u32,
 }
+/// Background effect operands describe a cyclic image list, opacity step and
+/// interval in milliseconds. A missing image in a pair fades to/from the stage.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct BackgroundCrossFade {
+    files: Vec<Option<String>>,
+    current: usize,
+    alpha: u16,
+    step: u16,
+    interval_ms: u32,
+    elapsed_ms: u32,
+}
+
+impl BackgroundCrossFade {
+    pub(crate) fn parse(list: &str, step: i64, interval: i64) -> Option<Self> {
+        let files: Vec<_> = list.split(':').take(65)
+            .map(|name| (name != "*").then(|| name.to_owned())).collect();
+        if !(2..=64).contains(&files.len())
+            || files.iter().all(Option::is_none)
+            || files.iter().flatten().any(|name| name.is_empty())
+            || step <= 0 || interval <= 0
+        {
+            return None;
+        }
+        let interval_ms = u32::try_from(interval).ok()?;
+        Some(Self { files, current: 0, alpha: 0, step: step.min(255) as u16, interval_ms, elapsed_ms: 0 })
+    }
+
+    fn tick(&mut self) {
+        self.elapsed_ms = self.elapsed_ms.saturating_add(10);
+        if self.elapsed_ms < self.interval_ms {
+            return;
+        }
+        self.elapsed_ms = 0;
+        self.alpha += self.step;
+        if self.alpha >= 255 {
+            self.alpha = 0;
+            self.current = (self.current + 1) % self.files.len();
+        }
+    }
+
+    pub(crate) fn layers(&self) -> [(Option<&str>, f32); 2] {
+        let next = self.files[(self.current + 1) % self.files.len()].as_deref();
+        let alpha = f32::from(self.alpha) / 255.0;
+        [(self.files[self.current].as_deref(), if next.is_some() { 1.0 } else { 1.0 - alpha }), (next, alpha)]
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActiveTr {
     pub spec: TrSpec,
@@ -607,6 +654,7 @@ pub struct Scene {
     pub panel_tr: Option<PanelTr>,
     pub message: Option<MessageState>,
     pub movie: Option<MovieState>,
+    pub(crate) cross_fade: Option<BackgroundCrossFade>,
     pub scroll: Option<ScrollAnim>,
     pub shake: Option<Shake>,
     pub firefly: Option<Firefly>,
@@ -641,6 +689,7 @@ impl Default for Scene {
             panel_tr: None,
             message: None,
             movie: None,
+            cross_fade: None,
             scroll: None,
             shake: None,
             firefly: None,
@@ -975,6 +1024,7 @@ impl Scene {
         }
     }
     pub fn end_effect(&mut self) {
+        self.cross_fade = None;
         self.firefly = None;
     }
     pub fn start_snow(&mut self) {
@@ -989,6 +1039,9 @@ impl Scene {
         self.snow = None;
     }
     pub fn tick(&mut self) {
+        if let Some(effect) = &mut self.cross_fade {
+            effect.tick();
+        }
         if !self.msg_type_paused {
             if let Some(msg) = &mut self.message {
                 msg.type_tick();
