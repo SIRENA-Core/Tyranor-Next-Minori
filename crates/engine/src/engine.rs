@@ -1171,24 +1171,17 @@ impl Engine {
                 if self.eden_ui {
                     self.phase = Phase::CgGallery(Box::new(CgGallery::open(&self.cg_seen)));
                 } else {
-                    let mut entries: Vec<String> = self
+                    let entries = self
                         .native_vfs
                         .as_ref()
                         .map(|v| {
-                            v.entry_names("sys")
-                                .into_iter()
-                                .filter_map(|n| {
-                                    let low = n.to_ascii_lowercase();
-                                    low.strip_prefix("cgthumb\\")
-                                        .or_else(|| low.strip_prefix("cgthumb/"))
-                                        .filter(|s| s.ends_with(".png"))
-                                        .map(str::to_string)
-                                })
-                                .collect()
+                            crate::cgmode::discover_dynamic_cgs(
+                                &v.entry_names("sys"),
+                                &v.entry_names("bg"),
+                            )
                         })
                         .unwrap_or_default();
-                    entries.sort();
-                    entries.dedup();
+                    log::info!("CG 鉴赏：发现 {} 张 CG", entries.len());
                     let unlock_all = self.has_progress();
                     let hd = self.is_hd_ui();
                     self.phase = Phase::CgGallery(Box::new(CgGallery::open_dynamic(
@@ -2123,14 +2116,11 @@ impl Engine {
                     if (cx..cx + crate::cgmode::CELL_W).contains(&x)
                         && (cy..cy + crate::cgmode::CELL_H).contains(&y)
                     {
-                        if let Some(entry) = g.cell_entry(cell) {
-                            if g.unlock_all
-                                || self
-                                    .cg_seen
-                                    .borrow()
-                                    .contains(crate::cgmode::CgGallery::display_name(entry))
-                            {
-                                let names = g.viewer_names(cell);
+                        let seen = self.cg_seen.borrow();
+                        if g.cell_unlocked(cell, &seen) {
+                            let names = g.viewer_names(cell, &seen);
+                            drop(seen);
+                            if !names.is_empty() {
                                 g.viewer = Some(CgViewer::new(names));
                                 viewer_skip_missing(self.resources.as_ref(), g);
                             }
@@ -4081,9 +4071,9 @@ impl Engine {
                             .is_some();
                     let seen = self.cg_seen.borrow();
                     for cell in 0..g.per_page() {
-                        let Some(entry) = g.cell_entry(cell) else {
+                        if g.cell_entry(cell).is_none() {
                             break;
-                        };
+                        }
                         let (x, y) = g.cell_xy(cell);
                         if has_sheet {
                             sprites
@@ -4099,18 +4089,19 @@ impl Engine {
                                     color: ac,
                                 });
                         }
-                        let name = crate::cgmode::CgGallery::display_name(entry);
-                        if g.unlock_all || seen.contains(name) {
-                            let thumb = format!("cgthumb\\{name}");
-                            if self.resources.request_image(&thumb).ready().is_some() {
+                        if g.cell_unlocked(cell, &seen) {
+                            let thumb = g.cell_thumb(cell).unwrap_or_default();
+                            if let Some(image) = self.resources.request_image(&thumb).ready() {
+                                // 缩略图按原比例放进格子（ef 的缩略图是 4:3），不拉伸。
+                                let (tw, th) = crate::cgmode::fit_thumb(image.w, image.h);
                                 sprites
                                     .push(SpriteDraw {
                                         image: thumb,
                                         rect: [
-                                            x,
-                                            y,
-                                            crate::cgmode::THUMB_W,
-                                            crate::cgmode::THUMB_H,
+                                            x + (crate::cgmode::THUMB_W - tw) * 0.5,
+                                            y + (crate::cgmode::THUMB_H - th) * 0.5,
+                                            tw,
+                                            th,
                                         ],
                                         uv: [0.0, 0.0, 1.0, 1.0],
                                         color: ac,
