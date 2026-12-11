@@ -142,5 +142,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
-          gh release create "$RELEASE_TAG" dist/* --target "$GITHUB_SHA" \
+          gh release create "$RELEASE_TAG" dist/Tyranor-Next-Minori.apk dist/SHA256SUMS.txt dist/LICENSE dist/NOTICE \
+            --target "$GITHUB_SHA" \
             --title "Tyranor Next Minori $RELEASE_TAG" --notes-file "$RUNNER_TEMP/release-notes.md" --latest
