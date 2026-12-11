@@ -467,7 +467,9 @@ fn classify_node(kind: &NodeKind) -> Option<(String, SupportStatus, String, Opti
             Some(("effect2".into(), status, shape, detail))
         }
         NodeKind::Movie(m) => {
-            let argc = 2
+            // `.movie2` 没有编号，多出音轨、采样率、声道三个参数。
+            let base = if m.audio.is_some() { 4 } else { 2 };
+            let argc = base
                 + usize::from(m.w.is_some())
                 + usize::from(m.h.is_some())
                 + usize::from(m.skip.is_some())
@@ -479,7 +481,7 @@ fn classify_node(kind: &NodeKind) -> Option<(String, SupportStatus, String, Opti
                 .map(|a| a.to_string())
                 .unwrap_or_else(|| "-".into());
             Some((
-                "movie".into(),
+                kind.tag().into(),
                 SupportStatus::Implemented,
                 format!("argc={argc},skip={skip}"),
                 None,

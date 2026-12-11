@@ -150,6 +150,11 @@ impl Host for TraceHost {
                     "0".into()),
                 ),
             );
+        if let Some(audio) = &m.audio {
+            if let Some(line) = self.trace.last_mut() {
+                line.push_str(&format!(" audio={} rate={} channels={}", audio.file, audio.rate, audio.channels));
+            }
+        }
     }
     fn panel(&mut self, p: &Panel) -> bool {
         self.trace.push(format!("panel args=[{}]", args(& p.args)));

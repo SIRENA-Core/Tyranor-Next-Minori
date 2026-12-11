@@ -272,6 +272,8 @@ pub struct Engine {
     movie: Rc<RefCell<dyn VideoBackend>>,
     layer_videos: crate::layer_video::LayerVideoManager,
     movie_subtitle: Option<eden_formats::ass::AssSubtitle>,
+    /// `.movie2` 的独立音轨：`Some((名字, 已开始))`。等第一帧画面出来再开声音，保持音画同步。
+    movie_track: Option<(String, bool)>,
     return_to_memories_on_end: bool,
     movie_key_armed: bool,
     left_pointer_held: bool,
@@ -481,6 +483,7 @@ impl Engine {
             movie: video,
             layer_videos: crate::layer_video::LayerVideoManager::new(),
             movie_subtitle: None,
+            movie_track: None,
             return_to_memories_on_end: false,
             movie_key_armed: false,
             left_pointer_held: false,
@@ -1018,6 +1021,10 @@ impl Engine {
                     sub
                 });
             self.movie.borrow_mut().play(source, target, &mut *self.audio.borrow_mut());
+            if let Some((_, true)) = self.movie_track.take() {
+                self.audio.borrow_mut().stop_movie_track();
+            }
+            self.movie_track = request.audio.clone().map(|name| (name, false));
             self.scene.borrow_mut().movie = Some(
                 crate::scene::MovieState::Playing(request),
             );
@@ -1029,6 +1036,15 @@ impl Engine {
             let settings = self.settings.borrow();
             if settings.mute_bgm { 0 } else { settings.volume_bgm }
         };
+        if let Some((name, started)) = self.movie_track.as_mut() {
+            if !*started && self.movie.borrow().current_frame().is_some() {
+                *started = true;
+                if volume > 0 {
+                    log::info!("影片音轨开始：{name}");
+                    self.audio.borrow_mut().play_movie_track(name, volume);
+                }
+            }
+        }
         let status = self.movie.borrow_mut().poll(&mut *self.audio.borrow_mut(), volume);
         if matches!(status, MovieStatus::Failed) && !crate::host::strict_mode_from_env() {
             let detail = self.movie.borrow_mut().take_error().unwrap_or_else(|| "未知错误".into());
@@ -1039,6 +1055,9 @@ impl Engine {
         }
     }
     fn stop_movie_playback(&mut self) {
+        if let Some((_, true)) = self.movie_track.take() {
+            self.audio.borrow_mut().stop_movie_track();
+        }
         self.movie.borrow_mut().cleanup(&mut *self.audio.borrow_mut());
         self.scene.borrow_mut().movie = None;
         self.movie_subtitle = None;
@@ -2606,6 +2625,9 @@ impl Engine {
             return false;
         };
         if skip_allowed {
+            if let Some(vm) = &mut self.vm {
+                vm.mark_movie_interrupted();
+            }
             self.finish_movie_wait();
         }
         true

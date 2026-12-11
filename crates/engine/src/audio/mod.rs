@@ -85,6 +85,12 @@ pub trait AudioBackend {
     fn stop_all(&mut self);
     fn start_movie_audio(&mut self, stream: MovieAudioStream, volume: i64) -> bool;
     fn stop_movie_audio(&mut self);
+    /// 播放 `.movie2` 的独立音轨（一次、不循环），返回是否已开始。
+    fn play_movie_track(&mut self, name: &str, _volume: i64) -> bool {
+        log::warn!("当前音频后端不支持影片独立音轨：{name}");
+        false
+    }
+    fn stop_movie_track(&mut self) {}
     fn bgm_elapsed_secs(&self) -> Option<f32>;
     fn bgm_playing(&self) -> bool;
     fn voice_playing(&self) -> bool;
@@ -97,6 +103,7 @@ pub struct NullAudio {
     pub last_bgm2: Option<String>,
     pub last_se: [Option<String>; MAX_SE_CHANNELS],
     pub last_voice: Option<String>,
+    pub last_movie_track: Option<String>,
 }
 impl AudioBackend for NullAudio {
     fn play_bgm(
@@ -164,12 +171,20 @@ impl AudioBackend for NullAudio {
         self.last_bgm2 = None;
         self.last_se = Default::default();
         self.last_voice = None;
+        self.last_movie_track = None;
     }
     fn start_movie_audio(&mut self, stream: MovieAudioStream, _volume: i64) -> bool {
         stream.discard();
         false
     }
     fn stop_movie_audio(&mut self) {}
+    fn play_movie_track(&mut self, name: &str, _volume: i64) -> bool {
+        self.last_movie_track = Some(name.to_owned());
+        true
+    }
+    fn stop_movie_track(&mut self) {
+        self.last_movie_track = None;
+    }
     fn bgm_elapsed_secs(&self) -> Option<f32> {
         None
     }
