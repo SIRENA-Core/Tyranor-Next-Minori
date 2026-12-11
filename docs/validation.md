@@ -96,3 +96,28 @@ MuMu 模拟器，Android 15，x86_64。最终使用实例 0；最初曾在实例
   - 四作完整通关至结局及前奏诗图层内嵌 `.char movie` 动态视频播放。
   - 真实 PAZ v0 游戏包实机验证（当前仅有合成数据单测）。
   - 未实测 Minori 作品的实机兼容（虽有优雅降级兜底，不宣称未经实测作品完全兼容）。
+
+## 第五阶段：图层内嵌视频、编码与原版子目录界面验收（`dev/compat-2`）
+
+- 环境：MuMu 模拟器实例 0（Android 15 / `x86_64`，1920×1080 横屏）；未重启或关闭实例，未碰其它实例与真机；四款测试目录全程只读，用户数据均写宿主 `filesDir/games/<GAME_KEY>/userdata/`。
+- 自动验证：
+  - `cargo test --workspace --exclude eden-web`：101 项全部通过（含 `cp932_or_gbk_to_string`、汉化非正文混合编码、`key_bytes` 全角文件名 CP932 RC4 密钥、图层视频管理器与上限降级、子目录配置/标题/鉴赏布局）。
+  - `cargo build -p eden --locked`（Windows）、`cargo build -p eden-web --target wasm32-unknown-unknown --locked`（WASM）、Java `MinoriProfileTest` 39 项、Android `arm64-v8a` / `x86_64` 原生库及 debug / 未签名 release APK 全部通过。
+- 静态脚本指令覆盖（`minori-probe coverage`，四作 `ja` 与 `auto` 双模式，共 8 组组合）：
+  - 全部 8 组组合 `partial = 0`、`unimplemented = 0`，`cp932` 解码告警由多条降至 `0`（证据：`coverage-after.txt`、`coverage-warnings.txt`）。
+  - 《永不落幕的前奏诗》`partial` 由 70（`movie(static-fallback)`）降至 `0`，79,865 / 79,865 条指令均为 `implemented`。
+- 改动点原版（`ja`）与汉化（`auto`）双模式实测：
+  - **前奏诗 `.char movie` 动态循环与层级（`A01.sc:183`，`sayo_bg0353a01_00trim_left.avi`）**：原版与汉化日志均确认「启动图层内嵌视频循环播放」且约 50 ms 内出首帧（`1280×738`）；每 2 秒连拍 3 帧像素差确认车窗背景视频持续动态循环（约 0.50%–0.54% 画面区域变化），且 `z=100` 视频层位于 `z=200` 角色立绘、`z=300` 前景乘客与文本框之下，层级与透明叠加正确（`yorino-cn-charmovie-t0..t2.png`、`yorino-ja-charmovie-t0..t2.png`、`yorino-*-charmovie.log`）。
+  - **前奏诗本篇原版/汉化标题、设置、鉴赏与 OP**：原版与汉化标题均显示完整 1280×720 原作/汉化底图与高亮按钮（不再退回深色底文字菜单）；设置页滑块、勾选框与字体预览对齐无误；Memories 鉴赏底图与按钮高亮正常；`op.avi` 正常播放（`yorino-cn-title/config/memories/op.png`、`yorino-ja-title/config/memories.png`、`yorino-*-ui.log`）。
+  - **前奏诗 BugBug 序章原版/汉化标题、设置、剧情与存读档**：原版与汉化标题均渲染完整原画（不再退回深色文字菜单），设置页原版/汉化底图与控件正常；默认汉化进剧情与快速存读档（`AP01H.sc:8`）闭环通过（`yorino-trial-cn-title/config/story/after-load.png`、`yorino-trial-ja-title/config.png`、`yorino-trial-*.log`）。
+  - **前奏诗汉化 `B08.sc:660` 全角 `ｍ` 背景图（`sayo_bg0030ｍ52_01.png`）与存读档**：实机清晰显示 1280×720 走廊背景图与对应中文对白，日志无 `cp932` 告警、无 `PNG 解码失败`、无 `贴图缺失`，快速存读档（`b08.sc:662`）通过（`yorino-cn-b08-fullwidth.png`、`yorino-cn-b08-after-load.png`、`yorino-cn-b08.log`）。
+- 四作快速回归（默认启动进剧情、存读档一次、视频一次）：
+  - `eden*`（`auto` 汉化）：标题、进剧情、快速存读档（`a001.sc:11`）、`op.avi`（`768×482`）通过，且不再出现 `模板.psd` CP932 告警（`eden-cn-*.png`、`eden-cn-*.log`）。
+  - 《夏空的英仙座》（`auto` 汉化）：标题、进剧情、快速存读档（`K01.sc:10`）、`op.avi`（`1280×738` + 38 条 `.ass` 字幕）通过（`perseus-cn-*.png`、`perseus-cn-*.log`）。
+  - 《永不落幕的前奏诗》及 BugBug 序章（`auto` 汉化）：见上方对应项，默认启动进剧情、存读档与视频（本篇 `op.avi` + `.char movie`；序章无独立 OP 视频）均通过。
+- 仍待验证：
+  - `arm64-v8a` 真机实测（仅完成交叉编译）。
+  - Windows 桌面端运行时 `.char movie` 动态画面人工观测（仅完成编译与单测，Android 端已实机验证）。
+  - 四作完整通关至结局（本阶段仅做必要功能与界面实测，不跑剧情）。
+  - 真实 PAZ v0 游戏包实机验证（当前仅有合成数据单测）。
+  - 其它未实测 Minori 作品的实机兼容。

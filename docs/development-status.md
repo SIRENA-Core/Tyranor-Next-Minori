@@ -15,8 +15,21 @@
 - `arm64-v8a` 真机实测（仅在 `x86_64` 模拟器验证）。
 - 四款实测作品的完整通关至结局（本阶段验证必要功能与界面，不跑完整通关）。
 - PAZ v0 实物游戏验证（当前仅有合成数据单测覆盖）。
+- Windows 桌面端运行时的 `.char movie` 动态播放人工观测（已完成编译与单测，仅在 Android 端完成实机帧变化验证）。
 - 其它未实测 Minori 作品的运行时兼容（详见 `paz-compatibility.md`）。
 - 正式签名密钥与 Release 发布（本阶段不授权）。
+
+## 通用兼容性推进二期（`dev/compat-2`）
+
+针对 `dev/yorino` 留下的图层视频降级、编码告警与子目录界面资源问题，在 `dev/compat-2` 完成以下通用实现与实测：
+
+- **图层内嵌视频 `.char movie` 动态循环播放**：新增跨平台 `LayerVideoManager`（`crates/engine/src/layer_video.rs`）与共享 GPU 视频贴图更新通道，支持桌面端（Windows MediaFoundation）与 Android（LibVLC 静音循环解码）；WASM 端保持安全回退。视频纹理按图层的 `z` 排序、`alpha` 透明混合与位置偏移参与标准合成渲染，并发解码路数默认上限为 2 路（超限或解码失败时自动回退至同图层 `@load` 的静态图，不拖垮帧率也不阻断游玩）。四作双语静态覆盖扫描的 `partial` 已全部清零（前奏诗 70 处 `movie(static-fallback)` 转为 `implemented`）。
+- **CP932 解码告警与非 ASCII 资源 RC4 密钥修复**：
+  - 查明四作中两处 `cp932 decode errors` 根因：① `eden*` 汉化 `bg_cn.paz` 混入未使用的 GBK 文件名 `模板.psd`；②《永不落幕的前奏诗》原版 `bg.paz` / `scr.paz` 使用 CP932 全角 `ｍ`（`82 8d`）的 `sayo_bg0030ｍ52_01.png`，汉化版 `cnscr.paz` 的 `B08.sc:660` 被保存为 GBK 全角 `ｍ`（`a3 ed`）。
+  - 在 `crates/formats/src/encoding.rs` 新增严格 CP932 失败后回退 GBK 的通用解码器 `cp932_or_gbk_to_string`，应用于 PAZ 索引条目名与汉化脚本非正文行；四作双语扫描告警降至 0。
+  - 修复 `crates/formats/src/resource.rs` 与 `paz.rs` 计算资源 RC4 解密密钥与 v2 skip CRC32 时直接按 UTF-8 字节编码文件名的问题：改为优先按 CP932 字节编码（无法表示时再回退 UTF-8），与原版 Windows Minori 引擎对齐，解决了 `sayo_bg0030ｍ52_01.png` 解密后 PNG 头损坏的问题。
+- **通用子目录原生界面接入（标题 / 设置 / 鉴赏）**：查明《永不落幕的前奏诗》本篇与 BugBug 序章的原版及汉化界面资源均完整存在于 `sys.paz` / `cnsys.paz` 的子目录（`topmenu/`、`config/`、`memories/`）。按资源存在性通用接入子目录布局（不按作品名硬编码）：自动推断 `topmenu/TopMenuA0.png` / `topmenu/TopMenuA.png` 逻辑分辨率，解析并绑定 `topMenuOver.png`、`topMenuMemories.png`、配置底图 `config/configBase.png` 与滑块/勾选控件、`config/test*.wav` 试听音效，以及 `memories/base.png` + `baseUI.png` + `baseUIOver.png` 鉴赏界面；缺失美术资源的作品继续保留宿主按钮回退。
+- **自动检查与实测**：workspace `cargo test` 101 项通过、Java `MinoriProfileTest` 39 项通过、Windows / WASM / Android（`arm64-v8a` + `x86_64`）debug 与未签名 release APK 全部构建通过；已在 MuMu 实例 0（Android 15 / `x86_64`）完成上述改动点原版/汉化双模式实测与四作快速回归，详情见 [验收记录](validation.md)。
 
 ## 通用兼容性推进（`dev/yorino`）
 
