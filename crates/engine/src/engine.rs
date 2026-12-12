@@ -273,6 +273,11 @@ pub struct Engine {
     side_menu: crate::subdir_ui::SideMenu,
     rclick: Option<crate::subdir_ui::RClickMenu>,
     confirm: Option<crate::subdir_ui::Confirm>,
+    route_select: Option<crate::subdir_ui::RouteSelect>,
+    ask: Option<crate::subdir_ui::Ask>,
+    executables: std::cell::OnceCell<Vec<Vec<u8>>>,
+    derived_routes: RefCell<Option<Option<Rc<Vec<crate::ui_derive::Route>>>>>,
+    derived_recall: RefCell<Option<Option<Rc<crate::ui_derive::RecallBoard>>>>,
     adv_mode: u8,
     skip_stopped_unread: bool,
     auto_ticks: u32,
@@ -493,6 +498,11 @@ impl Engine {
             side_menu: Default::default(),
             rclick: None,
             confirm: None,
+            route_select: None,
+            ask: None,
+            executables: Default::default(),
+            derived_routes: Default::default(),
+            derived_recall: Default::default(),
             adv_mode: 0,
             skip_stopped_unread: false,
             auto_ticks: 0,
@@ -717,6 +727,9 @@ impl Engine {
             self.tick_movie();
         }
         self.tick_layer_movies();
+        if let Some(route) = &mut self.route_select {
+            route.tick();
+        }
         if in_game {
             let allowed = self.game_menu_allowed();
             let prohibit = self.vm_prohibit_save();
@@ -1273,6 +1286,8 @@ impl Engine {
         self.side_menu.hide_now();
         self.rclick = None;
         self.confirm = None;
+        self.route_select = None;
+        self.ask = None;
         self.phase = Phase::Title {
             selection: 0,
             hover: None,
@@ -1343,6 +1358,12 @@ impl Engine {
                     self.phase = Phase::MusicMenu(Box::new(menu));
                 }
             }
+            "Scene" if self.has_recall_board() => {
+                // 通关前每次都先给剧透提示（原程序看 ALL_CLEAR）。
+                if global_flag(&self.progress, "ALL_CLEAR") || !self.open_ask(crate::subdir_ui::AskKind::Recall) {
+                    self.open_recall_board();
+                }
+            }
             "Scene" => {
                 let entries = self.discover_flashbacks();
                 if entries.is_empty() {
@@ -1401,7 +1422,7 @@ impl Engine {
         crate::flashback::discover_flashbacks(&scripts, &sys_entries)
     }
     fn has_flashbacks(&self) -> bool {
-        !self.discover_flashbacks().is_empty()
+        self.has_recall_board() || !self.discover_flashbacks().is_empty()
     }
     fn to_memories(&mut self) {
         self.stop_movie_playback();
@@ -1429,6 +1450,12 @@ impl Engine {
         self.vm = Some(vm);
     }
     pub fn start_new_game(&mut self) {
+        let entry = self.entry_script.clone();
+        self.start_new_game_at(&entry);
+    }
+    fn start_new_game_at(&mut self, script: &str) {
+        self.route_select = None;
+        self.ask = None;
         self.phase = Phase::Game;
         self.backlog = None;
         self.message_panel_hidden = false;
@@ -1440,8 +1467,194 @@ impl Engine {
         self.game_menu = Default::default();
         self.adv_mode = 0;
         self.auto_ticks = 0;
-        let entry = self.entry_script.clone();
-        self.restart_vm(&entry);
+        self.restart_vm(script);
+    }
+    /// 游戏目录里的 exe（只读一次）。
+    fn executables(&self) -> &[Vec<u8>] {
+        self.executables.get_or_init(|| self.native_vfs.as_ref().map(|v| v.game_executables()).unwrap_or_default())
+    }
+    /// 两张图都已就绪时返回；还在加载（WASM）时返回 Err，不缓存推导结果。
+    fn image_pair(&self, over: &str, base: &str) -> Result<Option<(Rc<crate::vfs::Image>, Rc<crate::vfs::Image>)>, ()> {
+        let get = |name: &str| match self.resources.request_image(name) {
+            ResourceState::Ready(img) => Ok(Some(img)),
+            ResourceState::Pending => Err(()),
+            _ => Ok(None),
+        };
+        Ok(get(over)?.zip(get(base)?))
+    }
+    fn fallback_ui(&self) -> Option<&'static crate::profile::WorkFallback> {
+        self.native_vfs.as_ref().and_then(|v| v.profile().fallback_ui)
+    }
+    /// 路线选择数据（按原程序的路线顺序），从 `topmenu\SelectRoute*` 与 exe 推导，结果缓存。
+    fn routes(&self) -> Option<Rc<Vec<crate::ui_derive::Route>>> {
+        if let Some(cached) = self.derived_routes.borrow().as_ref() {
+            return cached.clone();
+        }
+        let derived = self.derive_routes().ok()?;
+        *self.derived_routes.borrow_mut() = Some(derived.clone());
+        derived
+    }
+    fn derive_routes(&self) -> Result<Option<Rc<Vec<crate::ui_derive::Route>>>, ()> {
+        use crate::ui_derive::*;
+        let Some(vfs) = self.native_vfs.as_ref() else { return Ok(None) };
+        let Some((over, base)) = self.image_pair("topmenu/SelectRouteOver.png", "topmenu/SelectRoute.png")? else { return Ok(None) };
+        let scripts = vfs.script_names();
+        let is_recall = crate::flashback::is_flashback_script;
+        let exes = self.executables();
+        // 脚本：先看 exe 里的路线脚本表，没有再按命名规律（数量以画面上推出的竖条数为准）。
+        let named = exes.iter().find_map(|exe| route_tables(&script_tables(exe, &scripts), is_recall));
+        let (starts, skips, bars) = match named {
+            Some((starts, skips)) => {
+                let Some(bars) = route_bars(&over, &base, starts.len()) else { return Ok(None) };
+                (starts, skips, bars)
+            }
+            None => {
+                let Some(found) = (2..=12).find_map(|n| {
+                    let (starts, skips) = routes_by_name(&scripts, n)?;
+                    Some((starts, skips, route_bars(&over, &base, n)?))
+                }) else {
+                    return Ok(None);
+                };
+                found
+            }
+        };
+        // 竖条与路线的对应：exe 的矩形表，没有再用作品兜底顺序，最后才按画面从左到右。
+        let n = bars.len();
+        let order = exes
+            .iter()
+            .find_map(|exe| find_rect_table(exe, &bars, n))
+            .or_else(|| {
+                let screen = self.fallback_ui()?.route_screen_order;
+                starts.iter().map(|s| screen.iter().position(|f| f.eq_ignore_ascii_case(s))).collect::<Option<Vec<_>>>()
+            })
+            .filter(|o| o.len() == n && o.iter().all(|&i| i < n))
+            .unwrap_or_else(|| (0..n).collect());
+        let routes = starts
+            .into_iter()
+            .zip(skips)
+            .enumerate()
+            .map(|(k, (script, skip_script))| Route { hit: bars[order[k]], script, skip_script })
+            .collect();
+        Ok(Some(Rc::new(routes)))
+    }
+    /// 回想版面（各块与脚本、EXIT），从 `memories\recall\recall*` 与 exe 推导，结果缓存。
+    fn recall_board(&self) -> Option<Rc<crate::ui_derive::RecallBoard>> {
+        if let Some(cached) = self.derived_recall.borrow().as_ref() {
+            return cached.clone();
+        }
+        let derived = self.derive_recall().ok()?;
+        *self.derived_recall.borrow_mut() = Some(derived.clone());
+        derived
+    }
+    fn derive_recall(&self) -> Result<Option<Rc<crate::ui_derive::RecallBoard>>, ()> {
+        use crate::ui_derive::*;
+        let Some(vfs) = self.native_vfs.as_ref() else { return Ok(None) };
+        let Some((over, base)) = self.image_pair("memories/recall/recallOver.png", "memories/recall/recall.png")? else { return Ok(None) };
+        let scripts = vfs.script_names();
+        let exes = self.executables();
+        let find = |name: &str| scripts.iter().find(|s| s.eq_ignore_ascii_case(name)).cloned();
+        // 脚本顺序：exe 的回想脚本表；没有时用作品兜底顺序。两者都没有时各块对应哪个脚本无从得知，
+        // 不用版面，退回通用回想列表。
+        let from_exe = exes.iter().find_map(|exe| recall_table(&script_tables(exe, &scripts), &scripts, crate::flashback::is_flashback_script));
+        let Some(list) = from_exe
+            .clone()
+            .or_else(|| self.fallback_ui()?.recall_column_order.iter().map(|s| find(s)).collect())
+            .filter(|l: &Vec<String>| !l.is_empty())
+        else {
+            return Ok(None);
+        };
+        let Some(regions) = regions_with_count(&over, &base, list.len() + 1) else { return Ok(None) };
+        let order = if from_exe.is_some() { exes.iter().find_map(|exe| find_rect_table(exe, &regions, list.len())) } else { None };
+        Ok(assign_recall(regions, &list, order).map(Rc::new))
+    }
+    /// 标题 START：推得出路线选择数据时先选路线，否则直接开始。
+    fn title_new_game(&mut self) {
+        match self.routes() {
+            Some(routes) if !routes.is_empty() => {
+                let rects = routes.iter().map(|r| r.hit).collect();
+                self.route_select = Some(crate::subdir_ui::RouteSelect::new(rects));
+            }
+            _ => self.start_new_game(),
+        }
+    }
+    /// 打开 `ask\` 确认页，按钮从 `*Over.png` 推导；缺素材或推不出时返回 false，由调用方按默认选项继续。
+    fn open_ask(&mut self, kind: crate::subdir_ui::AskKind) -> bool {
+        use crate::subdir_ui::{Ask, Buttons};
+        let name = kind.name();
+        let Some(base) = [format!("ask/{name}.png"), format!("ask/{name}Base.png")]
+            .into_iter()
+            .find(|n| !menu_asset_missing(&*self.resources, n))
+        else {
+            return false;
+        };
+        let over = format!("ask/{name}Over.png");
+        let Ok(Some((over_img, base_img))) = self.image_pair(&over, &base) else { return false };
+        let blur = match self.resources.request_image(&format!("ask/{name}Blur.png")) {
+            ResourceState::Ready(img) => Some(img),
+            _ => None,
+        };
+        let Some(rects) = crate::ui_derive::ask_buttons(&over_img, &base_img, blur.as_deref()) else { return false };
+        if rects.len() < 2 {
+            return false;
+        }
+        self.ask = Some(Ask { kind, buttons: Buttons::new(rects), base, over });
+        true
+    }
+    fn route_chosen(&mut self, route: usize) {
+        if !self.open_ask(crate::subdir_ui::AskKind::Route(route)) {
+            self.route_begin(route);
+        }
+    }
+    /// 路线确认页选了“从头开始”：有体验版内容可跳过的路线再问一次。
+    fn route_begin(&mut self, route: usize) {
+        let Some(entry) = self.routes().and_then(|r| r.get(route).cloned()) else { return };
+        if entry.skip_script.is_some() && self.open_ask(crate::subdir_ui::AskKind::Continue(route)) {
+            return;
+        }
+        self.start_new_game_at(&entry.script);
+    }
+    /// 确认页按钮按阅读顺序：第一个是“继续”一侧（进入回想、从头开始），其余是“返回／另一选项”。
+    fn ask_chosen(&mut self, kind: crate::subdir_ui::AskKind, button: usize) {
+        use crate::subdir_ui::AskKind;
+        self.ask = None;
+        match kind {
+            AskKind::Recall => {
+                if button == 0 {
+                    self.open_recall_board();
+                }
+            }
+            AskKind::Route(route) => {
+                if button == 0 {
+                    self.route_begin(route);
+                }
+            }
+            AskKind::Continue(route) => {
+                let Some(entry) = self.routes().and_then(|r| r.get(route).cloned()) else { return };
+                let script = if button == 0 { entry.script } else { entry.skip_script.unwrap_or(entry.script) };
+                self.start_new_game_at(&script);
+            }
+        }
+    }
+    /// 作品自带回想版面：推得出各块与脚本时可用。
+    fn has_recall_board(&self) -> bool {
+        !menu_asset_missing(&*self.resources, "memories/recall/recall.png") && self.recall_board().is_some()
+    }
+    fn open_recall_board(&mut self) {
+        let Some(board) = self.recall_board() else { return };
+        self.audio.borrow_mut().stop_all();
+        let hd = self.is_hd_ui();
+        self.phase = Phase::FlashbackMenu(Box::new(crate::flashback::FlashbackMenu::open_board(board.slots.clone(), board.exit, hd)));
+    }
+    fn start_recall(&mut self, script: &str) {
+        self.audio.borrow_mut().stop_all();
+        self.phase = Phase::Game;
+        *self.scene.borrow_mut() = Scene::default();
+        self.return_to_memories_on_end = true;
+        self.restart_vm(script);
+        self.layer_videos.clear(&mut *self.audio.borrow_mut());
+        if self.vm.is_none() {
+            self.to_memories();
+        }
     }
     fn memories_unlocked(&self) -> bool {
         !self.eden_ui || self.has_progress()
@@ -1591,7 +1804,7 @@ impl Engine {
     fn title_activate(&mut self, item: usize) {
         self.menu_press = None;
         match TITLE_MENU[item].0 {
-            "NewGame" => self.start_new_game(),
+            "NewGame" => self.title_new_game(),
             "LoadGame" => self.open_save_load(1),
             "System" => self.open_config(),
             "Memories" => {
@@ -1956,6 +2169,91 @@ impl Engine {
     }
     /// 确认框和右键菜单打开时独占输入。返回 true 表示已处理。
     fn handle_overlay_action(&mut self, input: Action) -> bool {
+        if let Some(ask) = &mut self.ask {
+            let (x, y) = match input {
+                Action::MouseMove { x, y } => {
+                    self.cursor = Some((x, y));
+                    (x, y)
+                }
+                _ => self.cursor.unwrap_or((-1.0, -1.0)),
+            };
+            let kind = ask.kind;
+            match input {
+                Action::MouseMove { .. } => ask.buttons.pointer_moved(x, y),
+                Action::Click { .. } => {
+                    ask.buttons.pressed(x, y);
+                }
+                Action::MouseRelease => {
+                    if let Some(i) = ask.buttons.released(x, y) {
+                        self.ask_chosen(kind, i);
+                    }
+                }
+                Action::Advance => {
+                    if let Some(i) = ask.buttons.hover {
+                        self.ask_chosen(kind, i);
+                    }
+                }
+                Action::Left | Action::Up => {
+                    let n = ask.buttons.rects.len();
+                    ask.buttons.hover = Some(ask.buttons.hover.map_or(0, |h| (h + n - 1) % n));
+                }
+                Action::Right | Action::Down => {
+                    let n = ask.buttons.rects.len();
+                    ask.buttons.hover = Some(ask.buttons.hover.map_or(0, |h| (h + 1) % n));
+                }
+                Action::Cancel | Action::RightClick => self.ask = None,
+                _ => {}
+            }
+            return true;
+        }
+        if self.route_select.is_some() {
+            if !matches!(self.phase, Phase::Title { .. }) {
+                self.route_select = None;
+                return false;
+            }
+            let Some(route) = &mut self.route_select else { return true };
+            let (x, y) = match input {
+                Action::MouseMove { x, y } => {
+                    self.cursor = Some((x, y));
+                    (x, y)
+                }
+                _ => self.cursor.unwrap_or((-1.0, -1.0)),
+            };
+            match input {
+                Action::MouseMove { .. } => route.buttons.pointer_moved(x, y),
+                Action::Click { .. } => {
+                    if route.settled() && !route.buttons.pressed(x, y) && crate::subdir_ui::RouteSelect::outside(x) {
+                        self.route_select = None;
+                    }
+                }
+                Action::MouseRelease => {
+                    if let Some(i) = route.buttons.released(x, y) {
+                        self.route_chosen(i);
+                    }
+                }
+                Action::Advance => {
+                    if let Some(i) = route.buttons.hover {
+                        self.route_chosen(i);
+                    }
+                }
+                Action::Left | Action::Right => {
+                    // 按画面上从左到右的顺序移动。
+                    let mut order: Vec<usize> = (0..route.buttons.rects.len()).collect();
+                    order.sort_by(|&a, &b| route.buttons.rects[a][0].total_cmp(&route.buttons.rects[b][0]));
+                    let pos = route.buttons.hover.and_then(|h| order.iter().position(|&o| o == h));
+                    let n = order.len();
+                    let next = match (pos, input) {
+                        (None, _) => 0,
+                        (Some(p), Action::Left) => (p + n - 1) % n,
+                        (Some(p), _) => (p + 1) % n,
+                    };
+                    route.buttons.hover = order.get(next).copied();
+                }
+                Action::Cancel | Action::RightClick => self.route_select = None,
+                _ => {}
+            }
+            return true;
+        }
         if !matches!(self.phase, Phase::Game | Phase::Title { .. }) {
             self.confirm = None;
             self.rclick = None;
@@ -2362,6 +2660,33 @@ impl Engine {
             }
             (Phase::Memories { .. }, Action::Cancel | Action::Advance) => {
                 self.to_title();
+            }
+            (Phase::FlashbackMenu(fb), Action::MouseMove { x, y }) if !fb.board.is_empty() => {
+                self.cursor = Some((x, y));
+                fb.hover = fb.board_at(x, y);
+            }
+            (Phase::FlashbackMenu(fb), Action::Click { .. } | Action::Advance) if !fb.board.is_empty() => {
+                let at = match (input, self.cursor) {
+                    (Action::Click { .. }, Some((x, y))) => fb.board_at(x, y),
+                    (Action::Click { .. }, None) => None,
+                    _ => fb.hover,
+                };
+                match at {
+                    Some(i) if i == fb.board.len() => fb.close(),
+                    Some(i) => {
+                        let script = fb.board[i].1.clone();
+                        self.start_recall(&script);
+                    }
+                    None => {}
+                }
+            }
+            (Phase::FlashbackMenu(fb), Action::Left | Action::Up) if !fb.board.is_empty() => {
+                let n = fb.board.len() + 1;
+                fb.hover = Some(fb.hover.map_or(0, |h| (h + n - 1) % n));
+            }
+            (Phase::FlashbackMenu(fb), Action::Right | Action::Down) if !fb.board.is_empty() => {
+                let n = fb.board.len() + 1;
+                fb.hover = Some(fb.hover.map_or(0, |h| (h + 1) % n));
             }
             (Phase::FlashbackMenu(fb), Action::MouseMove { x, y }) => {
                 self.cursor = Some((x, y));
@@ -4592,6 +4917,19 @@ impl Engine {
                     }
                 }
             }
+            Phase::FlashbackMenu(fb) if !fb.board.is_empty() => {
+                let a = fb.alpha();
+                sprites.push(SpriteDraw {
+                    image: "memories/recall/recall.png".into(),
+                    rect: [0.0, 0.0, lw, lh],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [a; 4],
+                });
+                let hover = fb.hover.map(|i| fb.board.get(i).map_or(fb.board_exit, |(r, _)| *r));
+                if let Some(r) = hover {
+                    sprites.push(sheet_part("memories/recall/recallOver.png", r, lw, lh, a));
+                }
+            }
             Phase::FlashbackMenu(fb) => {
                 let a = fb.alpha();
                 let bg = ["flash0.png", "memories\\recall\\recall.png", "memories.png"]
@@ -5864,6 +6202,28 @@ impl Engine {
         }
         if let Some(confirm) = &self.confirm {
             push_dyn_dialog(sprites, confirm.kind, confirm.hover, self.logical_w, self.logical_h, 1.0);
+        }
+        let (lw, lh) = (self.logical_w, self.logical_h);
+        if let Some(route) = &self.route_select {
+            use crate::subdir_ui::ROUTE_PANEL_X;
+            let p = route.progress();
+            let left = [0.0, 0.0, ROUTE_PANEL_X, lh];
+            sprites.push(sheet_part("topmenu/SelectRoute.png", left, lw, lh, p));
+            let dx = (1.0 - p) * (lw - ROUTE_PANEL_X);
+            let mut panel = sheet_part("topmenu/SelectRoute.png", [ROUTE_PANEL_X, 0.0, lw, lh], lw, lh, 1.0);
+            panel.rect[0] += dx;
+            sprites.push(panel);
+            if route.settled() {
+                if let Some(i) = route.buttons.hover {
+                    sprites.push(sheet_part("topmenu/SelectRouteOver.png", route.buttons.rects[i], lw, lh, 1.0));
+                }
+            }
+        }
+        if let Some(ask) = &self.ask {
+            sprites.push(SpriteDraw { image: ask.base.clone(), rect: [0.0, 0.0, lw, lh], uv: [0.0, 0.0, 1.0, 1.0], color: [1.0; 4] });
+            if let Some(i) = ask.buttons.hover {
+                sprites.push(sheet_part(&ask.over, ask.buttons.rects[i], lw, lh, 1.0));
+            }
         }
     }
 }

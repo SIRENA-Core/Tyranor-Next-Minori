@@ -231,6 +231,91 @@ impl RClickMenu {
     }
 }
 
+/// 整屏按钮组：按下、松开在同一按钮上才算点中（与其它子目录菜单一致）。
+#[derive(Debug, Clone, Default)]
+pub struct Buttons {
+    pub rects: Vec<[f32; 4]>,
+    pub hover: Option<usize>,
+    press: Option<usize>,
+}
+impl Buttons {
+    pub fn new(rects: Vec<[f32; 4]>) -> Self {
+        Self { rects, hover: None, press: None }
+    }
+    pub fn at(&self, x: f32, y: f32) -> Option<usize> {
+        self.rects.iter().position(|r| inside(*r, x, y))
+    }
+    pub fn pointer_moved(&mut self, x: f32, y: f32) {
+        self.hover = self.at(x, y);
+    }
+    /// 按下：返回是否落在某个按钮上。
+    pub fn pressed(&mut self, x: f32, y: f32) -> bool {
+        self.press = self.at(x, y);
+        self.press.is_some()
+    }
+    pub fn released(&mut self, x: f32, y: f32) -> Option<usize> {
+        let pressed = self.press.take()?;
+        (self.at(x, y) == Some(pressed)).then_some(pressed)
+    }
+}
+
+/// `ask\` 确认页的用途。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AskKind {
+    /// 进场景回想前的剧透提示（第一个按钮进入，另一个返回）。
+    Recall,
+    /// 选定路线后的确认（第一个按钮从头开始，另一个返回）。
+    Route(usize),
+    /// 有体验版内容可跳过的路线（第一个按钮从头开始，另一个跳过）。
+    Continue(usize),
+}
+impl AskKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            AskKind::Recall => "askRecall",
+            AskKind::Route(_) => "askRoute",
+            AskKind::Continue(_) => "askContinue",
+        }
+    }
+}
+#[derive(Debug, Clone)]
+pub struct Ask {
+    pub kind: AskKind,
+    pub buttons: Buttons,
+    /// 底图：`ask\<名字>.png`，没有时用 `ask\<名字>Base.png`。
+    pub base: String,
+    pub over: String,
+}
+
+/// 路线选择叠层（`topmenu\SelectRoute.png` 叠在标题画面上，右侧面板从画面右边滑入）。
+pub const ROUTE_PANEL_X: f32 = 360.0;
+const ROUTE_STEPS: u8 = 12;
+#[derive(Debug, Clone)]
+pub struct RouteSelect {
+    pub buttons: Buttons,
+    t: u8,
+}
+impl RouteSelect {
+    pub fn new(rects: Vec<[f32; 4]>) -> Self {
+        Self { buttons: Buttons::new(rects), t: 0 }
+    }
+    pub fn tick(&mut self) {
+        self.t = (self.t + 1).min(ROUTE_STEPS);
+    }
+    pub fn progress(&self) -> f32 {
+        let p = self.t as f32 / ROUTE_STEPS as f32;
+        1.0 - (1.0 - p) * (1.0 - p)
+    }
+    /// 面板仍在滑入时不接受点选。
+    pub fn settled(&self) -> bool {
+        self.t >= ROUTE_STEPS
+    }
+    /// 面板以外（左侧标题区域）点一下就收起。
+    pub fn outside(x: f32) -> bool {
+        x < ROUTE_PANEL_X
+    }
+}
+
 /// 画面上的确认框之后要做的事。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmAction {
@@ -275,6 +360,17 @@ impl Confirm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buttons_need_press_and_release_on_the_same_button() {
+        let mut b = Buttons::new(vec![[128.0, 480.0, 512.0, 656.0], [768.0, 480.0, 1152.0, 656.0]]);
+        assert!(b.pressed(200.0, 500.0));
+        assert_eq!(b.released(900.0, 500.0), None);
+        assert!(b.pressed(900.0, 500.0));
+        assert_eq!(b.released(901.0, 501.0), Some(1));
+        assert!(!b.pressed(10.0, 10.0));
+        assert_eq!(b.released(10.0, 10.0), None);
+    }
 
     #[test]
     fn side_menu_opens_from_edge_and_ignores_the_opening_tap() {

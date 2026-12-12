@@ -1,0 +1,775 @@
+//! 从素材和游戏数据推导子目录界面（路线选择、`ask\` 确认页、回想版面）的按钮与脚本。
+//!
+//! 不按作品名写死：
+//! - 按钮区域从 `*Over.png` 推导。白底或透明底的按钮拼图，取与底色（边框上最多的颜色）不同的连通区域；
+//!   整屏高亮图，取与底图有差异的连通区域。
+//! - 按钮对应的脚本从游戏目录的 exe 里推：exe 数据段里连续的、指向 `.sc` 文件名的指针数组就是原程序的脚本表；
+//!   同样项数的矩形表（int32 左上右下）给出“第几项对应画面上哪一块”。
+//! - 没有 exe 时退回按脚本命名规律推（`<前缀><路线字母><编号>.sc`、回想脚本列表）。
+
+use crate::vfs::Image;
+
+pub type Rect = [f32; 4];
+
+/// 推导时把图分成 4x4 像素的小块，按小块的平均差异判断“画了东西”。
+const TILE: u32 = 4;
+/// 相距不超过这么多逻辑像素的区域合并成一块（字母、碎片拼成一个按钮）。
+const MERGE_GAP: f32 = 6.0;
+/// 小于这个面积（逻辑像素²）的区域当作杂点。
+const MIN_AREA: f32 = 1024.0;
+/// 依次尝试的差异阈值（0..255）；取第一个得到预期块数的阈值。
+const THRESHOLDS: [f32; 8] = [8.0, 12.0, 16.0, 20.0, 24.0, 32.0, 48.0, 64.0];
+/// 按钮拼图里“画了东西”的小块超过这个比例，就不是拼图而是整屏高亮图。
+const SHEET_MAX_COVERAGE: f32 = 0.6;
+
+fn px(img: &Image, x: u32, y: u32) -> [f32; 4] {
+    let i = ((y * img.w + x) * 4) as usize;
+    let a = img.rgba[i + 3] as f32;
+    let k = a / 255.0;
+    [img.rgba[i] as f32 * k, img.rgba[i + 1] as f32 * k, img.rgba[i + 2] as f32 * k, a]
+}
+fn pdiff(a: [f32; 4], b: [f32; 4]) -> f32 {
+    (0..4).map(|c| (a[c] - b[c]).abs()).fold(0.0, f32::max)
+}
+
+/// 底色：图边框上出现最多的颜色（按钮可能贴着某个角画）。
+fn border_color(img: &Image) -> [f32; 4] {
+    let mut counts: std::collections::HashMap<[u8; 4], u32> = std::collections::HashMap::new();
+    let mut add = |x: u32, y: u32| {
+        let i = ((y * img.w + x) * 4) as usize;
+        let mut c = [0u8; 4];
+        c.copy_from_slice(&img.rgba[i..i + 4]);
+        if c[3] == 0 {
+            c = [0; 4];
+        }
+        *counts.entry(c).or_default() += 1;
+    };
+    for x in 0..img.w {
+        add(x, 0);
+        add(x, img.h - 1);
+    }
+    for y in 0..img.h {
+        add(0, y);
+        add(img.w - 1, y);
+    }
+    let c = counts.into_iter().max_by_key(|(c, n)| (*n, *c)).map(|(c, _)| c).unwrap_or([0; 4]);
+    let k = c[3] as f32 / 255.0;
+    [c[0] as f32 * k, c[1] as f32 * k, c[2] as f32 * k, c[3] as f32]
+}
+
+/// 每个小块的平均差异。`reference` 为 None 时与底色（`border_color`）比较。
+struct DiffGrid {
+    cols: u32,
+    rows: u32,
+    cell: Vec<f32>,
+    /// 一个小块对应的逻辑像素宽高。
+    sx: f32,
+    sy: f32,
+}
+impl DiffGrid {
+    fn new(img: &Image, reference: Option<&Image>) -> Option<Self> {
+        if img.w == 0 || img.h == 0 || img.rgba.len() < (img.w * img.h * 4) as usize {
+            return None;
+        }
+        if let Some(r) = reference {
+            if r.w != img.w || r.h != img.h || r.rgba.len() < img.rgba.len() {
+                return None;
+            }
+        }
+        let (cols, rows) = (img.w / TILE, img.h / TILE);
+        let corner = border_color(img);
+        let mut cell = vec![0.0; (cols * rows) as usize];
+        for ty in 0..rows {
+            for tx in 0..cols {
+                let mut sum = 0.0;
+                for y in ty * TILE..(ty + 1) * TILE {
+                    for x in tx * TILE..(tx + 1) * TILE {
+                        let other = reference.map_or(corner, |r| px(r, x, y));
+                        sum += pdiff(px(img, x, y), other);
+                    }
+                }
+                cell[(ty * cols + tx) as usize] = sum / (TILE * TILE) as f32;
+            }
+        }
+        let sx = TILE as f32 * img.logical_w.max(1.0) / img.w as f32;
+        let sy = TILE as f32 * img.logical_h.max(1.0) / img.h as f32;
+        Some(Self { cols, rows, cell, sx, sy })
+    }
+    fn coverage(&self, threshold: f32) -> f32 {
+        self.cell.iter().filter(|&&v| v > threshold).count() as f32 / self.cell.len().max(1) as f32
+    }
+    /// 超过阈值的小块的 4 连通区域（逻辑坐标），合并相邻区域并去掉杂点。
+    fn regions(&self, threshold: f32) -> Vec<Rect> {
+        let (cols, rows) = (self.cols as usize, self.rows as usize);
+        let mut seen = vec![false; cols * rows];
+        let mut boxes = Vec::new();
+        for start in 0..cols * rows {
+            if seen[start] || self.cell[start] <= threshold {
+                continue;
+            }
+            seen[start] = true;
+            let mut stack = vec![start];
+            let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+            while let Some(i) = stack.pop() {
+                let (x, y) = (i % cols, i / cols);
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+                let mut push = |j: usize| {
+                    if !seen[j] && self.cell[j] > threshold {
+                        seen[j] = true;
+                        stack.push(j);
+                    }
+                };
+                if x > 0 {
+                    push(i - 1);
+                }
+                if x + 1 < cols {
+                    push(i + 1);
+                }
+                if y > 0 {
+                    push(i - cols);
+                }
+                if y + 1 < rows {
+                    push(i + cols);
+                }
+            }
+            boxes.push([
+                x0 as f32 * self.sx,
+                y0 as f32 * self.sy,
+                (x1 + 1) as f32 * self.sx,
+                (y1 + 1) as f32 * self.sy,
+            ]);
+        }
+        let mut merged = merge_near(boxes, MERGE_GAP);
+        merged.retain(|r| area(*r) >= MIN_AREA);
+        merged
+    }
+}
+
+fn area(r: Rect) -> f32 {
+    (r[2] - r[0]) * (r[3] - r[1])
+}
+fn union(a: Rect, b: Rect) -> Rect {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+}
+fn center_in(r: Rect, outer: Rect) -> bool {
+    let (cx, cy) = ((r[0] + r[2]) / 2.0, (r[1] + r[3]) / 2.0);
+    cx >= outer[0] && cx < outer[2] && cy >= outer[1] && cy < outer[3]
+}
+fn merge_by(mut boxes: Vec<Rect>, near: impl Fn(Rect, Rect) -> bool) -> Vec<Rect> {
+    loop {
+        let mut changed = false;
+        'outer: for i in 0..boxes.len() {
+            for j in i + 1..boxes.len() {
+                if near(boxes[i], boxes[j]) {
+                    boxes[i] = union(boxes[i], boxes[j]);
+                    boxes.swap_remove(j);
+                    changed = true;
+                    break 'outer;
+                }
+            }
+        }
+        if !changed {
+            return boxes;
+        }
+    }
+}
+fn merge_near(boxes: Vec<Rect>, gap: f32) -> Vec<Rect> {
+    merge_by(boxes, |a, b| a[0] - gap < b[2] && b[0] - gap < a[2] && a[1] - gap < b[3] && b[1] - gap < a[3])
+}
+/// 横向重叠超过较窄一方一半的区域并成一列（竖条里与底图相同的部分会把高亮切成几段）。
+fn merge_columns(boxes: Vec<Rect>) -> Vec<Rect> {
+    merge_by(boxes, |a, b| {
+        let overlap = a[2].min(b[2]) - a[0].max(b[0]);
+        overlap > 0.5 * (a[2] - a[0]).min(b[2] - b[0])
+    })
+}
+
+/// 按阅读顺序排：先按行（纵向有重叠算同一行），行内从左到右。
+pub fn reading_order(rects: &mut [Rect]) {
+    rects.sort_by(|a, b| {
+        let same_row = a[1] < b[3] && b[1] < a[3];
+        if same_row {
+            a[0].total_cmp(&b[0])
+        } else {
+            a[1].total_cmp(&b[1])
+        }
+    });
+}
+/// 按列排：左缘相差 16 像素以内算同一列，列内从上到下。
+pub fn column_order(rects: &mut [Rect]) {
+    rects.sort_by(|a, b| {
+        if (a[0] - b[0]).abs() <= 16.0 {
+            a[1].total_cmp(&b[1])
+        } else {
+            a[0].total_cmp(&b[0])
+        }
+    });
+}
+
+/// 按钮拼图（白底或透明底上只画按钮）里的各个按钮；不是拼图时返回 None。
+pub fn sheet_regions(over: &Image) -> Option<Vec<Rect>> {
+    let grid = DiffGrid::new(over, None)?;
+    if grid.coverage(24.0) > SHEET_MAX_COVERAGE {
+        return None;
+    }
+    let regions = grid.regions(24.0);
+    (!regions.is_empty()).then_some(regions)
+}
+
+/// 整屏高亮图与底图相比得到恰好 `expected` 块时的各块。
+pub fn regions_with_count(over: &Image, base: &Image, expected: usize) -> Option<Vec<Rect>> {
+    let grid = DiffGrid::new(over, Some(base))?;
+    THRESHOLDS.iter().map(|&t| grid.regions(t)).find(|r| r.len() == expected)
+}
+
+/// `ask\` 确认页的按钮，按阅读顺序。第一个是“继续”一侧，最后一个是“返回／另一选项”一侧。
+///
+/// 有 `*Blur.png`（各按钮的常态图）时，只保留底图上已经画着常态按钮的那些：
+/// 其余按钮属于要满足条件才出现的选项。
+pub fn ask_buttons(over: &Image, base: &Image, blur: Option<&Image>) -> Option<Vec<Rect>> {
+    let mut buttons = match sheet_regions(over) {
+        Some(r) => r,
+        None => {
+            let grid = DiffGrid::new(over, Some(base))?;
+            grid.regions(20.0)
+        }
+    };
+    if let Some(blur) = blur {
+        let shown: Vec<Rect> = buttons.iter().copied().filter(|r| same_fraction(base, blur, *r) >= 0.8).collect();
+        if !shown.is_empty() {
+            buttons = shown;
+        }
+    }
+    reading_order(&mut buttons);
+    (!buttons.is_empty()).then_some(buttons)
+}
+/// 区域内两张图几乎相同（差异 < 16）的像素比例。
+fn same_fraction(a: &Image, b: &Image, r: Rect) -> f32 {
+    if a.w != b.w || a.h != b.h || a.w == 0 {
+        return 0.0;
+    }
+    let sx = a.w as f32 / a.logical_w.max(1.0);
+    let sy = a.h as f32 / a.logical_h.max(1.0);
+    let (x0, y0) = ((r[0] * sx) as u32, (r[1] * sy) as u32);
+    let (x1, y1) = (((r[2] * sx) as u32).min(a.w), ((r[3] * sy) as u32).min(a.h));
+    let (mut same, mut total) = (0u32, 0u32);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            total += 1;
+            if pdiff(px(a, x, y), px(b, x, y)) < 16.0 {
+                same += 1;
+            }
+        }
+    }
+    same as f32 / total.max(1) as f32
+}
+
+/// 路线选择页上一排 `expected` 根竖条（从左到右）。竖条顶边对齐、宽度相近；
+/// 高亮只出现在立绘以外的部分，所以先按列合并，再把一排统一成同样的上下边。
+pub fn route_bars(over: &Image, base: &Image, expected: usize) -> Option<Vec<Rect>> {
+    if expected == 0 {
+        return None;
+    }
+    let grid = DiffGrid::new(over, Some(base))?;
+    for t in THRESHOLDS {
+        let columns = merge_columns(grid.regions(t));
+        for anchor in &columns {
+            let mut row: Vec<Rect> = columns
+                .iter()
+                .copied()
+                .filter(|r| {
+                    let w = r[2] - r[0];
+                    let aw = anchor[2] - anchor[0];
+                    (r[1] - anchor[1]).abs() <= 12.0 && (w - aw).abs() <= 0.25 * aw
+                })
+                .collect();
+            if row.len() != expected {
+                continue;
+            }
+            let top = row.iter().map(|r| r[1]).fold(f32::MAX, f32::min);
+            let bottom = row.iter().map(|r| r[3]).fold(0.0, f32::max);
+            for r in &mut row {
+                r[1] = top;
+                r[3] = bottom;
+            }
+            row.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            return Some(row);
+        }
+    }
+    None
+}
+
+/// exe 脚本表里的一项（只认游戏里确实存在的脚本）。`bang` 是原程序加在名字前的 `!` 标记。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableEntry {
+    pub bang: bool,
+    pub script: String,
+}
+
+/// PE 文件里虚拟地址到文件偏移的换算。
+struct PeMap {
+    image_base: u64,
+    pointer: usize,
+    /// (虚拟地址, 虚拟大小, 文件偏移, 文件内大小)
+    sections: Vec<(u64, u64, usize, usize)>,
+}
+impl PeMap {
+    fn parse(exe: &[u8]) -> Option<Self> {
+        let u16_at = |o: usize| exe.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+        let u32_at = |o: usize| exe.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        if exe.get(0..2)? != b"MZ" {
+            return None;
+        }
+        let pe = u32_at(0x3c)? as usize;
+        if exe.get(pe..pe + 4)? != b"PE\0\0" {
+            return None;
+        }
+        let count = u16_at(pe + 6)? as usize;
+        let opt = pe + 24;
+        let opt_size = u16_at(pe + 20)? as usize;
+        let (image_base, pointer) = match u16_at(opt)? {
+            0x10b => (u32_at(opt + 28)? as u64, 4),
+            0x20b => (u32_at(opt + 24)? as u64 | (u32_at(opt + 28)? as u64) << 32, 8),
+            _ => return None,
+        };
+        let sections = (0..count)
+            .filter_map(|k| {
+                let h = opt + opt_size + k * 40;
+                Some((u32_at(h + 12)? as u64, u32_at(h + 8)? as u64, u32_at(h + 20)? as usize, u32_at(h + 16)? as usize))
+            })
+            .collect();
+        Some(Self { image_base, pointer, sections })
+    }
+    fn offset(&self, va: u64) -> Option<usize> {
+        let rva = va.checked_sub(self.image_base)?;
+        self.sections.iter().find_map(|&(v, vsize, raw, rsize)| {
+            let d = rva.checked_sub(v)?;
+            (d < vsize.max(rsize as u64) && (d as usize) < rsize).then(|| raw + d as usize)
+        })
+    }
+}
+
+/// exe 里的脚本表：连续的指针，每个都指向一个游戏里存在的 `.sc` 文件名（可带 `!`）。只保留 2 项以上的表。
+pub fn script_tables(exe: &[u8], scripts: &[String]) -> Vec<Vec<TableEntry>> {
+    let Some(pe) = PeMap::parse(exe) else { return Vec::new() };
+    let find = |name: &str| scripts.iter().find(|s| s.eq_ignore_ascii_case(name)).cloned();
+    let entry_at = |o: usize| -> Option<TableEntry> {
+        let bytes = exe.get(o..o + pe.pointer)?;
+        let va = bytes.iter().rev().fold(0u64, |acc, &b| acc << 8 | b as u64);
+        let start = pe.offset(va)?;
+        let len = exe.get(start..)?.iter().take(64).position(|&b| b == 0)?;
+        let text = std::str::from_utf8(&exe[start..start + len]).ok()?;
+        if !text.to_ascii_lowercase().ends_with(".sc") {
+            return None;
+        }
+        let bang = text.starts_with('!');
+        Some(TableEntry { bang, script: find(text.trim_start_matches('!'))? })
+    };
+    let mut tables = Vec::new();
+    for (raw, size) in pe.sections.iter().map(|s| (s.2, s.3)) {
+        let mut current: Vec<TableEntry> = Vec::new();
+        let mut o = raw;
+        while o + pe.pointer <= (raw + size).min(exe.len()) {
+            match entry_at(o) {
+                Some(e) => current.push(e),
+                None => {
+                    if current.len() >= 2 {
+                        tables.push(std::mem::take(&mut current));
+                    }
+                    current.clear();
+                }
+            }
+            o += pe.pointer;
+        }
+        if current.len() >= 2 {
+            tables.push(current);
+        }
+    }
+    tables
+}
+
+/// 在 exe 里找一张由 `n` 个矩形（int32 左、上、右、下）组成的表，每个矩形与推导出的某一块
+/// （各不相同）互相包含对方中心。返回第 k 项对应 `targets` 的下标。
+pub fn find_rect_table(exe: &[u8], targets: &[Rect], n: usize) -> Option<Vec<usize>> {
+    if n < 2 || n > targets.len() || exe.len() < n * 16 {
+        return None;
+    }
+    let read = |o: usize| i32::from_le_bytes([exe[o], exe[o + 1], exe[o + 2], exe[o + 3]]) as f32;
+    let quad = |o: usize| -> Option<Rect> {
+        let r = [read(o), read(o + 4), read(o + 8), read(o + 12)];
+        (r[0] >= 0.0 && r[1] >= 0.0 && r[0] < r[2] && r[1] < r[3] && r[2] <= 8192.0 && r[3] <= 8192.0).then_some(r)
+    };
+    let matches = |q: Rect, t: Rect| center_in(q, t) && center_in(t, q);
+    let mut offset = 0;
+    while offset + n * 16 <= exe.len() {
+        let mut order = Vec::with_capacity(n);
+        for k in 0..n {
+            let Some(q) = quad(offset + k * 16) else { break };
+            let Some(j) = (0..targets.len()).find(|&j| !order.contains(&j) && matches(q, targets[j])) else { break };
+            order.push(j);
+        }
+        if order.len() == n {
+            return Some(order);
+        }
+        offset += 4;
+    }
+    None
+}
+
+/// 推导出的路线选择数据，按原程序的路线顺序。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Route {
+    pub hit: Rect,
+    /// 从头开始的脚本。
+    pub script: String,
+    /// 有体验版内容可跳过时，跳过后的脚本。
+    pub skip_script: Option<String>,
+}
+
+fn stem_letters(name: &str) -> &str {
+    let stem = name.rsplit_once('.').map_or(name, |(s, _)| s);
+    stem.trim_end_matches(|c: char| c.is_ascii_digit())
+}
+
+/// exe 里的路线脚本表：同样长度的两张表，一张全部带 `!`（从头开始），
+/// 另一张不带（跳过体验版内容之后），逐项去掉末尾编号后同名。
+pub fn route_tables(tables: &[Vec<TableEntry>], is_recall: impl Fn(&str) -> bool) -> Option<(Vec<String>, Vec<Option<String>>)> {
+    let fresh = tables.iter().find(|t| t.iter().all(|e| e.bang && !is_recall(&e.script)))?;
+    let starts: Vec<String> = fresh.iter().map(|e| e.script.clone()).collect();
+    let skips = tables
+        .iter()
+        .find(|t| {
+            t.len() == fresh.len()
+                && t.iter().all(|e| !e.bang)
+                && t.iter().zip(fresh).all(|(a, b)| stem_letters(&a.script).eq_ignore_ascii_case(stem_letters(&b.script)))
+        })
+        .map(|t| {
+            t.iter()
+                .zip(&starts)
+                .map(|(e, s)| (!e.script.eq_ignore_ascii_case(s)).then(|| e.script.clone()))
+                .collect()
+        })
+        .unwrap_or_else(|| vec![None; starts.len()]);
+    Some((starts, skips))
+}
+
+/// 没有 exe 时按命名推路线：`<前缀><路线字母><编号>.sc`，同一前缀下有 `count` 个字母的那组。
+/// 每条路线取编号最小的脚本开始；最小编号是 00（体验版收录部分）时，跳过后从下一个编号开始。
+pub fn routes_by_name(scripts: &[String], count: usize) -> Option<(Vec<String>, Vec<Option<String>>)> {
+    use std::collections::BTreeMap;
+    let mut groups: BTreeMap<String, BTreeMap<char, Vec<(u32, String)>>> = BTreeMap::new();
+    for s in scripts {
+        let lower = s.to_ascii_lowercase();
+        let Some(stem) = lower.strip_suffix(".sc") else { continue };
+        let digits = stem.len() - stem.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+        if digits == 0 || digits == stem.len() {
+            continue;
+        }
+        let (head, num) = stem.split_at(stem.len() - digits);
+        let Some(letter) = head.chars().last().filter(|c| c.is_ascii_alphabetic()) else { continue };
+        let prefix = &head[..head.len() - 1];
+        if prefix.is_empty() || !prefix.chars().all(|c| c.is_ascii_alphabetic()) {
+            continue;
+        }
+        groups.entry(prefix.to_owned()).or_default().entry(letter).or_default().push((num.parse().unwrap_or(u32::MAX), s.clone()));
+    }
+    let routes = groups.into_values().find(|g| g.len() == count)?;
+    let mut starts = Vec::new();
+    let mut skips = Vec::new();
+    for mut list in routes.into_values() {
+        list.sort();
+        starts.push(list[0].1.clone());
+        skips.push((list[0].0 == 0 && list.len() > 1).then(|| list[1].1.clone()));
+    }
+    Some((starts, skips))
+}
+
+/// 推导出的回想版面：各块与对应脚本，以及 EXIT。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecallBoard {
+    pub slots: Vec<(Rect, String)>,
+    pub exit: Rect,
+}
+
+/// exe 里的回想脚本表：恰好包含游戏全部回想脚本、各一次的那一张
+/// （只列出一部分的表是别的用途，例如前奏诗 exe 里的两项表）。
+pub fn recall_table(tables: &[Vec<TableEntry>], scripts: &[String], is_recall: impl Fn(&str) -> bool) -> Option<Vec<String>> {
+    let all = scripts.iter().filter(|s| is_recall(s)).count();
+    tables
+        .iter()
+        .find(|t| {
+            t.len() == all
+                && t.iter().all(|e| is_recall(&e.script))
+                && t.iter().enumerate().all(|(i, e)| !t[..i].iter().any(|o| o.script.eq_ignore_ascii_case(&e.script)))
+        })
+        .map(|t| t.iter().map(|e| e.script.clone()).collect())
+}
+
+/// 把推导出的 `scripts.len() + 1` 块分给各脚本和 EXIT。`order` 是 exe 矩形表给出的对应关系；
+/// 没有时按列排（左上到右下），面积最小的一块当作 EXIT。
+pub fn assign_recall(mut regions: Vec<Rect>, scripts: &[String], order: Option<Vec<usize>>) -> Option<RecallBoard> {
+    if regions.len() != scripts.len() + 1 {
+        return None;
+    }
+    if let Some(order) = order.filter(|o| o.len() == scripts.len()) {
+        let exit_index = (0..regions.len()).find(|i| !order.contains(i))?;
+        let slots = order.iter().zip(scripts).map(|(&i, s)| (regions[i], s.clone())).collect();
+        return Some(RecallBoard { slots, exit: regions[exit_index] });
+    }
+    let exit_index = (0..regions.len()).min_by(|&a, &b| area(regions[a]).total_cmp(&area(regions[b])))?;
+    let exit = regions.remove(exit_index);
+    column_order(&mut regions);
+    Some(RecallBoard { slots: regions.into_iter().zip(scripts.iter().cloned()).collect(), exit })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image(w: u32, h: u32, fill: [u8; 4]) -> Image {
+        Image { w, h, logical_w: w as f32, logical_h: h as f32, offsets: [0; 4], rgba: fill.repeat((w * h) as usize) }
+    }
+    fn paint(img: &mut Image, r: [u32; 4], c: [u8; 4]) {
+        for y in r[1]..r[3] {
+            for x in r[0]..r[2] {
+                let i = ((y * img.w + x) * 4) as usize;
+                img.rgba[i..i + 4].copy_from_slice(&c);
+            }
+        }
+    }
+    fn close(a: Rect, b: [f32; 4]) -> bool {
+        (0..4).all(|i| (a[i] - b[i]).abs() <= 4.0)
+    }
+
+    #[test]
+    fn sheet_buttons_are_found_on_a_plain_background_in_reading_order() {
+        let mut over = image(320, 180, [255, 255, 255, 255]);
+        paint(&mut over, [200, 100, 300, 160], [10, 120, 200, 255]);
+        paint(&mut over, [20, 100, 120, 160], [10, 120, 200, 255]);
+        let base = image(320, 180, [0, 0, 0, 255]);
+        let b = ask_buttons(&over, &base, None).unwrap();
+        assert_eq!(b.len(), 2);
+        assert!(close(b[0], [20.0, 100.0, 120.0, 160.0]) && close(b[1], [200.0, 100.0, 300.0, 160.0]), "{b:?}");
+    }
+
+    #[test]
+    fn ask_keeps_only_buttons_already_drawn_on_the_base() {
+        let mut over = image(320, 180, [255, 255, 255, 255]);
+        let mut blur = image(320, 180, [255, 255, 255, 255]);
+        let mut base = image(320, 180, [40, 80, 160, 255]);
+        for r in [[0, 0, 80, 60], [240, 0, 320, 60], [120, 120, 200, 180]] {
+            paint(&mut over, r, [250, 250, 90, 255]);
+            paint(&mut blur, r, [90, 90, 90, 255]);
+        }
+        // 底图上只画着第一个和第三个按钮的常态。
+        paint(&mut base, [0, 0, 80, 60], [90, 90, 90, 255]);
+        paint(&mut base, [120, 120, 200, 180], [90, 90, 90, 255]);
+        let b = ask_buttons(&over, &base, Some(&blur)).unwrap();
+        assert_eq!(b.len(), 2, "{b:?}");
+        assert!(close(b[0], [0.0, 0.0, 80.0, 60.0]) && close(b[1], [120.0, 120.0, 200.0, 180.0]), "{b:?}");
+    }
+
+    #[test]
+    fn full_screen_highlight_is_compared_with_the_base_and_merged() {
+        let base = image(400, 240, [60, 30, 30, 255]);
+        let mut over = base.clone();
+        paint(&mut over, [20, 20, 120, 200], [200, 160, 160, 255]);
+        paint(&mut over, [140, 20, 240, 100], [200, 160, 160, 255]);
+        paint(&mut over, [140, 110, 240, 200], [200, 160, 160, 255]);
+        // EXIT 由几个分开的字母组成，间隔很小，应合成一块。
+        for x in [300u32, 320, 340, 360] {
+            paint(&mut over, [x, 200, x + 16, 232], [250, 230, 80, 255]);
+        }
+        paint(&mut over, [380, 0, 382, 2], [255, 255, 255, 255]);
+        let r = regions_with_count(&over, &base, 4).unwrap();
+        let board = assign_recall(r, &["a.sc".into(), "b.sc".into(), "c.sc".into()], None).unwrap();
+        assert!(close(board.exit, [300.0, 200.0, 376.0, 232.0]), "{board:?}");
+        assert_eq!(board.slots[0].1, "a.sc");
+        assert!(close(board.slots[1].0, [140.0, 20.0, 240.0, 100.0]));
+        assert!(close(board.slots[2].0, [140.0, 108.0, 240.0, 200.0]));
+    }
+
+    #[test]
+    fn route_bars_are_rebuilt_from_fragments_into_one_aligned_row() {
+        let base = image(640, 360, [230, 230, 230, 255]);
+        let mut over = base.clone();
+        for (i, x) in [100u32, 220, 340].into_iter().enumerate() {
+            // 每根竖条只有立绘以外的部分有高亮，切成上下几段，下沿也不齐。
+            paint(&mut over, [x, 60, x + 90, 120], [90, 220, 230, 255]);
+            paint(&mut over, [x + 60, 150, x + 90, 250 + i as u32 * 20], [90, 220, 230, 255]);
+        }
+        // 左边一条更高、顶边不同的“START”装饰不属于这一排。
+        paint(&mut over, [20, 40, 80, 360], [250, 120, 60, 255]);
+        let bars = route_bars(&over, &base, 3).unwrap();
+        assert_eq!(bars.len(), 3);
+        assert!(close(bars[0], [100.0, 60.0, 190.0, 292.0]), "{bars:?}");
+        assert!(bars.iter().all(|b| b[1] == bars[0][1] && b[3] == bars[0][3]));
+    }
+
+    /// 合成一个最小的 PE32：一个节，节内放字符串、指针表和矩形表。
+    fn tiny_pe(body: impl FnOnce(&mut Vec<u8>, u32) -> ()) -> Vec<u8> {
+        const BASE: u32 = 0x400000;
+        const RVA: u32 = 0x1000;
+        const RAW: u32 = 0x200;
+        let mut exe = vec![0u8; RAW as usize];
+        exe[0..2].copy_from_slice(b"MZ");
+        exe[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        exe[0x40..0x44].copy_from_slice(b"PE\0\0");
+        exe[0x46..0x48].copy_from_slice(&1u16.to_le_bytes());
+        exe[0x54..0x56].copy_from_slice(&0xe0u16.to_le_bytes());
+        let opt = 0x58;
+        exe[opt..opt + 2].copy_from_slice(&0x10bu16.to_le_bytes());
+        exe[opt + 28..opt + 32].copy_from_slice(&BASE.to_le_bytes());
+        let mut section = Vec::new();
+        body(&mut section, BASE + RVA);
+        let h = opt + 0xe0;
+        exe[h + 8..h + 12].copy_from_slice(&(section.len() as u32).to_le_bytes());
+        exe[h + 12..h + 16].copy_from_slice(&RVA.to_le_bytes());
+        exe[h + 16..h + 20].copy_from_slice(&(section.len() as u32).to_le_bytes());
+        exe[h + 20..h + 24].copy_from_slice(&RAW.to_le_bytes());
+        exe.extend_from_slice(&section);
+        exe
+    }
+
+    #[test]
+    fn script_and_rect_tables_are_read_from_the_executable() {
+        let scripts: Vec<String> = ["FDA00.sc", "FDA01.sc", "FDB01.sc", "memA.sc", "memB.sc"].map(String::from).to_vec();
+        let exe = tiny_pe(|sec, va| {
+            let put = |sec: &mut Vec<u8>, text: &str| -> u32 {
+                let at = va + sec.len() as u32;
+                sec.extend_from_slice(text.as_bytes());
+                sec.push(0);
+                while sec.len() % 4 != 0 {
+                    sec.push(0);
+                }
+                at
+            };
+            // 字符串的存放顺序与表里的顺序无关。
+            let names = ["!memA.sc", "FDB01.sc", "!FDA00.sc", "FDA01.sc", "!memB.sc", "!FDB01.sc", "other.txt"];
+            let at: Vec<u32> = names.iter().map(|n| put(sec, n)).collect();
+            let va_of = |n: &str| at[names.iter().position(|x| *x == n).unwrap()];
+            for table in [&["FDA01.sc", "FDB01.sc"][..], &["!FDA00.sc", "!FDB01.sc"], &["other.txt"], &["!memB.sc", "!memA.sc"]] {
+                for n in table {
+                    sec.extend_from_slice(&va_of(n).to_le_bytes());
+                }
+                sec.extend_from_slice(&0u32.to_le_bytes());
+            }
+            for q in [[300, 0, 400, 100], [0, 0, 100, 100]] {
+                for v in q {
+                    sec.extend_from_slice(&(v as i32).to_le_bytes());
+                }
+            }
+        });
+        let tables = script_tables(&exe, &scripts);
+        assert_eq!(tables.len(), 3, "{tables:?}");
+        let is_recall = |s: &str| s.to_ascii_lowercase().starts_with("mem");
+        let (starts, skips) = route_tables(&tables, is_recall).unwrap();
+        assert_eq!(starts, ["FDA00.sc", "FDB01.sc"]);
+        assert_eq!(skips, [Some("FDA01.sc".to_owned()), None]);
+        assert_eq!(recall_table(&tables, &scripts, is_recall).unwrap(), ["memB.sc", "memA.sc"]);
+        let order = find_rect_table(&exe, &[[2.0, 3.0, 98.0, 97.0], [304.0, 2.0, 398.0, 99.0]], 2).unwrap();
+        assert_eq!(order, [1, 0]);
+    }
+
+    #[test]
+    fn routes_fall_back_to_script_naming_without_an_executable() {
+        let scripts: Vec<String> = ["test.sc", "FDA00.sc", "FDA01.sc", "FDA02.sc", "FDB01.sc", "FDB02.sc", "memA.sc", "memE1.sc"]
+            .map(String::from)
+            .to_vec();
+        let (starts, skips) = routes_by_name(&scripts, 2).unwrap();
+        assert_eq!(starts, ["FDA00.sc", "FDB01.sc"]);
+        assert_eq!(skips, [Some("FDA01.sc".to_owned()), None]);
+        assert!(routes_by_name(&scripts, 5).is_none());
+    }
+
+    /// 用真实的 genesis 素材核对：通用推导与原先手写的作品表（取自 exe 数据段）一致。
+    /// 需要本机游戏目录，设置 `MINORI_GENESIS_DIR` 后才运行。
+    #[test]
+    fn genesis_derivation_matches_the_former_hand_written_table() {
+        let Ok(dir) = std::env::var("MINORI_GENESIS_DIR") else {
+            eprintln!("跳过：未设置 MINORI_GENESIS_DIR");
+            return;
+        };
+        let vfs = crate::vfs::Vfs::open(&dir).expect("打开 genesis");
+        let img = |n: &str| vfs.image(n).unwrap_or_else(|| panic!("缺 {n}"));
+        let scripts = vfs.script_names();
+        let exe = vfs.game_executables().into_iter().next().expect("游戏目录里有 exe");
+        let tables = script_tables(&exe, &scripts);
+        let is_recall = crate::flashback::is_flashback_script;
+        let rect = |r: [u16; 4]| r.map(f32::from);
+        let near = |a: Rect, b: Rect| (0..4).all(|i| (a[i] - b[i]).abs() <= 8.0);
+
+        // 路线：原表 A..F 的竖条、开始脚本与跳过脚本。
+        let expected_routes = [
+            ([980, 240, 1100, 676], "FDA00.sc", Some("FDA01.sc")),
+            ([452, 240, 572, 676], "FDB00.sc", Some("FDB01.sc")),
+            ([716, 240, 836, 676], "FDC00.sc", Some("FDC01.sc")),
+            ([584, 240, 704, 676], "FDD01.sc", None),
+            ([848, 240, 968, 676], "FDE01.sc", None),
+            ([1112, 240, 1236, 676], "FDF01.sc", None),
+        ];
+        let (starts, skips) = route_tables(&tables, is_recall).expect("exe 路线脚本表");
+        let bars = route_bars(&img("topmenu/SelectRouteOver.png"), &img("topmenu/SelectRoute.png"), starts.len()).expect("竖条");
+        let order = find_rect_table(&exe, &bars, bars.len()).expect("exe 竖条矩形表");
+        assert_eq!(starts.len(), expected_routes.len());
+        for (k, (hit, script, skip)) in expected_routes.iter().enumerate() {
+            assert!(near(bars[order[k]], rect(*hit)), "路线 {k}: {:?} vs {hit:?}", bars[order[k]]);
+            assert!(starts[k].eq_ignore_ascii_case(script), "{} vs {script}", starts[k]);
+            assert_eq!(skips[k].as_deref().map(str::to_ascii_lowercase), skip.map(str::to_ascii_lowercase));
+        }
+        // 没有 exe 时的兜底顺序（作品表）与 exe 矩形表给出的对应一致。
+        let fallback = vfs.profile().fallback_ui.expect("genesis 兜底顺序");
+        for (k, start) in starts.iter().enumerate() {
+            let screen = fallback.route_screen_order.iter().position(|f| f.eq_ignore_ascii_case(start));
+            assert_eq!(screen, Some(order[k]), "兜底顺序与 exe 不符：{start}");
+        }
+        // 没有 exe 时按命名推出的脚本也一样。
+        let (n_starts, n_skips) = routes_by_name(&scripts, 6).expect("按命名");
+        let lower = |v: &[String]| v.iter().map(|s| s.to_ascii_lowercase()).collect::<Vec<_>>();
+        assert_eq!(lower(&n_starts), lower(&starts));
+        assert_eq!(n_skips.iter().map(|s| s.as_ref().map(|s| s.to_ascii_lowercase())).collect::<Vec<_>>(),
+                   skips.iter().map(|s| s.as_ref().map(|s| s.to_ascii_lowercase())).collect::<Vec<_>>());
+
+        // askRoute：常态显示的两个按钮，[0] 从头开始、[1] 返回。
+        let ask = ask_buttons(&img("ask/askRouteOver.png"), &img("ask/askRouteBase.png"), vfs.image("ask/askRouteBlur.png").as_deref()).unwrap();
+        assert_eq!(ask.len(), 2, "{ask:?}");
+        assert!(near(ask[0], [0.0, 0.0, 212.0, 180.0]) && near(ask[1], [568.0, 540.0, 716.0, 720.0]), "{ask:?}");
+        // askRecall / askContinue：与原程序通用确认页的左右按钮一致。
+        for name in ["askRecall", "askContinue"] {
+            let b = ask_buttons(&img(&format!("ask/{name}Over.png")), &img(&format!("ask/{name}.png")), None).unwrap();
+            assert_eq!(b.len(), 2, "{name}: {b:?}");
+            // 原程序通用确认页左右按钮（.data 0x54a568）。
+            assert!(near(b[0], [128.0, 480.0, 512.0, 656.0]) && near(b[1], [768.0, 480.0, 1152.0, 656.0]), "{name}: {b:?}");
+        }
+
+        // 回想：8 块与脚本的对应、EXIT。
+        let expected_recall = [
+            ([40, 40, 232, 532], "memB.sc"),
+            ([240, 40, 436, 532], "memD.sc"),
+            ([444, 40, 640, 532], "memC.sc"),
+            ([644, 40, 840, 228], "memE1.sc"),
+            ([644, 236, 840, 532], "memE2.sc"),
+            ([848, 40, 1044, 532], "memA.sc"),
+            ([1048, 40, 1248, 252], "memF1.sc"),
+            ([1048, 256, 1248, 532], "memF2.sc"),
+        ];
+        let recall = recall_table(&tables, &scripts, is_recall).expect("exe 回想脚本表");
+        let regions = regions_with_count(&img("memories/recall/recallOver.png"), &img("memories/recall/recall.png"), recall.len() + 1).expect("回想各块");
+        assert!(recall.iter().zip(fallback.recall_column_order).all(|(a, b)| a.eq_ignore_ascii_case(b)), "回想兜底顺序与 exe 不符");
+        let order = find_rect_table(&exe, &regions, recall.len());
+        assert!(order.is_some(), "exe 回想矩形表");
+        let board = assign_recall(regions.clone(), &recall, order).unwrap();
+        // 不靠 exe 矩形表、只按列排的退路也得到同样结果。
+        let by_column = assign_recall(regions, &recall, None).unwrap();
+        for b in [&board, &by_column] {
+            for (k, (hit, script)) in expected_recall.iter().enumerate() {
+                assert!(near(b.slots[k].0, rect(*hit)), "回想 {k}: {:?} vs {hit:?}", b.slots[k].0);
+                assert!(b.slots[k].1.eq_ignore_ascii_case(script));
+            }
+            assert!(near(b.exit, [1116.0, 580.0, 1248.0, 644.0]), "{:?}", b.exit);
+        }
+    }
+}

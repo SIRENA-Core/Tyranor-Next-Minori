@@ -592,6 +592,20 @@ impl Vfs {
         self.patches.get(group)?.iter().rev().find(|arc| arc.find(name).is_some())
     }
     pub fn profile(&self) -> &crate::profile::GameProfile { &self.profile }
+    /// 游戏目录里的 exe（原程序），按文件大小从大到小，最多读 64 MiB 的文件。
+    /// 只读，用来查原程序数据段里的脚本表、布局表；读不到时返回空。
+    pub fn game_executables(&self) -> Vec<Vec<u8>> {
+        let Ok(dir) = fs::read_dir(&self.root) else { return Vec::new() };
+        let mut found: Vec<(u64, PathBuf)> = dir
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")))
+            .filter_map(|p| Some((fs::metadata(&p).ok()?.len(), p)))
+            .filter(|(len, _)| *len <= 64 << 20)
+            .collect();
+        found.sort_by(|a, b| b.0.cmp(&a.0));
+        found.into_iter().filter_map(|(_, p)| fs::read(p).ok()).collect()
+    }
     pub fn has_override(&self) -> bool {
         self.override_mount.is_some()
     }

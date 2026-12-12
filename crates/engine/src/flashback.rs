@@ -51,7 +51,7 @@ pub fn discover_flashbacks(scripts: &[String], sys_entries: &[String]) -> Vec<Fl
         .collect()
 }
 
-fn is_flashback_script(name: &str) -> bool {
+pub(crate) fn is_flashback_script(name: &str) -> bool {
     let low = name.to_ascii_lowercase();
     if !low.ends_with(".sc") || low == "memop.sc" || low == "recall.sc" {
         return false;
@@ -84,6 +84,10 @@ pub struct FlashbackMenu {
     pub fade: u8,
     closing: bool,
     pub dead: bool,
+    /// 作品自带回想版面（`memories\\recall\\recall.png`）上的各块与脚本；为空时用通用列表。
+    /// 版面模式下 `hover` 指块序号，等于块数时指 EXIT。
+    pub board: Vec<([f32; 4], String)>,
+    pub board_exit: [f32; 4],
 }
 
 impl FlashbackMenu {
@@ -98,7 +102,20 @@ impl FlashbackMenu {
             fade: 0,
             closing: false,
             dead: false,
+            board: Vec::new(),
+            board_exit: [0.0; 4],
         }
+    }
+    pub fn open_board(board: Vec<([f32; 4], String)>, exit: [f32; 4], hd: bool) -> Self {
+        Self { board, board_exit: exit, ..Self::open(Vec::new(), hd) }
+    }
+    /// 版面模式下指针所在的块（等于块数表示 EXIT）。
+    pub fn board_at(&self, x: f32, y: f32) -> Option<usize> {
+        let inside = |r: &[f32; 4]| x >= r[0] && x < r[2] && y >= r[1] && y < r[3];
+        self.board
+            .iter()
+            .position(|(r, _)| inside(r))
+            .or_else(|| inside(&self.board_exit).then_some(self.board.len()))
     }
 
     pub fn page_entry(&self, cell: usize) -> Option<&FlashbackEntry> {
