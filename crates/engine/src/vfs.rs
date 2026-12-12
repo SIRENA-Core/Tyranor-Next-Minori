@@ -867,6 +867,11 @@ impl Vfs {
         if name.eq_ignore_ascii_case("~select-hover") {
             return Some(Rc::new(Image { w: 1, h: 1, logical_w: 1.0, logical_h: 1.0, offsets: [0; 4], rgba: vec![56, 108, 180, 235] }));
         }
+        let name = if let Some(rest) = name.strip_prefix("[nolipsync:") {
+            rest.split_once(']').map(|(_, tail)| tail).unwrap_or(name)
+        } else {
+            name
+        };
         let direct_path = Path::new(name);
         let direct_file = direct_path.is_file();
         let canonical = if name.starts_with("~anif:") {

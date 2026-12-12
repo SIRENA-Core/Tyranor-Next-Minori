@@ -311,6 +311,44 @@ impl Host for EngineHost {
                     scene.walk = Some(crate::stage_fx::WalkScroll::new(arg_i(period), arg_i(speed)));
                 }
             }
+            "WScrollST" => {
+                let spec = e.name2.as_ref().map(ToString::to_string).unwrap_or_default();
+                let mut parts = spec.split(',');
+                let prefix = parts.next().unwrap_or("").trim();
+                let char_prefix = parts.next().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                let table_name = parts.next().map(str::trim).filter(|s| !s.is_empty() && *s != "*");
+                let overlay = (!prefix.is_empty() && prefix != "*").then(|| {
+                    ["_sc.png", "_ov.png", "_ml.png", "_ad.png"]
+                        .into_iter()
+                        .map(|suf| format!("{prefix}{suf}"))
+                        .find(|cand| self.image_loadable(cand))
+                }).flatten();
+                let sway_table = table_name
+                    .and_then(|name| {
+                        use crate::resource::{ResourceGroup, ResourceState};
+                        for group in [ResourceGroup::St, ResourceGroup::Sys, ResourceGroup::Bg] {
+                            if let ResourceState::Ready(bytes) = self.resources.request_bytes(group, name) {
+                                return Some(crate::stage_fx::WalkScroll::parse_sway_table(&bytes));
+                            }
+                        }
+                        None
+                    })
+                    .unwrap_or_default();
+                let period = e.ints.first().map(arg_i).unwrap_or(150);
+                let speed = e.ints.get(1).map(arg_i).unwrap_or(0);
+                let mut scene = self.scene.borrow_mut();
+                scene.end_effect();
+                let ratio = scene.wscroll2_ratio;
+                scene.walk = Some(crate::stage_fx::WalkScroll::new_st(
+                    prefix,
+                    char_prefix,
+                    overlay,
+                    sway_table,
+                    period,
+                    speed,
+                    ratio,
+                ));
+            }
             "fadeout" => self.scene.borrow_mut().fadeout_effect(),
             "end" | "*" => self.scene.borrow_mut().end_effect(),
             other => {
@@ -463,6 +501,10 @@ impl Host for EngineHost {
             let mut scene = self.scene.borrow_mut();
             scene.finder.set_seconds(seconds);
             scene.finder_written = scene.finder.seconds();
+        } else if name == "wscroll2Ratio" {
+            if let Ok(ratio) = value.trim().parse::<i64>() {
+                self.scene.borrow_mut().wscroll2_ratio = if ratio >= 1 { ratio } else { 5 };
+            }
         }
     }
     fn unknown(&mut self, raw: &Raw) {

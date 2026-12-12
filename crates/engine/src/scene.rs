@@ -801,6 +801,8 @@ pub struct Scene {
     pub pending_sounds: Vec<String>,
     /// 最近一次写回局部变量 `finderCounter` 的秒数。
     pub finder_written: i64,
+    /// `.set wscroll2Ratio = N` 给 `WScrollST` 指定的近/远景速比（默认 5）。
+    pub wscroll2_ratio: i64,
     /// 本帧处于快进（Ctrl 或跳过模式），由引擎每帧更新。
     pub skipping: bool,
 }
@@ -850,11 +852,14 @@ impl Default for Scene {
             snow2: None,
             pending_sounds: Vec::new(),
             finder_written: 0,
+            wscroll2_ratio: 5,
             skipping: false,
         }
     }
 }
 impl Scene {
+    pub(crate) const ACTIVE_CHARS_SAVE_KEY: &'static str = "host_ActiveChars";
+
     pub fn set_transition(&mut self, kind: i64, mask: Option<String>, frames: u32) {
         self.tr = TrSpec { kind, mask, frames };
     }
@@ -1839,6 +1844,12 @@ impl Scene {
                 Err(error) => log::warn!("无法恢复存档命名图层：{error}"),
             }
         }
+        if let Some(value) = system.get(Self::ACTIVE_CHARS_SAVE_KEY) {
+            match ron::from_str(value) {
+                Ok(chars) => s.active_chars = chars,
+                Err(error) => log::warn!("无法恢复存档活动立绘图层：{error}"),
+            }
+        }
         s
     }
     pub fn transition_alpha(&self) -> f32 {
@@ -1965,6 +1976,28 @@ mod compat_scene_tests {
         assert_eq!((st.sat,st.val,st.overlay.as_str()),(5,-8,"own.png"));
         assert_eq!(scene.frame.as_deref(),Some("finder.png"));
         assert_eq!(scene.finder.seconds(),1099);
+    }
+
+    #[test]
+    fn rebuild_restores_active_chars_such_as_filmnoise_overlay() {
+        let mut orig = super::Scene::default();
+        orig.char_load(-100, "filmnoise_ani_ml.png");
+        orig.char_pos(-100, 640, 0);
+        orig.stage("[sepia]ev01_1080a01.png", 0, 0);
+        assert!(orig.visible_stands().iter().any(|s| s.resource == "filmnoise_ani_ml.png"));
+
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("stage_BGFilename".into(), "[sepia]ev01_1080a01.png".into());
+        vars.insert(
+            super::Scene::ACTIVE_CHARS_SAVE_KEY.into(),
+            ron::to_string(&orig.active_chars).unwrap(),
+        );
+        let mut restored = super::Scene::rebuild_from_system(&vars);
+        assert!(restored.visible_stands().iter().any(|s| s.resource == "filmnoise_ani_ml.png"));
+        // 读档后继续执行 .char keep -100 + .stage 仍能保留噪点层。
+        restored.char_keep(-100);
+        restored.stage("next_bg.png", 0, 0);
+        assert!(restored.visible_stands().iter().any(|s| s.resource == "filmnoise_ani_ml.png"));
     }
 
     use super::*;

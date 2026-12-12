@@ -943,6 +943,106 @@ mod tests {
         assert!(routes_by_name(&scripts, 5).is_none());
     }
 
+    #[test]
+    fn synthetic_route_and_recall_end_to_end_derivation_works_with_and_without_exe() {
+        let scripts: Vec<String> = [
+            "test.sc", "RTA00.sc", "RTA01.sc", "RTB00.sc", "RTB01.sc", "RTC01.sc",
+            "memA.sc", "memB.sc", "memC.sc",
+        ]
+        .map(String::from)
+        .to_vec();
+        let is_recall = |s: &str| s.to_ascii_lowercase().starts_with("mem");
+
+        // 合成路线选择底图与高亮图：3 根并排竖条（顺序 B, C, A）。
+        let r_base = image(640, 360, [220, 220, 220, 255]);
+        let mut r_over = r_base.clone();
+        for x in [120u32, 260, 400] {
+            paint(&mut r_over, [x, 80, x + 90, 280], [60, 200, 220, 255]);
+        }
+        let bars = route_bars(&r_over, &r_base, 3).expect("合成路线竖条");
+        assert_eq!(bars.len(), 3);
+
+        // 合成回想底图与高亮图：3 块场景 + 1 块 EXIT。
+        let m_base = image(480, 300, [40, 25, 25, 255]);
+        let mut m_over = m_base.clone();
+        paint(&mut m_over, [20, 20, 140, 220], [210, 170, 160, 255]);
+        paint(&mut m_over, [160, 20, 280, 220], [210, 170, 160, 255]);
+        paint(&mut m_over, [300, 20, 420, 220], [210, 170, 160, 255]);
+        paint(&mut m_over, [360, 244, 460, 288], [240, 220, 80, 255]);
+        let regions = regions_with_count(&m_over, &m_base, 4).expect("合成回想区域");
+
+        // 合成 PE：声明路线表 A/B/C、跳过表、回想表（顺序 memC, memA, memB）以及对应的非顺序矩形表。
+        let exe = tiny_pe(|sec, va| {
+            let put = |sec: &mut Vec<u8>, text: &str| -> u32 {
+                let at = va + sec.len() as u32;
+                sec.extend_from_slice(text.as_bytes());
+                sec.push(0);
+                while sec.len() % 4 != 0 {
+                    sec.push(0);
+                }
+                at
+            };
+            let names = [
+                "!RTA00.sc", "!RTB00.sc", "!RTC01.sc",
+                "RTA01.sc", "RTB01.sc", "RTC01.sc",
+                "!memC.sc", "!memA.sc", "!memB.sc",
+            ];
+            let at: Vec<u32> = names.iter().map(|n| put(sec, n)).collect();
+            let va_of = |n: &str| at[names.iter().position(|x| *x == n).unwrap()];
+            for table in [
+                &["!RTA00.sc", "!RTB00.sc", "!RTC01.sc"][..],
+                &["RTA01.sc", "RTB01.sc", "RTC01.sc"],
+                &["!memC.sc", "!memA.sc", "!memB.sc"],
+            ] {
+                for n in table {
+                    sec.extend_from_slice(&va_of(n).to_le_bytes());
+                }
+                sec.extend_from_slice(&0u32.to_le_bytes());
+            }
+            // 路线竖条矩形表：A -> 最右(400), B -> 最左(120), C -> 中间(260)
+            for q in [[400, 80, 490, 280], [120, 80, 210, 280], [260, 80, 350, 280]] {
+                for v in q {
+                    sec.extend_from_slice(&(v as i32).to_le_bytes());
+                }
+            }
+            // 回想矩形表：memC -> 中(160), memA -> 右(300), memB -> 左(20)
+            for q in [[160, 20, 280, 220], [300, 20, 420, 220], [20, 20, 140, 220]] {
+                for v in q {
+                    sec.extend_from_slice(&(v as i32).to_le_bytes());
+                }
+            }
+        });
+
+        let tables = script_tables(&exe, &scripts);
+        let (starts, skips) = route_tables(&tables, is_recall).expect("PE 路线脚本表");
+        assert_eq!(starts, ["RTA00.sc", "RTB00.sc", "RTC01.sc"]);
+        assert_eq!(skips, [Some("RTA01.sc".into()), Some("RTB01.sc".into()), None]);
+        let route_order = find_rect_table(&exe, &bars, 3).expect("PE 路线矩形表");
+        assert_eq!(route_order, [2, 0, 1]);
+
+        let recall = recall_table(&tables, &scripts, is_recall).expect("PE 回想脚本表");
+        assert_eq!(recall, ["memC.sc", "memA.sc", "memB.sc"]);
+        let recall_order = find_rect_table(&exe, &regions, 3).expect("PE 回想矩形表");
+        let board_exe = assign_recall(regions.clone(), &recall, Some(recall_order)).expect("PE 映射回想");
+        assert_eq!(board_exe.slots[0].1, "memC.sc");
+        assert!(close(board_exe.slots[0].0, [160.0, 20.0, 280.0, 220.0]));
+        assert_eq!(board_exe.slots[1].1, "memA.sc");
+        assert!(close(board_exe.slots[1].0, [300.0, 20.0, 420.0, 220.0]));
+        assert_eq!(board_exe.slots[2].1, "memB.sc");
+        assert!(close(board_exe.slots[2].0, [20.0, 20.0, 140.0, 220.0]));
+        assert!(close(board_exe.exit, [360.0, 244.0, 460.0, 288.0]));
+
+        // 无 exe 时：路线按命名推导，回想退回按列映射。
+        let (fb_starts, fb_skips) = routes_by_name(&scripts, 3).expect("无 exe 路线命名推导");
+        assert_eq!(fb_starts, starts);
+        assert_eq!(fb_skips, skips);
+        let board_col = assign_recall(regions, &["memA.sc".into(), "memB.sc".into(), "memC.sc".into()], None)
+            .expect("无 exe 回想按列映射");
+        assert!(close(board_col.slots[0].0, [20.0, 20.0, 140.0, 220.0]));
+        assert!(close(board_col.slots[1].0, [160.0, 20.0, 280.0, 220.0]));
+        assert!(close(board_col.slots[2].0, [300.0, 20.0, 420.0, 220.0]));
+    }
+
     /// 用真实的 genesis 素材核对：通用推导与原先手写的作品表（取自 exe 数据段）一致。
     /// 需要本机游戏目录，设置 `MINORI_GENESIS_DIR` 后才运行。
     #[test]

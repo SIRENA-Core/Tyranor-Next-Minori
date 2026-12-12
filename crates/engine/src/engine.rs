@@ -3856,9 +3856,18 @@ impl Engine {
             body.variables.retain(|(key, _)| key != "frameParam");
             body.variables.push(("frameParam".into(), scene.finder.centis.to_string()));
         }
-        body.variables.retain(|(key, _)| key != crate::scene::NamedLayers::SAVE_KEY);
+        body.variables.retain(|(key, _)| {
+            key != crate::scene::NamedLayers::SAVE_KEY
+                && key != crate::scene::Scene::ACTIVE_CHARS_SAVE_KEY
+        });
         if !scene.named_layers.is_empty() {
             body.variables.push((crate::scene::NamedLayers::SAVE_KEY.into(), ron::to_string(&scene.named_layers)?));
+        }
+        if !scene.active_chars.is_empty() {
+            body.variables.push((
+                crate::scene::Scene::ACTIVE_CHARS_SAVE_KEY.into(),
+                ron::to_string(&scene.active_chars)?,
+            ));
         }
         drop(scene);
         let file = eden_formats::SaveFile {
@@ -6201,6 +6210,10 @@ impl Engine {
                 let scene = self.scene.borrow();
                 self.push_cg_patches(&scene, sprites);
             }
+        } else if let Some(far_name) = walk.and_then(|w| w.bg_far.as_deref()) {
+            let bg = crate::scene::BgSlot { name: far_name.to_owned(), win_x: 0, win_y: 0 };
+            let sprite = self.bg_sprite_alpha(&bg, alpha);
+            push_wrapped(sprites, sprite, walk.unwrap().far);
         }
         let (bg_x, bg_y) = stage.bg.as_ref().map(|b| (b.win_x as f32, b.win_y as f32)).unwrap_or((0.0, 0.0));
         for stand in &stage.stands {
@@ -6272,12 +6285,26 @@ impl Engine {
             } else {
                 let full_w = ol as f32 + img.logical_w + or as f32;
                 let draw_x = stand.x as f32 - full_w * 0.5 + ol as f32;
-                let draw_y = lh + stand.y_off as f32 - ob as f32 - img.logical_h;
+                let sway_y = walk
+                    .filter(|w| w.matches_char(&stand.resource))
+                    .map_or(0.0, |w| w.char_sway_y());
+                let draw_y = lh + stand.y_off as f32 - ob as f32 - img.logical_h + sway_y;
                 sprites.push(SpriteDraw {
                     image: stand.resource.clone(),
                     rect: [draw_x, draw_y, img.logical_w, img.logical_h],
                     uv: [0.0, 0.0, 1.0, 1.0],
                     color: [sa; 4],
+                });
+            }
+        }
+        if let Some(overlay) = walk.and_then(|w| w.overlay.as_deref()) {
+            if let Some(img) = self.resources.request_image(overlay).ready() {
+                let (tw, th) = img.logical_size();
+                sprites.push(SpriteDraw {
+                    image: overlay.to_owned(),
+                    rect: [0.0, 0.0, lw, lh],
+                    uv: [0.0, 0.0, lw.min(tw) / tw, lh.min(th) / th],
+                    color: [alpha; 4],
                 });
             }
         }

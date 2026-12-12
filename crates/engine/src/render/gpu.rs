@@ -28,7 +28,39 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, @l
 @fragment fn fs(in: VSOut) -> @location(0) vec4<f32> {
     return textureSample(tex, samp, in.uv) * in.color;
 }
+@fragment fn fs_multiply(in: VSOut) -> @location(0) vec4<f32> {
+    let p = textureSample(tex, samp, in.uv) * in.color;
+    return vec4<f32>(vec3<f32>(1.0) - vec3<f32>(p.a) + p.rgb, 1.0);
+}
 "#;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SpriteBlend {
+    Normal,
+    Screen,
+    Multiply,
+    Additive,
+}
+
+/// 按原程序 0x41cee0 规则根据资源文件名后缀判断混合模式：
+/// `_sc.png` 滤色、`_ml.png` 正片叠底、`_ad.png` 加法。
+pub(crate) fn sprite_blend(name: &str) -> SpriteBlend {
+    let base = crate::image_fx::base_name(name);
+    let len = base.len();
+    if len < 7 || !base.is_char_boundary(len - 7) {
+        return SpriteBlend::Normal;
+    }
+    let tail = &base[len - 7..];
+    if tail.eq_ignore_ascii_case("_sc.png") {
+        SpriteBlend::Screen
+    } else if tail.eq_ignore_ascii_case("_ml.png") {
+        SpriteBlend::Multiply
+    } else if tail.eq_ignore_ascii_case("_ad.png") {
+        SpriteBlend::Additive
+    } else {
+        SpriteBlend::Normal
+    }
+}
 const GLYPH_WGSL: &str = r#"
 struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec4<f32> };
 @vertex fn vs(@location(0) p: vec2<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>) -> VSOut {
@@ -248,6 +280,9 @@ pub struct Renderer {
     instance: wgpu::Instance,
     config: wgpu::SurfaceConfiguration,
     sprite_pipe: wgpu::RenderPipeline,
+    sprite_screen_pipe: wgpu::RenderPipeline,
+    sprite_multiply_pipe: wgpu::RenderPipeline,
+    sprite_add_pipe: wgpu::RenderPipeline,
     glyph_pipe: wgpu::RenderPipeline,
     mask_pipe: wgpu::RenderPipeline,
     movie_nv12_pipe_601: wgpu::RenderPipeline,
@@ -547,6 +582,60 @@ impl Renderer {
             wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
             "fs",
         );
+        let sprite_screen_pipe = make_pipe(
+            SPRITE_WGSL,
+            &tex_bgl,
+            &vb_layout,
+            wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::OneMinusDst,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            },
+            "fs",
+        );
+        let sprite_multiply_pipe = make_pipe(
+            SPRITE_WGSL,
+            &tex_bgl,
+            &vb_layout,
+            wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::Src,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            },
+            "fs_multiply",
+        );
+        let sprite_add_pipe = make_pipe(
+            SPRITE_WGSL,
+            &tex_bgl,
+            &vb_layout,
+            wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            },
+            "fs",
+        );
         let glyph_pipe = make_pipe(
             GLYPH_WGSL,
             &tex_bgl,
@@ -611,6 +700,9 @@ impl Renderer {
             instance,
             config,
             sprite_pipe,
+            sprite_screen_pipe,
+            sprite_multiply_pipe,
+            sprite_add_pipe,
             glyph_pipe,
             mask_pipe,
             movie_nv12_pipe_601,
@@ -1973,7 +2065,7 @@ impl Renderer {
             rpass.set_scissor_rect(sx, sy, sw.max(1), sh.max(1));
             rpass.set_vertex_buffer(0, self.vertex_buffer.as_ref().unwrap().slice(..));
             rpass.set_pipeline(&self.sprite_pipe);
-            let mut using_sprite_pipe = true;
+            let mut active_blend = Some(SpriteBlend::Normal);
             for (range, name) in sprite_ranges.iter().take(base_sprite_count) {
                 if let Some(movie_key) = name.strip_prefix(crate::layer_video::LAYER_MOVIE_PREFIX) {
                     if let Some(texture) = self.layer_movie_textures.get(movie_key) {
@@ -1993,13 +2085,19 @@ impl Renderer {
                             }
                         }
                         rpass.draw(range.start as u32..range.end as u32, 0..1);
-                        using_sprite_pipe = false;
+                        active_blend = None;
                     }
                     continue;
                 }
-                if !using_sprite_pipe {
-                    rpass.set_pipeline(&self.sprite_pipe);
-                    using_sprite_pipe = true;
+                let blend = sprite_blend(name);
+                if active_blend != Some(blend) {
+                    rpass.set_pipeline(match blend {
+                        SpriteBlend::Normal => &self.sprite_pipe,
+                        SpriteBlend::Screen => &self.sprite_screen_pipe,
+                        SpriteBlend::Multiply => &self.sprite_multiply_pipe,
+                        SpriteBlend::Additive => &self.sprite_add_pipe,
+                    });
+                    active_blend = Some(blend);
                 }
                 if let Some(t) = self.textures.get(name) {
                     rpass.set_bind_group(0, &t.bind, &[]);
@@ -2055,8 +2153,18 @@ impl Renderer {
                 rpass.draw(range.start as u32..range.end as u32, 0..1);
             }
             if base_sprite_count < sprite_ranges.len() {
-                rpass.set_pipeline(&self.sprite_pipe);
+                let mut active_blend = None;
                 for (range, name) in sprite_ranges.iter().skip(base_sprite_count) {
+                    let blend = sprite_blend(name);
+                    if active_blend != Some(blend) {
+                        rpass.set_pipeline(match blend {
+                            SpriteBlend::Normal => &self.sprite_pipe,
+                            SpriteBlend::Screen => &self.sprite_screen_pipe,
+                            SpriteBlend::Multiply => &self.sprite_multiply_pipe,
+                            SpriteBlend::Additive => &self.sprite_add_pipe,
+                        });
+                        active_blend = Some(blend);
+                    }
                     if let Some(t) = self.textures.get(name) {
                         rpass.set_bind_group(0, &t.bind, &[]);
                         rpass.draw(range.start as u32..range.end as u32, 0..1);
@@ -2073,6 +2181,29 @@ impl Renderer {
         }
         self.queue.submit([enc.finish()]);
         self.trim_texture_cache(&pinned);
+    }
+}
+
+#[cfg(test)]
+mod blend_tests {
+    use super::{sprite_blend, SpriteBlend};
+
+    #[test]
+    fn detects_blend_mode_from_resource_suffix_ignoring_case_and_fx() {
+        assert_eq!(sprite_blend("filmnoise_ani_ml.png"), SpriteBlend::Multiply);
+        assert_eq!(sprite_blend("robo_bg_ray_normal_ad.png"), SpriteBlend::Additive);
+        assert_eq!(sprite_blend("scroll\\bg01_SC.PNG"), SpriteBlend::Screen);
+        assert_eq!(sprite_blend("bg01.png"), SpriteBlend::Normal);
+        assert_eq!(sprite_blend("a.png"), SpriteBlend::Normal);
+        let fx = crate::image_fx::LayerFx {
+            kind: crate::image_fx::LayerKind::Stand,
+            sat: -10,
+            val: 5,
+            overlay: String::new(),
+            screen: String::new(),
+        };
+        let decorated = crate::image_fx::decorate("filmnoise_ani_ml.png", &fx);
+        assert_eq!(sprite_blend(&decorated), SpriteBlend::Multiply);
     }
 }
 
