@@ -24,6 +24,35 @@ pub const TRACK_NO_AT: [f32; 2] = [896.0, 39.0];
 pub const METER_RECT: [f32; 4] = [760.0, 270.0, 920.0, 345.0];
 pub const METER_BARS: usize = 20;
 pub const APPEND_INSTALLED: bool = false;
+/// 子目录界面族（`memories/music/`）：10 列曲目格、标题栏、四个播放键、EXIT 与音量滑块，
+/// 坐标取自原程序数据段。曲目格数按 `tracknumber.png` 里实际画了编号的格子算。
+pub mod subdir {
+    pub const COLS: usize = 10;
+    pub const MAX_CELLS: usize = 60;
+    pub const CELL_X: [f32; 10] = [40.0, 164.0, 288.0, 412.0, 536.0, 660.0, 784.0, 908.0, 1032.0, 1156.0];
+    pub const CELL_W: f32 = 88.0;
+    pub const CELL_Y: [f32; 6] = [40.0, 108.0, 180.0, 248.0, 316.0, 388.0];
+    pub const CELL_Y1: [f32; 6] = [72.0, 140.0, 212.0, 280.0, 352.0, 424.0];
+    pub const BTN_PLAY: [f32; 4] = [516.0, 508.0, 568.0, 556.0];
+    pub const BTN_STOP: [f32; 4] = [580.0, 508.0, 632.0, 556.0];
+    pub const BTN_PREV: [f32; 4] = [648.0, 508.0, 700.0, 556.0];
+    pub const BTN_NEXT: [f32; 4] = [712.0, 508.0, 764.0, 556.0];
+    pub const BTN_EXIT: [f32; 4] = [1116.0, 580.0, 1248.0, 644.0];
+    pub const TITLE: [f32; 4] = [404.0, 424.0, 900.0, 460.0];
+    pub const VOLUME: [f32; 4] = [528.0, 603.0, 752.0, 627.0];
+    pub const KNOB: f32 = 24.0;
+    pub fn cell_rect(i: usize) -> [f32; 4] {
+        let (c, r) = (i % COLS, i / COLS);
+        [CELL_X[c], CELL_Y[r], CELL_X[c] + CELL_W, CELL_Y1[r]]
+    }
+    pub fn knob_x(volume: i64) -> f32 {
+        VOLUME[0] + (VOLUME[2] - VOLUME[0] - KNOB) * volume.clamp(0, 100) as f32 / 100.0
+    }
+    pub fn volume_at(x: f32) -> i64 {
+        let t = (x - VOLUME[0] - KNOB / 2.0) / (VOLUME[2] - VOLUME[0] - KNOB);
+        (t.clamp(0.0, 1.0) * 100.0).round() as i64
+    }
+}
 pub fn track_name(abs: usize) -> Option<&'static str> {
     let n = MUSIC_TRACKS.get(abs)?;
     (!n.is_empty()).then_some(n)
@@ -39,6 +68,11 @@ pub struct MusicMenu {
     pub last_click: Option<(i32, web_time::Instant)>,
     pub dynamic_tracks: Option<Vec<String>>,
     pub hd: bool,
+    /// 子目录界面族版面；`cells` 是素材里画了编号的格子数（素材就绪后再数）。
+    pub subdir: bool,
+    pub cells: Option<usize>,
+    pub volume: i64,
+    pub volume_drag: bool,
     pub fade: u8,
     closing: bool,
     pub dead: bool,
@@ -56,6 +90,10 @@ impl MusicMenu {
             last_click: None,
             dynamic_tracks: None,
             hd: false,
+            subdir: false,
+            cells: None,
+            volume: 100,
+            volume_drag: false,
             fade: 0,
             closing: false,
             dead: false,
@@ -73,6 +111,10 @@ impl MusicMenu {
             last_click: None,
             dynamic_tracks: Some(tracks),
             hd,
+            subdir: false,
+            cells: None,
+            volume: 100,
+            volume_drag: false,
             fade: 0,
             closing: false,
             dead: false,
@@ -124,7 +166,7 @@ impl MusicMenu {
     }
     pub fn advance(&mut self) -> Option<String> {
         let mut idx = (self.playing_abs + 1).max(0) as usize;
-        let limit = self.page_count() * MODE_TRACKS;
+        let limit = if self.subdir { self.subdir_count() } else { self.page_count() * MODE_TRACKS };
         if idx >= limit || self.track_at(idx).is_none() {
             idx = 0;
         }
@@ -162,6 +204,31 @@ impl MusicMenu {
         } else {
             None
         }
+    }
+    /// 子目录版面能点的曲目数。
+    pub fn subdir_count(&self) -> usize {
+        let tracks = self.dynamic_tracks.as_ref().map_or(0, Vec::len);
+        tracks.min(self.cells.unwrap_or(subdir::MAX_CELLS))
+    }
+    pub fn play_abs(&mut self, abs: usize) -> Option<String> {
+        if abs >= self.subdir_count() {
+            return None;
+        }
+        let name = self.track_at(abs)?.to_string();
+        self.selected = abs as i32;
+        self.playing_abs = abs as i32;
+        self.playing = true;
+        self.elapsed = 0;
+        Some(name)
+    }
+    pub fn step_abs(&mut self, dir: i32) -> Option<String> {
+        let total = self.subdir_count();
+        if total == 0 {
+            return None;
+        }
+        let cur = if self.playing_abs >= 0 { self.playing_abs } else { self.selected.max(0) };
+        let next = (i64::from(cur) + i64::from(dir)).rem_euclid(total as i64) as usize;
+        self.play_abs(next)
     }
     pub fn toggle_mode(&mut self) -> bool {
         if self.dynamic_tracks.is_some() || !APPEND_INSTALLED {

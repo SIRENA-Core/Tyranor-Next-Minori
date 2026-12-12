@@ -582,8 +582,8 @@ impl Engine {
             Phase::Title { .. } => self.resolve_title_assets().base.is_none(),
             Phase::SaveLoad(menu) => missing(save_load_base(menu)),
             Phase::Memories { .. } => self.resolve_memories_assets().base.is_none(),
-            Phase::CgGallery(g) => g.viewer.is_none() && missing(&format!("cgmode{}.png", g.mode)),
-            Phase::MusicMenu(m) => missing(&m.base()),
+            Phase::CgGallery(g) => g.viewer.is_none() && !g.subdir && missing(&format!("cgmode{}.png", g.mode)),
+            Phase::MusicMenu(m) => !m.subdir && missing(&m.base()),
             Phase::Config(..) => self.resolve_config_layout().is_none(),
             Phase::Game | Phase::FlashbackMenu(_) => false,
         };
@@ -1004,6 +1004,11 @@ impl Engine {
         let mut music_dead = false;
         if let Phase::MusicMenu(m) = &mut self.phase {
             m.tick();
+            if m.subdir && m.cells.is_none() {
+                if let Some(img) = self.resources.request_image("memories/music/tracknumber.png").ready() {
+                    m.cells = Some(count_marked_cells(&img, crate::music::subdir::MAX_CELLS, crate::music::subdir::cell_rect));
+                }
+            }
             music_dead = m.dead;
             if !music_dead && m.playing {
                 if let Some(t) = self.audio.borrow().bgm_elapsed_secs() {
@@ -1297,8 +1302,15 @@ impl Engine {
                     let unlock_all = self.has_progress();
                     let hd = self.is_hd_ui();
                     let mut gallery = CgGallery::open_dynamic(entries, unlock_all, hd);
-                    gallery.host_layout =
-                        !hd && menu_asset_missing(&*self.resources, &format!("cgmode{}.png", gallery.mode));
+                    if ["memories/cg/base.png", "memories/cg/thumbBase.png"]
+                        .iter()
+                        .all(|name| !menu_asset_missing(&*self.resources, name))
+                    {
+                        gallery.use_subdir();
+                    } else {
+                        gallery.host_layout = !hd
+                            && menu_asset_missing(&*self.resources, &format!("cgmode{}.png", gallery.mode));
+                    }
                     self.phase = Phase::CgGallery(Box::new(gallery));
                 }
             }
@@ -1324,7 +1336,11 @@ impl Engine {
                     tracks.sort();
                     tracks.dedup();
                     let hd = self.is_hd_ui();
-                    self.phase = Phase::MusicMenu(Box::new(MusicMenu::open_dynamic(tracks, hd)));
+                    let mut menu = MusicMenu::open_dynamic(tracks, hd);
+                    menu.subdir = ["memories/music/base.png", "memories/music/tracknumber.png"]
+                        .iter()
+                        .all(|name| !menu_asset_missing(&*self.resources, name));
+                    self.phase = Phase::MusicMenu(Box::new(menu));
                 }
             }
             "Scene" => {
@@ -2396,6 +2412,34 @@ impl Engine {
                 self.cursor = Some((x, y));
                 let _ = g;
             }
+            (Phase::CgGallery(g), Action::Click { .. }) if g.subdir && g.viewer.is_none() => {
+                use crate::cgmode::subdir as cs;
+                let Some((x, y)) = self.cursor else { return };
+                if g.fade < 255 {
+                    return;
+                }
+                if let Some(cell) = (0..g.per_page()).find(|&c| in_rect(x, y, cs::cell_rect(c))) {
+                    let seen = self.cg_seen.borrow();
+                    if g.cell_unlocked(cell, &seen) {
+                        let names = g.viewer_names(cell, &seen);
+                        drop(seen);
+                        if !names.is_empty() {
+                            g.viewer = Some(CgViewer::new(names));
+                            viewer_skip_missing(self.resources.as_ref(), g);
+                        }
+                    }
+                    return;
+                }
+                if let Some(p) = (0..g.pages).find(|&p| in_rect(x, y, cs::dot_rect(p, g.pages, lw))) {
+                    g.page = p;
+                } else if in_rect(x, y, cs::BTN_PREV) {
+                    g.command(2);
+                } else if in_rect(x, y, cs::BTN_NEXT) {
+                    g.command(3);
+                } else if in_rect(x, y, cs::BTN_EXIT) {
+                    g.command(4);
+                }
+            }
             (Phase::CgGallery(g), Action::Click { .. }) => {
                 let (x, y) = match self.cursor {
                     Some(p) => p,
@@ -2500,7 +2544,53 @@ impl Engine {
             }
             (Phase::MusicMenu(m), Action::MouseMove { x, y }) => {
                 self.cursor = Some((x, y));
-                let _ = m;
+                if m.subdir && m.volume_drag {
+                    m.volume = crate::music::subdir::volume_at(x);
+                    if m.playing {
+                        if let Some(name) = m.track_at(m.playing_abs.max(0) as usize).map(str::to_string) {
+                            self.audio.borrow_mut().play_bgm(&name, m.volume, 0, false, None, None, false);
+                        }
+                    }
+                }
+            }
+            (Phase::MusicMenu(m), Action::MouseRelease) if m.subdir => m.volume_drag = false,
+            (Phase::MusicMenu(m), Action::Click { .. }) if m.subdir => {
+                use crate::music::subdir as ms;
+                let Some((x, y)) = self.cursor else { return };
+                if m.fade < 255 {
+                    return;
+                }
+                let play = |audio: &Rc<RefCell<dyn AudioBackend>>, name: Option<String>, volume: i64| {
+                    if let Some(name) = name {
+                        audio.borrow_mut().play_bgm(&name, volume, 0, false, None, None, false);
+                    }
+                };
+                if let Some(i) = (0..m.subdir_count()).find(|&i| in_rect(x, y, ms::cell_rect(i))) {
+                    let name = m.play_abs(i);
+                    play(&self.audio, name, m.volume);
+                } else if in_rect(x, y, ms::BTN_PLAY) {
+                    let abs = m.selected.max(0) as usize;
+                    let name = m.play_abs(abs);
+                    play(&self.audio, name, m.volume);
+                } else if in_rect(x, y, ms::BTN_STOP) {
+                    self.audio.borrow_mut().stop_bgm(None);
+                    m.stop();
+                } else if in_rect(x, y, ms::BTN_PREV) {
+                    let name = m.step_abs(-1);
+                    play(&self.audio, name, m.volume);
+                } else if in_rect(x, y, ms::BTN_NEXT) {
+                    let name = m.step_abs(1);
+                    play(&self.audio, name, m.volume);
+                } else if in_rect(x, y, ms::BTN_EXIT) {
+                    m.close();
+                } else if in_rect(x, y, [ms::VOLUME[0], ms::VOLUME[1] - 6.0, ms::VOLUME[2], ms::VOLUME[3] + 6.0]) {
+                    m.volume = ms::volume_at(x);
+                    m.volume_drag = true;
+                    if m.playing {
+                        let name = m.track_at(m.playing_abs.max(0) as usize).map(str::to_string);
+                        play(&self.audio, name, m.volume);
+                    }
+                }
             }
             (Phase::MusicMenu(m), Action::Click { click_count }) => {
                 let (x, y) = match self.cursor {
@@ -4557,6 +4647,43 @@ impl Engine {
                     menu_button(&mut self.atlas, vp, &mut sprites2, &mut glyphs2, *rect, labels[i], false, a);
                 }
             }
+            Phase::CgGallery(g) if g.subdir && g.viewer.is_none() => {
+                use crate::cgmode::subdir as cs;
+                let a = g.alpha();
+                let ac = [a; 4];
+                for name in ["memories/cg/BG.png", "memories/cg/base.png"] {
+                    sprites.push(SpriteDraw { image: name.into(), rect: [0.0, 0.0, lw, lh], uv: [0.0, 0.0, 1.0, 1.0], color: ac });
+                }
+                sprites.push(SpriteDraw { image: "memories/cg/thumbBase.png".into(), rect: [0.0, 0.0, lw, 360.0], uv: [0.0, 0.0, 1.0, 1.0], color: ac });
+                let seen = self.cg_seen.borrow();
+                for cell in 0..g.per_page() {
+                    if g.cell_entry(cell).is_none() {
+                        break;
+                    }
+                    if g.cell_unlocked(cell, &seen) {
+                        let r = cs::thumb_rect(cell);
+                        sprites.push(SpriteDraw {
+                            image: g.cell_thumb(cell).unwrap_or_default(),
+                            rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]],
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            color: ac,
+                        });
+                    }
+                }
+                drop(seen);
+                let cursor = self.cursor;
+                let hovered = |r: [f32; 4]| cursor.is_some_and(|(x, y)| in_rect(x, y, r));
+                for p in 0..g.pages {
+                    let r = cs::dot_rect(p, g.pages, lw);
+                    let image = if p == g.page || hovered(r) { "memories/cg/selectOver.png" } else { "memories/cg/select.png" };
+                    sprites.push(menu_rect(r, image, a));
+                }
+                for b in [cs::BTN_PREV, cs::BTN_EXIT, cs::BTN_NEXT] {
+                    if hovered(b) {
+                        sprites.push(sheet_part("memories/cg/baseOver.png", b, lw, lh, a));
+                    }
+                }
+            }
             Phase::CgGallery(g) => {
                 if let Some(v) = &g.viewer {
                     let alpha = v.alpha();
@@ -4714,6 +4841,43 @@ impl Engine {
                                 color: ac,
                             });
                     }
+                }
+            }
+            Phase::MusicMenu(m) if m.subdir => {
+                use crate::music::subdir as ms;
+                let a = m.alpha();
+                let ac = [a; 4];
+                for name in ["memories/music/base.png", "memories/music/tracknumber.png"] {
+                    sprites.push(SpriteDraw { image: name.into(), rect: [0.0, 0.0, lw, lh], uv: [0.0, 0.0, 1.0, 1.0], color: ac });
+                }
+                let cursor = self.cursor;
+                let hovered = |r: [f32; 4]| cursor.is_some_and(|(x, y)| in_rect(x, y, r));
+                for i in 0..m.subdir_count() {
+                    let r = ms::cell_rect(i);
+                    if m.playing_abs == i as i32 || hovered(r) {
+                        sprites.push(sheet_part("memories/music/tracknumberOver.png", r, lw, lh, a));
+                    }
+                }
+                for b in [ms::BTN_PLAY, ms::BTN_STOP, ms::BTN_PREV, ms::BTN_NEXT, ms::BTN_EXIT] {
+                    let lit = hovered(b) || (b == ms::BTN_PLAY && m.playing);
+                    if lit {
+                        sprites.push(sheet_part("memories/music/baseOver.png", b, lw, lh, a));
+                    }
+                }
+                sprites.push(SpriteDraw {
+                    image: "memories/music/knob.png".into(),
+                    rect: [ms::knob_x(m.volume), ms::VOLUME[1], ms::KNOB, ms::KNOB],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: ac,
+                });
+                let shown = if m.playing_abs >= 0 { m.playing_abs } else { m.selected };
+                if let Some(name) = (shown >= 0).then(|| m.track_at(shown as usize)).flatten() {
+                    let stem = name.rsplit(['/', '\\']).next().unwrap_or(name);
+                    let stem = stem.rsplit_once('.').map_or(stem, |(s, _)| s);
+                    let label = format!("{:03}  {stem}", shown + 1);
+                    let r = ms::TITLE;
+                    let quads = layout_ex(&mut self.atlas, vp, &label, &TextBox { ox: 0.0, oy: 0.0, rect: [r[0] + 36.0, r[1] + 8.0, r[2] - 8.0, r[3]] }, 18.0, 4.0, [1.0, 1.0, 1.0, a], false, 0, None).quads;
+                    glyphs2.extend(quads);
                 }
             }
             Phase::MusicMenu(m) => {
@@ -5702,6 +5866,19 @@ impl Engine {
             push_dyn_dialog(sprites, confirm.kind, confirm.hover, self.logical_w, self.logical_h, 1.0);
         }
     }
+}
+/// 数一数整屏素材里前 `max` 个格子中有几个画了东西（按顺序数到第一个空格子为止）。
+fn count_marked_cells(img: &crate::vfs::Image, max: usize, rect: fn(usize) -> [f32; 4]) -> usize {
+    let sx = img.w as f32 / img.logical_w.max(1.0);
+    let sy = img.h as f32 / img.logical_h.max(1.0);
+    (0..max)
+        .take_while(|&i| {
+            let r = rect(i);
+            let (x0, y0) = ((r[0] * sx) as u32, (r[1] * sy) as u32);
+            let (x1, y1) = (((r[2] * sx) as u32).min(img.w), ((r[3] * sy) as u32).min(img.h));
+            (y0..y1).any(|y| (x0..x1).any(|x| img.rgba[((y * img.w + x) * 4 + 3) as usize] > 0))
+        })
+        .count()
 }
 fn save_load_base(menu: &SaveLoadMenu) -> &'static str {
     if menu.subdir {
