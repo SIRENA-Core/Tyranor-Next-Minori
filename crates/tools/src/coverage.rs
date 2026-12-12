@@ -315,6 +315,9 @@ fn classify_node(kind: &NodeKind) -> Option<(String, SupportStatus, String, Opti
             CharCmd::MoveOfs { .. } => {
                 Some(("char".into(), SupportStatus::Implemented, "moveofs".into(), None))
             }
+            CharCmd::Seq { .. } => {
+                Some(("char".into(), SupportStatus::Implemented, "seq(5)".into(), None))
+            }
             CharCmd::Movie { .. } => Some((
                 "char".into(),
                 SupportStatus::Implemented,

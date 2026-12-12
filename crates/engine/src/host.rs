@@ -168,6 +168,8 @@ impl Host for EngineHost {
                 }
                     .clamp(0, 100) as u32 / crate::scene::MESSAGE_SPEED_DIV,
                 voice,
+                pauses: crate::render::text::pause_points(&body),
+                pause_cursor: 0,
                 body,
             });
         }
@@ -238,6 +240,7 @@ impl Host for EngineHost {
             CharCmd::Movie { target, file } => {
                 scene.char_movie(target, file);
             }
+            CharCmd::Seq { id, play, count, fps, .. } => scene.char_seq(*id, *play, *count, *fps),
             CharCmd::Other { subcmd, .. } => {
                 log::warn!("跳过未实现的 .char 子命令: {subcmd}");
             }

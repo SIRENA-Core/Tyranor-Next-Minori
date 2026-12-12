@@ -206,7 +206,10 @@ impl FontSource {
     }
     fn load(self) -> anyhow::Result<GlyphAtlas> {
         match self {
-            Self::Bytes { bytes, name } => GlyphAtlas::from_bytes_named(bytes, name),
+            Self::Bytes { bytes, name } => GlyphAtlas::from_bytes_named(bytes, name.clone()).or_else(|error| {
+                log::warn!("字体 {name} 载入失败（{error}），改用系统字体");
+                GlyphAtlas::from_system_named("")
+            }),
             Self::System { preferred } => GlyphAtlas::from_system_named(&preferred),
         }
     }
@@ -339,7 +342,7 @@ impl Engine {
             ),
         );
         let settings = Rc::new(RefCell::new(Settings::load_or_default()));
-        let font = if let Some((bytes, name)) = vfs.override_font() {
+        let font = if let Some((bytes, name)) = vfs.override_font().or_else(|| vfs.game_font()) {
             FontSource::bytes(bytes, name)
         } else {
             FontSource::System {
@@ -756,20 +759,27 @@ impl Engine {
             if !movie_active && self.adv_mode == 1 && background_ok
                 && matches!(vm.state(), RunState::AwaitInput)
             {
-                let msg_done = self
+                let (msg_done, msg_paused) = self
                     .scene
                     .borrow()
                     .message
                     .as_ref()
-                    .is_none_or(|m| m.done());
-                if msg_done {
+                    .map_or((true, false), |m| (m.done(), m.paused()));
+                if msg_done || msg_paused {
                     self.auto_ticks += 1;
                     let need = 10
                         * self.settings.borrow().message_speed_autoplay.clamp(0, 100);
                     if self.auto_ticks as i64 >= need {
                         self.auto_ticks = 0;
-                        stop_voice_on_advance(&self.settings, &self.audio);
-                        vm.advance_input();
+                        if msg_paused {
+                            // 自动模式在 `\p` 断点处同样等一段时间后接着显示。
+                            if let Some(m) = &mut self.scene.borrow_mut().message {
+                                m.reveal_all();
+                            }
+                        } else {
+                            stop_voice_on_advance(&self.settings, &self.audio);
+                            vm.advance_input();
+                        }
                     }
                 } else {
                     self.auto_ticks = 0;

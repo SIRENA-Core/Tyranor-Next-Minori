@@ -321,6 +321,21 @@ pub struct TextOut {
 pub fn visible_chars(text: &str) -> usize {
     body_tokens(text).iter().map(|s| s.len()).sum()
 }
+/// 正文里 `\p`（点击后接着显示）前面的可见字数，按出现顺序。
+pub fn pause_points(text: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut prev = None;
+    for (i, c) in text.char_indices() {
+        if c == 'p' && matches!(prev, Some('\\' | '￥')) {
+            let start = i - prev.map_or(0, char::len_utf8);
+            out.push(visible_chars(&text[..start]));
+            prev = None;
+            continue;
+        }
+        prev = if matches!(prev, Some('\\' | '￥')) { None } else { Some(c) };
+    }
+    out
+}
 pub fn layout_fixed(
     atlas: &mut GlyphAtlas,
     vp: &Viewport,

@@ -1105,6 +1105,11 @@ impl Vfs {
             f.h as f32 / density_y.max(1e-6),
         ))
     }
+    /// 游戏目录 `plugin/` 下随游戏发行的字体（原程序用 `AddFontResourceEx` 载入 `plugin/*.font`）。
+    /// 只认 TrueType/OpenType 文件头，按文件名排序取第一个能读的。
+    pub fn game_font(&self) -> Option<(Vec<u8>, String)> {
+        game_plugin_font(&self.root)
+    }
     pub fn override_font(&self) -> Option<(Vec<u8>, String)> {
         let mount = self.override_mount.as_ref()?;
         for key in ["fonts/default.ttf", "fonts/default.otf"] {
@@ -1120,6 +1125,33 @@ impl Vfs {
         }
         None
     }
+}
+pub(crate) fn game_plugin_font(root: &Path) -> Option<(Vec<u8>, String)> {
+    let dir = fs::read_dir(root.join("plugin")).ok()?;
+    let mut paths: Vec<PathBuf> = dir
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("font"))
+        })
+        .collect();
+    paths.sort();
+    for path in paths {
+        let Ok(bytes) = fs::read(&path) else { continue };
+        let sfnt = bytes.len() > 12
+            && matches!(&bytes[..4], [0, 1, 0, 0] | b"OTTO" | b"true" | b"ttcf");
+        if !sfnt {
+            log::warn!("游戏字体 {} 不是 TrueType/OpenType，跳过", path.display());
+            continue;
+        }
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        log::info!("使用游戏自带字体 plugin/{name}");
+        return Some((bytes, format!("plugin/{name}")));
+    }
+    None
 }
 /// 行首是否出现 `[e]` 或 `[j]`（原程序只认这两个版本标记）。
 pub fn bytes_have_edition_lines(bytes: &[u8]) -> bool {
