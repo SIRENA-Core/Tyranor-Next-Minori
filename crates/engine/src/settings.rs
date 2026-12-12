@@ -1,4 +1,18 @@
 use std::path::PathBuf;
+static HSE_CHANNEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 由引擎在启动时按游戏 exe 是否带 `volumeHSE` 设置键来开关（genesis 的设置页第 4 行
+/// 就是 H 场景音效音量，exe 里还有 `hse_` 前缀串和 `config\testHSE.wav`）。
+pub fn set_hse_channel(on: bool) {
+    HSE_CHANNEL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn hse_channel() -> bool {
+    HSE_CHANNEL.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// 去掉目录和 `,音量,声像` 参数后，文件名是否以 `hse_` 开头（不分大小写）。
+pub fn is_hse_file(file: &str) -> bool {
+    let base = file.rsplit(['/', '\\']).next().unwrap_or(file);
+    base.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("hse_"))
+}
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     pub message_speed_tbr: i64,
@@ -19,11 +33,14 @@ pub struct Settings {
     pub volume_bgm: i64,
     pub volume_voice: i64,
     pub volume_se: i64,
+    /// H 场景音效音量（genesis 等作品设置页第 4 行，键名 volumeHSE）。
+    pub volume_hse: i64,
     pub full_screen_mode: i64,
     pub set_window_priority: i64,
     pub mute_bgm: bool,
     pub mute_voice: bool,
     pub mute_se: bool,
+    pub mute_hse: bool,
     pub quick_save_file_number: i64,
     pub last_save_page_number: i64,
     pub auto_save_cycle: i64,
@@ -80,11 +97,13 @@ impl Default for Settings {
             volume_bgm: 100,
             volume_voice: 100,
             volume_se: 100,
+            volume_hse: 100,
             full_screen_mode: -1,
             set_window_priority: 0,
             mute_bgm: false,
             mute_voice: false,
             mute_se: false,
+            mute_hse: false,
             quick_save_file_number: 1,
             last_save_page_number: 0,
             auto_save_cycle: 200,
@@ -152,11 +171,13 @@ impl Settings {
                 "volumeBGM" => s.volume_bgm = n(),
                 "volumeVoice" => s.volume_voice = n(),
                 "volumeSE" => s.volume_se = n(),
+                "volumeHSE" => s.volume_hse = n(),
                 "fullScreenMode" => s.full_screen_mode = n(),
                 "setWindowPriority" => s.set_window_priority = n(),
                 "muteBGM" => s.mute_bgm = n() != 0,
                 "muteVoice" => s.mute_voice = n() != 0,
                 "muteSE" => s.mute_se = n() != 0,
+                "muteHSE" => s.mute_hse = n() != 0,
                 "quickSaveFileNumber" => s.quick_save_file_number = n(),
                 "lastSavePageNumber" => s.last_save_page_number = n(),
                 "autoSaveCycle" => s.auto_save_cycle = n(),
@@ -220,11 +241,13 @@ impl Settings {
         line(&mut out, "volumeBGM", self.volume_bgm);
         line(&mut out, "volumeVoice", self.volume_voice);
         line(&mut out, "volumeSE", self.volume_se);
+        line(&mut out, "volumeHSE", self.volume_hse);
         line(&mut out, "fullScreenMode", self.full_screen_mode);
         line(&mut out, "setWindowPriority", self.set_window_priority);
         line(&mut out, "muteBGM", self.mute_bgm as i64);
         line(&mut out, "muteVoice", self.mute_voice as i64);
         line(&mut out, "muteSE", self.mute_se as i64);
+        line(&mut out, "muteHSE", self.mute_hse as i64);
         line(&mut out, "quickSaveFileNumber", self.quick_save_file_number);
         line(&mut out, "lastSavePageNumber", self.last_save_page_number);
         line(&mut out, "autoSaveCycle", self.auto_save_cycle);
@@ -251,6 +274,19 @@ impl Settings {
         }
         out.into_bytes()
     }
+    /// 某个 `.playSE` 文件实际使用的（音量, 静音）。作品有 H 场景音效设置（见
+    /// [`set_hse_channel`]）时，文件名以 `hse_` 开头的音效走 volumeHSE/muteHSE，
+    /// 其余及没有这项设置的作品都走普通音效。
+    pub fn se_mix(&self, file: &str) -> (i64, bool) {
+        self.se_mix_with(file, hse_channel())
+    }
+    pub fn se_mix_with(&self, file: &str, hse_channel: bool) -> (i64, bool) {
+        if hse_channel && is_hse_file(file) {
+            (self.volume_hse, self.mute_hse)
+        } else {
+            (self.volume_se, self.mute_se)
+        }
+    }
     pub fn voice_flag(&self, key: &str) -> bool {
         VOICE_KEYS.iter().position(|k| *k == key).map_or(true, |i| self.voice_chars[i])
     }
@@ -270,3 +306,24 @@ impl Settings {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hse_sounds_use_their_own_volume_only_when_the_work_has_the_setting() {
+        assert!(is_hse_file("hse_cunni.ogg"));
+        assert!(is_hse_file("se\\HSE_nyo.ogg,80"));
+        assert!(!is_hse_file("se_hse.ogg"));
+        assert!(!is_hse_file("hs.ogg"));
+        let mut s = Settings::default();
+        s.volume_se = 70;
+        s.volume_hse = 30;
+        s.mute_hse = true;
+        assert_eq!(s.se_mix_with("hse_cunni.ogg", true), (30, true));
+        assert_eq!(s.se_mix_with("se_door.ogg", true), (70, false));
+        assert_eq!(s.se_mix_with("hse_cunni.ogg", false), (70, false));
+        let back = Settings::from_bytes(&s.to_bytes());
+        assert_eq!((back.volume_hse, back.mute_hse), (30, true));
+    }
+}

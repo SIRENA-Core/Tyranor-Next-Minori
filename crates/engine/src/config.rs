@@ -350,6 +350,74 @@ pub const CHECKS_SUBDIR: &[(u8, f32, f32)] = &[
     (15, 938.0, 618.0),
     (16, 938.0, 668.0),
 ];
+/// H 场景音效（volumeHSE/muteHSE）：设置页第 4 行的滑块、MUTE、TEST。
+pub const HSE_VOLUME: u8 = 40;
+pub const HSE_MUTE: u8 = 41;
+pub const HSE_TEST: u8 = 42;
+/// 子目录设置页里与上面坐标表版式不同的部分，从底图推导（见 `Engine::subdir_config_rows`）。
+/// 例如 genesis 的音量有四行且每行带 MUTE、角色语音有八项，前奏诗是三行无 MUTE、七项。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SubdirRows {
+    /// 右栏音量滑轨，从上到下：BGM、语音、音效、H 场景音效（作品有这项设置时）。
+    pub volume: Vec<[f32; 4]>,
+    /// 每行音量左侧的 MUTE 按钮（底图上画着）；没有时为 None。
+    pub mutes: Vec<Option<[f32; 4]>>,
+    /// 全部角色语音选项的圆点中心，按列排（左列从上到下，再右列）。
+    pub voices: Vec<(f32, f32)>,
+    /// 作品有 H 场景音效设置时，第 4 行接 volumeHSE/muteHSE。
+    pub hse: bool,
+}
+impl SubdirRows {
+    /// 推导出的控件命中；返回 None 时再查坐标表（`table_cmd_replaced` 为 true 的命令跳过）。
+    pub fn hit(&self, x: f32, y: f32) -> Option<u8> {
+        let inside = |r: [f32; 4]| x >= r[0] && x < r[2] && y >= r[1] && y < r[3];
+        let rows = self.rows();
+        for (i, t) in self.volume.iter().enumerate().take(rows) {
+            if inside([t[0] - 6.0, t[1] - 3.0, t[2] + 6.0, t[3] + 3.0]) {
+                return Some(if i == 3 { HSE_VOLUME } else { 17 + i as u8 });
+            }
+        }
+        for (i, m) in self.mutes.iter().enumerate().take(rows) {
+            let Some(m) = m else { continue };
+            if inside(*m) {
+                return Some(if i == 3 { HSE_MUTE } else { 20 + i as u8 });
+            }
+            // TEST 在 MUTE 左边。
+            if inside([m[0] - 48.0, m[1], m[0], m[3]]) {
+                return Some(if i == 3 { HSE_TEST } else { 23 + i as u8 });
+            }
+        }
+        for (i, &(cx, cy)) in self.voices.iter().enumerate().take(10) {
+            if inside([cx - 16.0, cy - 15.0, cx + 140.0, cy + 15.0]) {
+                return Some(26 + i as u8);
+            }
+        }
+        None
+    }
+    /// 有设置对应的音量行数：BGM、语音、音效，加上可选的 H 场景音效。
+    pub fn rows(&self) -> usize {
+        if self.hse { 4 } else { 3 }
+    }
+    /// 坐标表里被推导结果取代的命令（音量、MUTE、TEST、角色语音）。
+    pub fn table_cmd_replaced(&self, cmd: u8) -> bool {
+        (!self.volume.is_empty() && (17..=25).contains(&cmd)) || (!self.voices.is_empty() && (26..=35).contains(&cmd))
+    }
+    /// 音量滑轨上旋钮的左端（旋钮宽 `knob_w`，值 0..100）。
+    pub fn knob_x(&self, row: usize, value: i64, knob_w: f32) -> Option<f32> {
+        let t = self.volume.get(row)?;
+        Some(t[0] + (t[2] - t[0] - knob_w) * value.clamp(0, 100) as f32 / 100.0)
+    }
+    pub fn slider_value(&self, cmd: u8, x: f32, knob_w: f32) -> Option<i64> {
+        let row = match cmd {
+            17..=19 => (cmd - 17) as usize,
+            HSE_VOLUME if self.hse => 3,
+            _ => return None,
+        };
+        let t = self.volume.get(row)?;
+        let span = (t[2] - t[0] - knob_w).max(1.0);
+        Some((((x - t[0] - knob_w / 2.0) / span).clamp(0.0, 1.0) * 100.0).round() as i64)
+    }
+}
 pub fn hit(x: f32, y: f32) -> Option<u8> {
     hit_for(false, x, y)
 }
@@ -452,6 +520,28 @@ impl ConfigState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subdir_rows_map_the_fourth_volume_row_to_hse_only_when_present() {
+        let track = |y: f32| [996.0, y, 1196.0, y + 12.0];
+        let mute = |y: f32| Some([950.0, y - 10.0, 990.0, y + 22.0]);
+        let mut rows = SubdirRows {
+            volume: vec![track(78.0), track(115.0), track(153.0), track(188.0)],
+            mutes: vec![mute(78.0), mute(115.0), mute(153.0), mute(188.0)],
+            voices: Vec::new(),
+            hse: true,
+        };
+        assert_eq!(rows.hit(1100.0, 194.0), Some(HSE_VOLUME));
+        assert_eq!(rows.hit(970.0, 194.0), Some(HSE_MUTE));
+        assert_eq!(rows.hit(920.0, 194.0), Some(HSE_TEST));
+        assert_eq!(rows.hit(1100.0, 120.0), Some(18));
+        assert_eq!(rows.slider_value(HSE_VOLUME, 996.0, 20.0), Some(0));
+        assert_eq!(rows.slider_value(HSE_VOLUME, 1196.0, 20.0), Some(100));
+        rows.hse = false;
+        assert_eq!(rows.hit(1100.0, 194.0), None);
+        assert_eq!(rows.hit(970.0, 194.0), None);
+        assert_eq!(rows.slider_value(HSE_VOLUME, 1100.0, 20.0), None);
+    }
 
     #[test]
     fn classic_config_widgets_fit_800x600_and_cancel_is_reachable() {

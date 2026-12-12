@@ -357,8 +357,9 @@ impl Host for EngineHost {
             return;
         }
         let s = self.settings.borrow();
-        let (name, vol, pan) = parse_vol_pan(&p.file.to_string(), s.volume_se);
-        let mute = s.mute_se;
+        let file = p.file.to_string();
+        let (base, mute) = s.se_mix(&file);
+        let (name, vol, pan) = parse_vol_pan(&file, base);
         drop(s);
         self.audio
             .borrow_mut()

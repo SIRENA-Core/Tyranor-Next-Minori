@@ -100,6 +100,9 @@ impl DiffGrid {
     }
     /// 超过阈值的小块的 4 连通区域（逻辑坐标），合并相邻区域并去掉杂点。
     fn regions(&self, threshold: f32) -> Vec<Rect> {
+        self.regions_min(threshold, MIN_AREA)
+    }
+    fn regions_min(&self, threshold: f32, min_area: f32) -> Vec<Rect> {
         let (cols, rows) = (self.cols as usize, self.rows as usize);
         let mut seen = vec![false; cols * rows];
         let mut boxes = Vec::new();
@@ -143,7 +146,7 @@ impl DiffGrid {
             ]);
         }
         let mut merged = merge_near(boxes, MERGE_GAP);
-        merged.retain(|r| area(*r) >= MIN_AREA);
+        merged.retain(|r| area(*r) >= min_area);
         merged
     }
 }
@@ -660,6 +663,103 @@ pub fn center_panel(base: &Image, inset: f32) -> Option<Rect> {
     (r[2] - r[0] > 64.0 && r[3] - r[1] > 64.0).then_some(r)
 }
 
+/// 截取底图的一块（逻辑坐标），用于在局部范围里找按钮。
+fn crop(img: &Image, r: Rect) -> Option<(Image, f32, f32)> {
+    let sx = img.w as f32 / img.logical_w.max(1.0);
+    let sy = img.h as f32 / img.logical_h.max(1.0);
+    let x0 = (r[0].max(0.0) * sx) as u32;
+    let y0 = (r[1].max(0.0) * sy) as u32;
+    let x1 = ((r[2] * sx) as u32).min(img.w);
+    let y1 = ((r[3] * sy) as u32).min(img.h);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let (w, h) = (x1 - x0, y1 - y0);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in y0..y1 {
+        let start = ((y * img.w + x0) * 4) as usize;
+        rgba.extend_from_slice(&img.rgba[start..start + (w * 4) as usize]);
+    }
+    let out = Image { w, h, logical_w: w as f32 / sx, logical_h: h as f32 / sy, offsets: [0; 4], rgba };
+    Some((out, x0 as f32 / sx, y0 as f32 / sy))
+}
+/// 在底图的 `region` 范围内找小图（见 `locate_template`）。
+pub fn locate_template_in(template: &Image, base: &Image, region: Rect) -> Option<Rect> {
+    let (part, ox, oy) = crop(base, region)?;
+    let r = locate_template(template, &part, None)?;
+    Some([r[0] + ox, r[1] + oy, r[2] + ox, r[3] + oy])
+}
+
+/// 设置页底图上的滑轨：明亮、低饱和度的横条（容许刻度标记造成的小间隙），宽 ≥150、高 ≥10。
+pub fn slider_tracks(base: &Image) -> Vec<Rect> {
+    let (w, h) = (base.w, base.h);
+    let bright = |x: u32, y: u32| {
+        let i = ((y * w + x) * 4) as usize;
+        let p = &base.rgba[i..i + 3];
+        let (mn, mx) = (p.iter().min().copied().unwrap_or(0), p.iter().max().copied().unwrap_or(0));
+        mn >= 170 && mx - mn <= 40
+    };
+    let mut tracks: Vec<[u32; 4]> = Vec::new();
+    for y in 0..h {
+        let mut x = 0;
+        while x < w {
+            if !bright(x, y) {
+                x += 1;
+                continue;
+            }
+            let (start, mut end, mut gap) = (x, x, 0);
+            while x < w && gap <= 8 {
+                if bright(x, y) {
+                    end = x;
+                    gap = 0;
+                } else {
+                    gap += 1;
+                }
+                x += 1;
+            }
+            if end + 1 - start >= 150 {
+                let run = (start, end + 1);
+                match tracks.iter_mut().find(|t| t[3] + 1 == y && t[0].abs_diff(run.0) < 10 && t[2].abs_diff(run.1) < 10) {
+                    Some(t) => t[3] = y,
+                    None => tracks.push([run.0, y, run.1, y]),
+                }
+            }
+        }
+    }
+    let sx = base.logical_w.max(1.0) / w as f32;
+    let sy = base.logical_h.max(1.0) / h as f32;
+    tracks
+        .into_iter()
+        .filter(|t| t[3] - t[1] >= 10)
+        .map(|t| [t[0] as f32 * sx, t[1] as f32 * sy, t[2] as f32 * sx, (t[3] + 1) as f32 * sy])
+        .collect()
+}
+
+/// `region` 内与 `color` 相近（各通道差 < 40）的圆点中心，直径 14..40；按列排（左缘相差 20 以内算同一列）。
+pub fn color_dots(base: &Image, color: [u8; 3], region: Rect) -> Vec<(f32, f32)> {
+    let Some((part, ox, oy)) = crop(base, region) else { return Vec::new() };
+    let mut probe = part.clone();
+    // 把相近颜色的像素标成不透明，其余透明，再按连通区域找圆点。
+    for p in probe.rgba.chunks_exact_mut(4) {
+        let near = (0..3).all(|c| (p[c] as i32 - color[c] as i32).abs() < 40);
+        p.copy_from_slice(if near { &[255, 255, 255, 255] } else { &[0, 0, 0, 0] });
+    }
+    let Some(grid) = DiffGrid::new(&probe, None) else { return Vec::new() };
+    let mut dots: Vec<Rect> = grid
+        .regions_min(128.0, 0.0)
+        .into_iter()
+        .filter(|r| (14.0..=40.0).contains(&(r[2] - r[0])) && (14.0..=40.0).contains(&(r[3] - r[1])))
+        .collect();
+    dots.sort_by(|a, b| {
+        if (a[0] - b[0]).abs() <= 20.0 {
+            a[1].total_cmp(&b[1])
+        } else {
+            a[0].total_cmp(&b[0])
+        }
+    });
+    dots.into_iter().map(|r| ((r[0] + r[2]) / 2.0 + ox, (r[1] + r[3]) / 2.0 + oy)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -914,6 +1014,20 @@ mod tests {
             let r = locate_template(&img(&format!("backlog/{name}1.png")), &base, Some(panel)).unwrap_or_else(|| panic!("回看按钮 {name}"));
             assert!((r[0] - x).abs() <= dx && (r[1] - y).abs() <= 4.0, "{name}: {r:?}");
         }
+        // 设置页：右栏四条音量滑轨（BGM、角色音、效果音、H 场景），每行左侧有 MUTE；角色语音八项。
+        let cfg = img("config/configBase.png");
+        let mut right: Vec<Rect> = slider_tracks(&cfg).into_iter().filter(|t| t[0] >= 640.0).collect();
+        right.sort_by(|a, b| a[1].total_cmp(&b[1]));
+        assert_eq!(right.len(), 4, "{right:?}");
+        for (t, y) in right.iter().zip([78.0, 115.0, 153.0, 188.0]) {
+            assert!((t[0] - 996.0).abs() <= 4.0 && (t[1] - y).abs() <= 4.0, "{t:?}");
+            let m = locate_template_in(&img("config/muteFocus.png"), &cfg, [t[0] - 100.0, t[1] - 8.0, t[0], t[3] + 8.0]).expect("MUTE");
+            assert!(m[0] > 940.0 && m[2] <= t[0] + 1.0, "{m:?}");
+        }
+        let (cx, cy) = crate::config::VOICE_CHECKS_SUBDIR[0];
+        let i = (((cy as u32) * cfg.w + cx as u32) * 4) as usize;
+        let dots = color_dots(&cfg, [cfg.rgba[i], cfg.rgba[i + 1], cfg.rgba[i + 2]], [914.0, 264.0, 1280.0, 402.0]);
+        assert_eq!(dots.len(), 8, "{dots:?}");
         // 回想：8 块与脚本的对应、EXIT。
         let expected_recall = [
             ([40, 40, 232, 532], "memB.sc"),

@@ -279,6 +279,7 @@ pub struct Engine {
     derived_routes: RefCell<Option<Option<Rc<Vec<crate::ui_derive::Route>>>>>,
     derived_recall: RefCell<Option<Option<Rc<crate::ui_derive::RecallBoard>>>>,
     derived_backlog: RefCell<Option<Option<Rc<crate::subdir_ui::BacklogLayout>>>>,
+    derived_config: RefCell<Option<Option<Rc<crate::config::SubdirRows>>>>,
     /// 列表式回看上一帧画出的各条（区域、条目序号），供点按重放语音和翻页用。
     backlog_rows: RefCell<Vec<([f32; 4], usize)>>,
     backlog_hover: Option<usize>,
@@ -414,6 +415,16 @@ impl Engine {
             None => ("a001.sc".into(), 1024.0, 640.0, true),
         };
         crate::stage_fx::set_canvas(logical_w as i32, logical_h as i32);
+        let executables = std::cell::OnceCell::new();
+        if let Some(v) = native_vfs.as_ref() {
+            let exes = v.game_executables();
+            crate::settings::set_hse_channel(
+                exes.iter().any(|e| e.windows(9).any(|w| w == b"volumeHSE")),
+            );
+            let _ = executables.set(exes);
+        } else {
+            crate::settings::set_hse_channel(false);
+        }
         // 舞台滤镜（.screen/.overlay/.HSVfilter）用派生图名表示，由这一层按需烘焙。
         let resources: Rc<dyn ResourceStore> =
             Rc::new(crate::image_fx::FxResourceStore::new(resources));
@@ -504,10 +515,11 @@ impl Engine {
             confirm: None,
             route_select: None,
             ask: None,
-            executables: Default::default(),
+            executables,
             derived_routes: Default::default(),
             derived_recall: Default::default(),
             derived_backlog: Default::default(),
+            derived_config: Default::default(),
             backlog_rows: Default::default(),
             backlog_hover: None,
             adv_mode: 0,
@@ -1574,6 +1586,54 @@ impl Engine {
         let order = if from_exe.is_some() { exes.iter().find_map(|exe| find_rect_table(exe, &regions, list.len())) } else { None };
         Ok(assign_recall(regions, &list, order).map(Rc::new))
     }
+    /// 子目录设置页里与坐标表版式不同的部分（音量行、MUTE、角色语音），从底图推导，结果缓存。
+    fn subdir_config_rows(&self) -> Option<Rc<crate::config::SubdirRows>> {
+        if let Some(cached) = self.derived_config.borrow().as_ref() {
+            return cached.clone();
+        }
+        let derived = self.derive_config_rows().ok()?;
+        *self.derived_config.borrow_mut() = Some(derived.clone());
+        derived
+    }
+    fn derive_config_rows(&self) -> Result<Option<Rc<crate::config::SubdirRows>>, ()> {
+        use crate::config::{SLIDERS_SUBDIR, VOICE_CHECKS_SUBDIR};
+        use crate::ui_derive::{color_dots, locate_template_in, slider_tracks};
+        let ready = |name: &str| match self.resources.request_image(name) {
+            ResourceState::Ready(img) => Ok(Some(img)),
+            ResourceState::Pending => Err(()),
+            _ => Ok(None),
+        };
+        let Some(base) = ready("config/configBase.png")? else { return Ok(None) };
+        let half = base.logical_w / 2.0;
+        // 右栏音量：推出的条数不少于坐标表、且位置或条数与表不同才取代（前奏诗三行与表一致，不替换）。
+        let mut right: Vec<[f32; 4]> = slider_tracks(&base).into_iter().filter(|t| t[0] >= half).collect();
+        right.sort_by(|a, b| a[1].total_cmp(&b[1]));
+        let table: Vec<(f32, f32)> = SLIDERS_SUBDIR.iter().filter(|s| (17..=19).contains(&s.0)).map(|s| (s.2, s.3)).collect();
+        let same = right.len() == table.len()
+            && right.iter().zip(&table).all(|(r, &(x, y))| (r[0] - x).abs() <= 8.0 && (r[1] - y).abs() <= 8.0);
+        let volume = if right.len() >= table.len() && !same { right } else { Vec::new() };
+        let focus = ready("config/muteFocus.png")?;
+        let mutes = volume
+            .iter()
+            .map(|t| focus.as_ref().and_then(|f| locate_template_in(f, &base, [t[0] - 100.0, t[1] - 8.0, t[0], t[3] + 8.0])))
+            .collect();
+        // 角色语音：底图上与第一项圆点同色的圆点，比坐标表多时取代。
+        let (cx, cy) = VOICE_CHECKS_SUBDIR[0];
+        let sx = base.w as f32 / base.logical_w.max(1.0);
+        let sy = base.h as f32 / base.logical_h.max(1.0);
+        let i = (((cy * sy) as u32 * base.w + (cx * sx) as u32) * 4) as usize;
+        let color = [base.rgba[i], base.rgba[i + 1], base.rgba[i + 2]];
+        let min_x = VOICE_CHECKS_SUBDIR.iter().map(|v| v.0).fold(f32::MAX, f32::min);
+        let min_y = VOICE_CHECKS_SUBDIR.iter().map(|v| v.1).fold(f32::MAX, f32::min);
+        let max_y = VOICE_CHECKS_SUBDIR.iter().map(|v| v.1).fold(0.0, f32::max);
+        let dots = color_dots(&base, color, [min_x - 24.0, min_y - 20.0, base.logical_w, max_y + 20.0]);
+        let voices = if dots.len() > VOICE_CHECKS_SUBDIR.len() { dots } else { Vec::new() };
+        if volume.is_empty() && voices.is_empty() {
+            return Ok(None);
+        }
+        let hse = crate::settings::hse_channel();
+        Ok(Some(Rc::new(crate::config::SubdirRows { volume, mutes, voices, hse })))
+    }
     /// 列表式回看版面：有 `backlog\\base.png` 时从底图推导文字区与按钮，结果缓存。
     fn backlog_layout(&self) -> Option<Rc<crate::subdir_ui::BacklogLayout>> {
         if let Some(cached) = self.derived_backlog.borrow().as_ref() {
@@ -1975,7 +2035,8 @@ impl Engine {
                 .get(&key)
                 .filter(|name| !name.is_empty() && name.as_str() != "*")
             {
-                let (resolved, volume, pan) = parse_vol_pan(name, s.volume_se);
+                let (base, muted) = s.se_mix(name);
+                let (resolved, volume, pan) = parse_vol_pan(name, base);
                 audio
                     .play_se(
                         &resolved,
@@ -1985,7 +2046,7 @@ impl Engine {
                         true,
                         Some(1),
                         Some(1),
-                        s.mute_se,
+                        muted,
                     );
             } else {
                 audio.stop_se(channel, None);
@@ -2572,6 +2633,21 @@ impl Engine {
             crate::config::ConfigLayout::Standard
         });
         let font_picker = self.config_has_font_picker(cfg_layout);
+        let cfg_rows = (cfg_layout == crate::config::ConfigLayout::Subdir && matches!(self.phase, Phase::Config(..)))
+            .then(|| self.subdir_config_rows())
+            .flatten();
+        let knob_w = self.resources.request_image("config/knob.png").ready().map_or(25.0, |i| i.logical_size().0);
+        let config_hit = |x: f32, y: f32| {
+            cfg_rows.as_ref().and_then(|r| r.hit(x, y)).or_else(|| {
+                crate::config::hit_layout(cfg_layout, x, y).filter(|c| !cfg_rows.as_ref().is_some_and(|r| r.table_cmd_replaced(*c)))
+            })
+        };
+        let config_slider = |cmd: u8, x: f32| {
+            cfg_rows
+                .as_ref()
+                .and_then(|r| r.slider_value(cmd, x, knob_w))
+                .unwrap_or_else(|| crate::config::slider_value_layout(cfg_layout, cmd, x))
+        };
         let (lw, lh) = (self.logical_w, self.logical_h);
         let (gm_dx, gm_dy) = self.game_menu_offset();
         let enabled: Vec<bool> = (0..TITLE_MENU.len())
@@ -3121,13 +3197,13 @@ impl Engine {
             (Phase::MusicMenu(m), Action::Cancel) => m.close(),
             (Phase::Config(cfg, _), Action::MouseMove { x, y }) => {
                 self.cursor = Some((x, y));
-                cfg.hover = crate::config::hit_layout(cfg_layout, x, y)
+                cfg.hover = config_hit(x, y)
                     .filter(|cmd| matches!(* cmd, 100 | 101));
                 if let (true, Some(cmd)) = (cfg.is_active(), cfg.drag) {
                     config_slider_set(
                         &self.settings,
                         cmd,
-                        crate::config::slider_value_layout(cfg_layout, cmd, x),
+                        config_slider(cmd, x),
                     );
                 }
             }
@@ -3136,7 +3212,7 @@ impl Engine {
                     return;
                 }
                 let Some((x, y)) = self.cursor else { return };
-                let Some(cmd) = crate::config::hit_layout(cfg_layout, x, y)
+                let Some(cmd) = config_hit(x, y)
                     .filter(|&cmd| !crate::config::is_edition_widget(cmd) || edition_lines)
                 else {
                     return;
@@ -3144,7 +3220,7 @@ impl Engine {
                 cfg.hover = matches!(cmd, 100 | 101).then_some(cmd);
                 cfg.pressed_button = None;
                 match cmd {
-                    1..=3 | 17..=19 => {
+                    1..=3 | 17..=19 | crate::config::HSE_VOLUME => {
                         cfg.drag = Some(cmd);
                         self.platform_requests
                             .push_back(PlatformRequest::SetPointerCapture {
@@ -3153,7 +3229,7 @@ impl Engine {
                         config_slider_set(
                             &self.settings,
                             cmd,
-                            crate::config::slider_value_layout(cfg_layout, cmd, x),
+                            config_slider(cmd, x),
                         );
                     }
                     8 => cfg.screen_mode = 1,
@@ -3188,7 +3264,7 @@ impl Engine {
             (Phase::Config(cfg, _), Action::MouseRelease) => {
                 let hit = self
                     .cursor
-                    .and_then(|(x, y)| crate::config::hit_layout(cfg_layout, x, y))
+                    .and_then(|(x, y)| config_hit(x, y))
                     .filter(|cmd| matches!(* cmd, 100 | 101));
                 cfg.hover = hit;
                 if cfg.drag.take().is_some() {
@@ -4569,6 +4645,9 @@ impl Engine {
         let title_assets = self.resolve_title_assets();
         let memories_assets = self.resolve_memories_assets();
         let config_layout = self.resolve_config_layout();
+        let cfg_rows = (config_layout == Some(crate::config::ConfigLayout::Subdir) && matches!(self.phase, Phase::Config(..)))
+            .then(|| self.subdir_config_rows())
+            .flatten();
         let (lw, lh) = match stage {
             Some(_) => (crate::layout::STAGE_W, crate::layout::STAGE_H),
             None => (self.logical_w, self.logical_h),
@@ -5543,7 +5622,12 @@ impl Engine {
                         cmd,
                         vals[i].clamp(0, 100),
                     );
-                    let x = base_x + (201.0 * v as f32 / 100.0);
+                    let derived = cfg_rows.as_ref().filter(|_| (17..=19).contains(&cmd)).and_then(|r| {
+                        let row = (cmd - 17) as usize;
+                        let t = r.volume.get(row)?;
+                        Some((r.knob_x(row, v, kw)?, (t[1] + t[3] - kh) / 2.0))
+                    });
+                    let (x, y) = derived.unwrap_or((base_x + (201.0 * v as f32 / 100.0), y));
                     sprites2.push(SpriteDraw {
                         image: "config/knob.png".into(),
                         rect: [x, y, kw, kh],
@@ -5557,8 +5641,35 @@ impl Engine {
                     .ready()
                     .map(|i| i.logical_size())
                     .unwrap_or((40.0, 38.0));
+                let muted = [s.mute_bgm, s.mute_voice, s.mute_se, s.mute_hse];
+                if let Some(rows) = cfg_rows.as_ref().filter(|r| !r.volume.is_empty()) {
+                    // H 场景音效行（第 4 行）的旋钮。
+                    if rows.hse {
+                        if let (Some(t), Some(x)) = (rows.volume.get(3), rows.knob_x(3, s.volume_hse.clamp(0, 100), kw)) {
+                            sprites2.push(SpriteDraw {
+                                image: "config/knob.png".into(),
+                                rect: [x, (t[1] + t[3] - kh) / 2.0, kw, kh],
+                                uv: [0.0, 0.0, 1.0, 1.0],
+                                color: ac,
+                            });
+                        }
+                    }
+                    // 底图上画着 MUTE：静音时盖常亮图，否则盖淡图。
+                    for (i, m) in rows.mutes.iter().enumerate().take(rows.rows()) {
+                        let Some(m) = m else { continue };
+                        sprites2.push(SpriteDraw {
+                            image: if muted[i] { "config/muteFocus.png" } else { "config/muteBlur.png" }.into(),
+                            rect: [m[0], m[1], m[2] - m[0], m[3] - m[1]],
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            color: ac,
+                        });
+                    }
+                }
                 for (i, &(x, y)) in crate::config::MUTE_CHECKS_SUBDIR.iter().enumerate() {
-                    if [s.mute_bgm, s.mute_voice, s.mute_se][i] {
+                    if cfg_rows.as_ref().is_some_and(|r| !r.volume.is_empty()) {
+                        break;
+                    }
+                    if muted[i] {
                         sprites2.push(SpriteDraw {
                             image: "config/muteFocus.png".into(),
                             rect: [x, y, mw, mh],
@@ -5581,7 +5692,11 @@ impl Engine {
                         color: ac,
                     });
                 };
-                for (i, &(cx, cy)) in crate::config::VOICE_CHECKS_SUBDIR.iter().enumerate() {
+                let voices: Vec<(f32, f32)> = match cfg_rows.as_ref().filter(|r| !r.voices.is_empty()) {
+                    Some(r) => r.voices.clone(),
+                    None => crate::config::VOICE_CHECKS_SUBDIR.to_vec(),
+                };
+                for (i, &(cx, cy)) in voices.iter().enumerate().take(s.voice_chars.len()) {
                     if s.voice_chars[i] {
                         draw_check(cx, cy);
                     }
@@ -6672,6 +6787,7 @@ fn config_slider_set(settings: &Rc<RefCell<Settings>>, cmd: u8, v: i64) {
         17 => s.volume_bgm = v,
         18 => s.volume_voice = v,
         19 => s.volume_se = v,
+        crate::config::HSE_VOLUME => s.volume_hse = v,
         _ => {}
     }
 }
@@ -6706,6 +6822,13 @@ fn config_widget(
         20 => s.mute_bgm = !s.mute_bgm,
         21 => s.mute_voice = !s.mute_voice,
         22 => s.mute_se = !s.mute_se,
+        crate::config::HSE_MUTE => s.mute_hse = !s.mute_hse,
+        crate::config::HSE_TEST => {
+            let vol = s.volume_hse;
+            drop(s);
+            audio.borrow_mut().play_aux("config/testHSE.wav", vol, AuxChannel::TestSe);
+            return;
+        }
         23..=25 => {
             let (name, vol, channel) = match (cmd, subdir_config) {
                 (23, true) => ("config/testBGM.wav", s.volume_bgm, AuxChannel::TestBgm),
