@@ -141,6 +141,9 @@ pub struct FrameDraw {
     pub effects: Vec<EffectSpriteDraw>,
     pub(crate) movie: Option<MovieFrame>,
     pub(crate) layer_movies: Vec<(String, MovieFrame)>,
+    /// 整屏绕画面中心的旋转角（弧度），用于 `.shakeScreen O`。
+    pub rotation: f32,
+    pub(crate) fg_rotation: Option<(std::ops::Range<usize>, crate::stage_fx::FgRotation)>,
 }
 #[derive(Clone)]
 pub struct SpriteDraw {
@@ -168,6 +171,25 @@ pub struct EffectSpriteDraw {
     pub x: i32,
     pub y: i32,
     pub alpha: u16,
+}
+/// 在物理像素坐标下把顶点绕游戏画面中心旋转 `angle` 弧度（保持横纵比例不变）。
+fn rotate_ndc(vp: &Viewport, verts: &mut [Vertex], angle: f32) {
+    let center = [vp.logical_w * 0.5, vp.logical_h * 0.5];
+    rotate_about(vp, verts, angle, center, center);
+}
+fn rotate_about(vp: &Viewport, verts: &mut [Vertex], angle: f32, source: [f32; 2], target: [f32; 2]) {
+    let (w, h) = (vp.phys_w.max(1) as f32, vp.phys_h.max(1) as f32);
+    let cx = vp.origin_x + source[0] * vp.scale;
+    let cy = vp.origin_y + source[1] * vp.scale;
+    let tx = vp.origin_x + target[0] * vp.scale;
+    let ty = vp.origin_y + target[1] * vp.scale;
+    let (sin, cos) = angle.sin_cos();
+    for v in verts {
+        let px = (v.pos[0] + 1.0) * 0.5 * w - cx;
+        let py = (1.0 - v.pos[1]) * 0.5 * h - cy;
+        let (rx, ry) = (px * cos - py * sin + tx, px * sin + py * cos + ty);
+        v.pos = [rx / w * 2.0 - 1.0, 1.0 - ry / h * 2.0];
+    }
 }
 fn max_effect_pixel(
     dst_value: &mut u32,
@@ -1738,9 +1760,14 @@ impl Renderer {
         );
         let mut sprite_ranges: Vec<(std::ops::Range<usize>, String)> = Vec::new();
         let mut base_sprite_count = 0usize;
-        for s in &draw.sprites {
+        for (i, s) in draw.sprites.iter().enumerate() {
             let start = verts.len();
             verts.extend_from_slice(&Self::quad_verts(vp, s.rect, s.uv, s.color));
+            if let Some((range, rot)) = &draw.fg_rotation {
+                if range.contains(&i) {
+                    rotate_about(vp, &mut verts[start..], rot.angle, rot.source, rot.target);
+                }
+            }
             sprite_ranges.push((start..verts.len(), s.image.clone()));
             base_sprite_count += 1;
         }
@@ -1808,6 +1835,10 @@ impl Renderer {
                     );
                 start..verts.len()
             });
+        if draw.rotation != 0.0 {
+            let end = movie_range.as_ref().map_or(verts.len(), |r| r.start);
+            rotate_ndc(vp, &mut verts[..end], draw.rotation);
+        }
         let mut pinned: std::collections::HashSet<String> = sprite_ranges
             .iter()
             .map(|(_, name)| name.clone())

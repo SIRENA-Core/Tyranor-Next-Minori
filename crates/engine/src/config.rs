@@ -70,6 +70,8 @@ pub fn check_state(s: &Settings, cmd: u8) -> bool {
     match cmd {
         6 => s.play_mode != 0,
         7 => s.play_mode == 0,
+        36 => s.mode_nnl == 0,
+        37 => s.mode_nnl != 0,
         10 => s.skip_showing != 0,
         11 => s.screen_effect != 0,
         12 => s.shadow != 0,
@@ -149,6 +151,9 @@ pub const WIDGETS_CLASSIC: &[(f32, f32, f32, f32, u8)] = &[
     (236.0, 452.0, 264.0, 480.0, 5),
     (28.0, 516.0, 128.0, 550.0, 6),
     (28.0, 550.0, 128.0, 584.0, 7),
+    // 初版/优化演出脚本（ef - the first tale 的设置页底图上有这两项；只在脚本带 `[e]`/`[j]` 时生效）。
+    (136.0, 516.0, 252.0, 550.0, 36),
+    (136.0, 550.0, 252.0, 584.0, 37),
     (300.0, 48.0, 516.0, 92.0, 8),
     (300.0, 92.0, 516.0, 132.0, 9),
     (300.0, 176.0, 516.0, 220.0, 10),
@@ -204,6 +209,8 @@ pub const VOICE_CHECKS_CLASSIC: [(f32, f32); 10] = [
 pub const CHECKS_CLASSIC: &[(u8, f32, f32)] = &[
     (6, 31.0, 518.0),
     (7, 31.0, 552.0),
+    (36, 144.0, 518.0),
+    (37, 144.0, 552.0),
     (10, 310.0, 181.0),
     (11, 310.0, 224.0),
     (12, 310.0, 268.0),
@@ -349,6 +356,10 @@ pub fn hit(x: f32, y: f32) -> Option<u8> {
 pub fn hit_for(hd: bool, x: f32, y: f32) -> Option<u8> {
     hit_layout(if hd { ConfigLayout::Hd } else { ConfigLayout::Standard }, x, y)
 }
+/// 演出脚本选项（36 初版、37 优化）。
+pub fn is_edition_widget(cmd: u8) -> bool {
+    matches!(cmd, 36 | 37)
+}
 pub fn hit_layout(layout: ConfigLayout, x: f32, y: f32) -> Option<u8> {
     let list = match layout {
         ConfigLayout::Standard => WIDGETS,
@@ -453,12 +464,23 @@ mod tests {
         assert_eq!(slider_value_layout(ConfigLayout::Classic, 1, 39.0), 0);
         assert_eq!(slider_value_layout(ConfigLayout::Classic, 17, 775.0), 100);
         // 勾选标记落在底图方框内（方框左上角偏 (1, 12)）。
-        for (cmd, x, y) in [(6, 32.0, 530.0), (13, 311.0, 320.0), (16, 311.0, 555.0)] {
+        for (cmd, x, y) in [(6, 32.0, 530.0), (13, 311.0, 320.0), (16, 311.0, 555.0), (36, 145.0, 530.0), (37, 145.0, 564.0)] {
             assert_eq!(hit_layout(ConfigLayout::Classic, x + 7.0, y + 7.0), Some(cmd));
         }
         for (i, &(x, y)) in VOICE_CHECKS_CLASSIC.iter().enumerate() {
             assert_eq!(hit_layout(ConfigLayout::Classic, x + 8.0, y + 19.0), Some(26 + i as u8));
         }
+    }
+
+    #[test]
+    fn edition_checks_follow_mode_nnl() {
+        let mut s = Settings::default();
+        assert!(check_state(&s, 37) && !check_state(&s, 36), "原程序默认优化演出脚本");
+        s.mode_nnl = 0;
+        assert!(check_state(&s, 36) && !check_state(&s, 37));
+        assert_eq!(Settings::from_bytes(&s.to_bytes()).mode_nnl, 0);
+        assert_eq!(Settings::from_bytes(b"").mode_nnl, 1);
+        assert!(is_edition_widget(36) && is_edition_widget(37) && !is_edition_widget(7));
     }
 
     #[test]

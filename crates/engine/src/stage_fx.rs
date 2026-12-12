@@ -1,0 +1,752 @@
+//! ef 两作用到的几种舞台附加层：`.frame` 取景框与计时 HUD、`.cutin` 插图层、
+//! `.effect Cutin` 横向滑入滑出、`.effect Snow2*` 粒子。语义取自原程序（地址见各处注释）。
+use std::cell::Cell;
+
+thread_local! {
+    static CANVAS: Cell<(i32, i32)> = const { Cell::new((1024, 640)) };
+}
+
+/// 游戏画布尺寸（800x600 的作品与 1024x640 的作品不同），由引擎启动时设置。
+pub fn set_canvas(w: i32, h: i32) {
+    CANVAS.with(|c| c.set((w.max(1), h.max(1))));
+}
+pub fn canvas() -> (i32, i32) {
+    CANVAS.with(Cell::get)
+}
+
+/// 使用 VM 调度器的频率累计毫秒，与渲染帧率无关。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MsClock {
+    ticks: u64,
+}
+impl MsClock {
+    pub fn advance(&mut self) -> i64 {
+        let before = self.ticks * 1000 / eden_vm::Scheduler::DEFAULT_TPS;
+        self.ticks += 1;
+        (self.ticks * 1000 / eden_vm::Scheduler::DEFAULT_TPS - before) as i64
+    }
+}
+
+fn rand() -> i32 {
+    use std::cell::Cell;
+    thread_local! {
+        static STATE: Cell<u32> = const { Cell::new(0x2545_f491) };
+    }
+    STATE.with(|s| {
+        let x = s.get().wrapping_mul(214013).wrapping_add(2531011);
+        s.set(x);
+        ((x >> 16) & 0x7fff) as i32
+    })
+}
+
+// ---------------------------------------------------------------- 取景框
+
+pub const FINDER_FRAME: &str = "finder.png";
+pub const FINDER_DIGITS: &str = "finderNumber.png";
+/// 数字图 `finderNumber.png` 竖排 11 格，每格高 46。
+pub const FINDER_DIGIT_CELL: [f32; 2] = [30.0, 46.0];
+/// 时、分十位、分个位、秒十位、秒个位的位置（ef first 0x5798a8）。
+pub const FINDER_DIGIT_POS: [(f32, f32); 5] = [
+    (597.0, 13.0),
+    (641.0, 13.0),
+    (672.0, 13.0),
+    (716.0, 13.0),
+    (747.0, 13.0),
+];
+/// 电量图标位置与尺寸（59x35，画在 (28,12)）。
+pub const FINDER_BATTERY_RECT: [f32; 4] = [28.0, 12.0, 59.0, 35.0];
+
+/// `.frame finder.png` 的计时 HUD。原程序的计时器以 10ms 为单位（timeSetEvent 结构单位 0xa），
+/// `.set finderCounter = N` 把它设成 N*100，之后随真实时间增长；显示的秒数变化时写回
+/// 局部变量 `finderCounter`（ef first 0x4b5860..0x4b6c4c）。存档键 `frameParam` 保存计时值。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FinderTimer {
+    /// 计时值，10ms 为单位。
+    pub centis: i64,
+    clock: MsClock,
+    ms_rest: i64,
+}
+impl FinderTimer {
+    pub fn set_seconds(&mut self, seconds: i64) {
+        self.centis = seconds.saturating_mul(100);
+        self.ms_rest = 0;
+    }
+    pub fn seconds(&self) -> i64 {
+        (self.centis / 100).clamp(0, 35_999)
+    }
+    /// 前进一个 tick，返回显示的秒数是否变化。
+    pub fn tick(&mut self) -> bool {
+        let before = self.seconds();
+        self.ms_rest += self.clock.advance();
+        self.centis = self.centis.saturating_add(self.ms_rest / 10);
+        self.ms_rest %= 10;
+        self.seconds() != before
+    }
+    /// 五位数字：时、分十位、分个位、秒十位、秒个位（超过 9:59:59 停住）。
+    pub fn digits(&self) -> [u8; 5] {
+        let s = self.seconds();
+        let (h, m, sec) = (s / 3600, s % 3600 / 60, s % 60);
+        [
+            h as u8,
+            (m / 10) as u8,
+            (m % 10) as u8,
+            (sec / 10) as u8,
+            (sec % 10) as u8,
+        ]
+    }
+    /// 电量图标（ef first 0x5a9bb4 表）：超过 9 小时空、7 小时低、5 小时中，否则满。
+    pub fn battery(&self) -> &'static str {
+        match self.seconds() {
+            s if s > 32_400 => "batZero.png",
+            s if s > 25_200 => "batLow.png",
+            s if s > 18_000 => "batMid.png",
+            _ => "batFull.png",
+        }
+    }
+}
+
+// ---------------------------------------------------------------- .cutin
+
+/// `.cutin` 插图层（ef - the latter tale，管理器在场景 +0x1668）。图层 z=80100，比选项按钮
+/// （80000）和消息窗都高；不进存档。
+/// - `load`：载入并缓存；载入失败不缓存（0x458403）。
+/// - `present`：没缓存先载入，再显示（0x4585ba）；名字为空才隐藏。`*` 不会被当成空名，
+///   它会被当作图名去载入，载入失败、查不到缓存，于是什么也不做，上一张继续显示。
+/// - `release`：正在显示的是这张就隐藏，然后从缓存删掉（0x4584f7）。
+/// - `releaseall`：隐藏并清空缓存（0x458564）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CutinLayer {
+    pub cached: Vec<String>,
+    pub shown: Option<String>,
+}
+impl CutinLayer {
+    /// `exists` 判断图片能否载入。
+    pub fn load(&mut self, name: &str, exists: impl Fn(&str) -> bool) -> bool {
+        if !exists(name) {
+            return false;
+        }
+        if self.shown.as_deref() == Some(name) {
+            self.shown = None;
+        }
+        if !self.cached.iter().any(|n| n == name) {
+            self.cached.push(name.to_owned());
+        }
+        true
+    }
+    pub fn present(&mut self, name: &str, exists: impl Fn(&str) -> bool) {
+        if name.is_empty() {
+            self.shown = None;
+            return;
+        }
+        if !self.cached.iter().any(|n| n == name) {
+            self.load(name, &exists);
+        }
+        if self.cached.iter().any(|n| n == name) {
+            self.shown = Some(name.to_owned());
+        }
+    }
+    pub fn release(&mut self, name: &str) {
+        if self.shown.as_deref() == Some(name) {
+            self.shown = None;
+        }
+        self.cached.retain(|n| n != name);
+    }
+    pub fn release_all(&mut self) {
+        self.shown = None;
+        self.cached.clear();
+    }
+}
+
+// ---------------------------------------------------------------- .effect Cutin
+
+/// `.effect Cutin <图> <停留> <速度>`（ef first 0x50ea30 构造、0x50e470 更新）。
+/// 图片垂直居中（`max(0,(H-h)/2)`），速度为正从左滑入、向右滑出，为负从右滑入、向左滑出。
+/// 初速 ±2 像素/次，每次乘以 `|速度|/100`（不大于 1 时取 1.5）。滑到位后播放同名 `.wav`，
+/// 停留时间（毫秒）小于 0 时等到 fadeout 才滑出，也可被下一个特效直接替换。
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffectCutin {
+    pub image: String,
+    pub w: i32,
+    pub h: i32,
+    pub y: i32,
+    pub x: i32,
+    from_left: bool,
+    accel: f64,
+    vel: f64,
+    hold: i64,
+    state: u8,
+    clock: MsClock,
+    pending_ms: i64,
+    /// 滑到位时该播放的音效（原程序：图名去掉扩展名加 `.wav`）。
+    pub sound: Option<String>,
+}
+impl EffectCutin {
+    pub fn new(image: &str, w: i32, h: i32, hold: i64, speed: i64) -> Self {
+        let (cw, ch) = canvas();
+        let from_left = speed >= 0;
+        let ratio = speed.unsigned_abs() as f64 / 100.0;
+        let accel = if ratio <= 1.0 { 1.5 } else { ratio };
+        let stem = image.rsplit_once('.').map_or(image, |(s, _)| s);
+        EffectCutin {
+            image: image.to_owned(),
+            w,
+            h,
+            y: ((ch - h) / 2).max(0),
+            x: if from_left { -w } else { cw },
+            from_left,
+            accel,
+            vel: if from_left { 2.0 } else { -2.0 },
+            hold,
+            state: 0,
+            clock: MsClock::default(),
+            pending_ms: 0,
+            sound: Some(format!("{stem}.wav")),
+        }
+    }
+    pub fn finished(&self) -> bool {
+        self.state >= 3
+    }
+    /// 0x50e6e0 仅在停留阶段检查淡出标记。清掉停留时间即可，滑入和到位音效照常完成。
+    pub fn fadeout(&mut self) {
+        self.hold = 0;
+    }
+    fn step(&mut self) {
+        self.x = self.x.saturating_add(self.vel as i32);
+        self.vel *= self.accel;
+    }
+    /// 前进一个 tick；返回这一刻需要播放的音效。
+    pub fn tick(&mut self) -> Option<String> {
+        let elapsed = self.clock.advance();
+        self.pending_ms += elapsed;
+        // 原程序两次更新至少间隔 4ms。
+        if self.pending_ms < 4 {
+            return None;
+        }
+        let elapsed = std::mem::take(&mut self.pending_ms);
+        let mut sound = None;
+        match self.state {
+            0 => {
+                self.step();
+                let arrived = if self.from_left {
+                    self.x >= 0
+                } else {
+                    self.x <= 0
+                };
+                if arrived {
+                    self.x = 0;
+                    self.state = 1;
+                    sound = self.sound.take();
+                }
+            }
+            1 => {
+                if self.hold < 0 {
+                    return None;
+                }
+                if self.hold > 0 {
+                    self.hold -= elapsed;
+                    if self.hold > 0 {
+                        return None;
+                    }
+                    self.hold = 0;
+                }
+                self.x = 0;
+                self.vel = if self.from_left { 2.0 } else { -2.0 };
+                self.state = 2;
+                self.tick_out();
+            }
+            2 => self.tick_out(),
+            _ => {}
+        }
+        sound
+    }
+    fn tick_out(&mut self) {
+        self.step();
+        let gone = if self.from_left {
+            self.x >= self.w
+        } else {
+            self.x <= -self.w
+        };
+        if gone {
+            self.x = if self.from_left { self.w } else { -self.w };
+            self.state = 3;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- .effect Snow2*
+
+/// `.effect Snow2|Snow2H|Snow2HR <前缀> <数量> <速度>`（ef first 0x50b540 / 0x5428e0 / 0x5424f0，
+/// 更新 0x50b040）。粒子图为 `前缀S.png`/`前缀M.png`/`前缀L.png`。
+/// - `Snow2` 竖直下落，`Snow2H` 向右横飞，`Snow2HR` 是 `Snow2H` 上下左右镜像。
+/// - 数量是目标粒子数：每帧最多新增一个（新粒子随机出现在画面内并从透明渐显），
+///   减少时等粒子飞出画面再减。
+/// - 速度的绝对值决定主方向速度 `(|v|*256 + rand)/65536` 像素/毫秒，负数每帧清空画布，
+///   非负时画布不清空、每帧 alpha 减 0x30，留下拖尾。
+/// - 同名、同前缀、同速度再次执行时只改数量。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snow2Effect {
+    pub prefix: String,
+    pub horizontal: bool,
+    pub mirrored: bool,
+    pub speed: i32,
+    pub trails: bool,
+    pub target: i32,
+    pub particles: Vec<Snow2Particle>,
+    /// 全局淡入淡出 0..=256。
+    pub alpha: i32,
+    acc: i64,
+    pub fading: bool,
+    clock: MsClock,
+    pending_ms: i64,
+    /// 拖尾模式下留在画布上的旧印记：(图层档, x, y, alpha)。
+    pub stamps: Vec<(u8, i32, i32, i32)>,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct Snow2Particle {
+    pub alive: bool,
+    fx: i64,
+    fy: i64,
+    vx: i64,
+    vy: i64,
+    dir: bool,
+    pub tier: u8,
+    pub x: i32,
+    pub y: i32,
+    pub alpha: i32,
+}
+pub const SNOW2_TIERS: [&str; 3] = ["S.png", "M.png", "L.png"];
+
+impl Snow2Effect {
+    /// `name` 为 `Snow2` / `Snow2H` / `Snow2HR`。
+    pub fn new(name: &str, prefix: &str, count: i64, speed: i64) -> Option<Self> {
+        let (horizontal, mirrored) = match name {
+            "Snow2" => (false, false),
+            "Snow2H" => (true, false),
+            "Snow2HR" => (true, true),
+            _ => return None,
+        };
+        Some(Snow2Effect {
+            prefix: prefix.to_owned(),
+            horizontal,
+            mirrored,
+            speed: speed.unsigned_abs().min(1 << 20) as i32,
+            trails: speed >= 0,
+            target: count.clamp(0, 2000) as i32,
+            particles: Vec::new(),
+            alpha: 0,
+            acc: 0,
+            fading: false,
+            clock: MsClock::default(),
+            pending_ms: 0,
+            stamps: Vec::new(),
+        })
+    }
+    pub fn same_kind(&self, other: &Snow2Effect) -> bool {
+        self.prefix == other.prefix
+            && self.horizontal == other.horizontal
+            && self.mirrored == other.mirrored
+            && self.speed == other.speed
+            && self.trails == other.trails
+    }
+    pub fn image(&self, tier: u8) -> String {
+        format!("{}{}", self.prefix, SNOW2_TIERS[tier.min(2) as usize])
+    }
+    pub fn fadeout(&mut self) {
+        if !self.fading {
+            self.fading = true;
+            self.acc = 0;
+        }
+    }
+    fn spawn(&self, edge: bool) -> Snow2Particle {
+        let (w, h) = canvas();
+        let s = (self.speed as i64) << 8;
+        let (x0, y0, vx, vy, main) = if self.horizontal {
+            let x0 = if edge {
+                -(rand() % 30)
+            } else {
+                rand() % (w + 100)
+            };
+            let y0 = rand() % (h + 60);
+            let vy = if s > 0 { rand() as i64 % s } else { 0 };
+            let vx = s + rand() as i64;
+            (x0, y0, vx, vy, vx)
+        } else {
+            let x0 = rand() % (w + 100);
+            let y0 = if edge {
+                -(rand() % 30)
+            } else {
+                rand() % (h + 60)
+            };
+            let vx = if s > 0 { rand() as i64 % s } else { 0 };
+            let vy = s + rand() as i64;
+            (x0, y0, vx, vy, vy)
+        };
+        let dir = rand() > 0x3fff;
+        let tier = if main < s + 0x4000 {
+            0
+        } else if main >= s + 0x5555 {
+            2
+        } else {
+            1
+        };
+        Snow2Particle {
+            alive: true,
+            fx: (x0 as i64) << 16,
+            fy: (y0 as i64) << 16,
+            vx,
+            vy,
+            dir,
+            tier,
+            x: x0 - 50,
+            y: y0 - 50,
+            alpha: 255,
+        }
+    }
+    fn display(v: i64, offset: i32) -> i32 {
+        if v < 0 {
+            -offset - ((-v) >> 16) as i32
+        } else {
+            (v >> 16) as i32 - offset
+        }
+    }
+    fn move_particle(&self, p: &mut Snow2Particle, dt: i64) {
+        let (w, h) = canvas();
+        if self.horizontal {
+            if p.dir {
+                p.fy += p.vy * dt
+            } else {
+                p.fy -= p.vy * dt
+            }
+            p.fx += p.vx * dt;
+        } else {
+            if p.dir {
+                p.fx += p.vx * dt
+            } else {
+                p.fx -= p.vx * dt
+            }
+            p.fy += p.vy * dt;
+        }
+        p.x = Self::display(p.fx, 50);
+        p.y = Self::display(p.fy, 30);
+        let out = if self.horizontal { p.x >= w } else { p.y >= h };
+        if out {
+            p.alive = false;
+        }
+    }
+    /// 前进一个 tick；返回 false 表示淡出结束、可以移除。
+    pub fn tick(&mut self) -> bool {
+        self.pending_ms += self.clock.advance();
+        // 原程序：与上次相隔不足一帧不更新，超过 20ms 按一帧算。
+        if self.pending_ms < 16 {
+            return true;
+        }
+        let dt = std::mem::take(&mut self.pending_ms).min(20);
+        if self.trails {
+            for stamp in &mut self.stamps {
+                stamp.3 -= 0x30;
+            }
+            self.stamps.retain(|s| s.3 > 0);
+        }
+        self.acc += dt;
+        let step = (self.acc >> 4) as i32;
+        if self.fading {
+            self.alpha -= step;
+        } else {
+            self.alpha = (self.alpha + step).min(256);
+        }
+        let mut i = 0;
+        while i < self.particles.len() {
+            if !self.particles[i].alive {
+                let mut fresh = self.spawn(true);
+                fresh.alpha = 255;
+                self.particles[i] = fresh;
+                i += 1;
+                continue;
+            }
+            let mut p = self.particles[i].clone();
+            self.move_particle(&mut p, dt);
+            self.particles[i] = p;
+            if self.particles.len() as i32 > self.target && !self.particles[i].alive {
+                self.particles.remove(i);
+                continue;
+            }
+            if self.particles[i].alive && self.particles[i].alpha < 255 {
+                let grow = ((self.acc >> 8) as i32).max(1);
+                self.particles[i].alpha = (self.particles[i].alpha + grow).min(255);
+            }
+            i += 1;
+        }
+        if (self.particles.len() as i32) < self.target {
+            let mut fresh = self.spawn(false);
+            fresh.alpha = 0;
+            self.particles.push(fresh);
+        }
+        if self.trails {
+            for p in self.particles.iter().filter(|p| p.alive) {
+                let a = p.alpha * self.alpha.max(0) / 255;
+                if a > 0 {
+                    self.stamps.push((p.tier, p.x, p.y, a));
+                }
+            }
+        }
+        !(self.fading && self.alpha < 1)
+    }
+}
+
+/// 0x460ff0..0x461196：近景每 10ms 移动 speed 像素，远景速度为 1/5。
+/// 前景在图片超出画布的范围内按正弦曲线摆动。
+#[derive(Debug, Clone, PartialEq)]
+pub struct WalkScroll {
+    pub near: i64,
+    pub far: i64,
+    speed: i64,
+    period: i64,
+    elapsed: i64,
+    clock: MsClock,
+}
+impl WalkScroll {
+    pub fn new(period: i64, speed: i64) -> Self {
+        Self {
+            near: 0,
+            far: 0,
+            speed: speed.clamp(-32768, 32767),
+            period: period.saturating_abs().max(1),
+            elapsed: 0,
+            clock: MsClock::default(),
+        }
+    }
+    pub fn tick(&mut self) {
+        self.elapsed += self.clock.advance();
+        let x = self.elapsed * self.speed / 10;
+        if (x - self.near).abs() >= 2 {
+            self.near = x;
+            if (x - self.far * 5).abs() > 5 {
+                self.far = x / 5;
+            }
+        }
+    }
+    pub fn sway(&self) -> f32 {
+        (std::f64::consts::TAU * (self.near % self.period) as f64 / self.period as f64)
+            .sin()
+            .abs() as f32
+    }
+}
+
+/// 前景旋转的两组坐标是源轴心与画面目标点。0x474a2d/0x42e4d4
+/// 将时钟拨到终点，0x42ae51 在最后一帧固定到指定终角。
+#[derive(Debug, Clone, PartialEq)]
+pub struct FgRotation {
+    pub source: [f32; 2],
+    pub target: [f32; 2],
+    pub angle: f32,
+    pub waiting: bool,
+    start: f32,
+    end: f32,
+    sign: f32,
+    duration: i64,
+    elapsed: i64,
+    clock: MsClock,
+}
+impl FgRotation {
+    pub fn command(slot: &mut Option<Self>, r: &eden_formats::script::Rotate) {
+        let args = &r.args;
+        match (r.sub.as_str(), args.len()) {
+            ("end", 0) => {
+                if let Some(rot) = slot {
+                    rot.finish();
+                }
+            }
+            ("wait", 0) => {
+                if let Some(rot) = slot {
+                    rot.waiting = rot.elapsed < rot.duration;
+                }
+            }
+            ("start", 8) | ("set", 5) => {
+                let v = |i: usize| args[i].script_int(0) as f32;
+                let start = v(4).to_radians();
+                let timed = args.len() == 8;
+                let duration = if timed {
+                    args[7].script_int(0).max(0)
+                } else {
+                    0
+                };
+                let end = if timed { v(5).to_radians() } else { start };
+                *slot = Some(Self {
+                    source: [v(0), v(1)],
+                    target: [v(2), v(3)],
+                    start,
+                    end,
+                    duration,
+                    elapsed: 0,
+                    waiting: false,
+                    sign: if timed && v(6) == 0.0 { -1.0 } else { 1.0 },
+                    angle: if duration == 0 { end } else { start },
+                    clock: MsClock::default(),
+                });
+            }
+            _ => log::warn!("rotateFG 参数不支持: {r:?}"),
+        }
+    }
+    fn finish(&mut self) {
+        self.elapsed = self.duration;
+        self.angle = self.end;
+        self.waiting = false;
+    }
+    pub fn tick(&mut self, skip: bool) {
+        if self.elapsed >= self.duration {
+            return;
+        }
+        self.elapsed = self.elapsed.saturating_add(self.clock.advance());
+        if skip || self.elapsed >= self.duration {
+            self.finish();
+        } else {
+            self.angle = self.start
+                + self.sign
+                    * (self.end - self.start).abs()
+                    * (self.elapsed as f32 / self.duration as f32);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn walking_layers_have_independent_speeds() {
+        let mut w = WalkScroll::new(60, -2);
+        for _ in 0..10 {
+            w.tick();
+        }
+        // 0x461024 使用严格 >5；余量正好为 5 时下一次才进位。
+        assert_eq!((w.near, w.far), (-20, -3));
+        assert!((w.sway() - 0.8660254).abs() < 0.001);
+        w.tick();
+        assert_eq!((w.near, w.far), (-22, -4));
+    }
+    #[test]
+    fn rotation_wait_and_end_use_the_active_clock() {
+        use eden_formats::script::{NodeKind, ScriptIr};
+        let mut rot = None;
+        let run = |s: &str, slot: &mut Option<FgRotation>| {
+            let ir = ScriptIr::parse(s);
+            let NodeKind::RotateFg(r) = &ir.nodes[0].kind else {
+                panic!()
+            };
+            FgRotation::command(slot, r);
+        };
+        run(".rotateFG end", &mut rot);
+        assert!(rot.is_none());
+        run(".rotateFG start 40 30 40 30 0 180 1 1000", &mut rot);
+        run(".rotateFG wait", &mut rot);
+        let r = rot.as_mut().unwrap();
+        for _ in 0..50 {
+            r.tick(false);
+        }
+        assert!(r.waiting && (r.angle.to_degrees() - 90.0).abs() < 0.001);
+        run(".rotateFG end", &mut rot);
+        let r = rot.unwrap();
+        assert!(!r.waiting && (r.angle.to_degrees() - 180.0).abs() < 0.001);
+    }
+    #[test]
+    fn finder_timer_counts_real_time_and_formats_digits() {
+        let mut t = FinderTimer::default();
+        t.set_seconds(3_725);
+        assert_eq!(t.digits(), [1, 0, 2, 0, 5]);
+        let mut changed = 0;
+        for _ in 0..eden_vm::Scheduler::DEFAULT_TPS {
+            if t.tick() {
+                changed += 1;
+            }
+        }
+        assert_eq!(t.seconds(), 3_726);
+        assert_eq!(changed, 1);
+        assert_eq!(t.battery(), "batFull.png");
+        t.set_seconds(30_000);
+        assert_eq!(t.battery(), "batLow.png");
+        t.set_seconds(99_999);
+        assert_eq!(t.digits(), [9, 5, 9, 5, 9]);
+        assert_eq!(t.battery(), "batZero.png");
+    }
+
+    #[test]
+    fn cutin_star_does_not_hide_and_release_all_clears() {
+        let exists = |n: &str| n != "*";
+        let mut c = CutinLayer::default();
+        c.load("a.png", exists);
+        c.present("a.png", exists);
+        assert_eq!(c.shown.as_deref(), Some("a.png"));
+        c.present("*", exists);
+        assert_eq!(
+            c.shown.as_deref(),
+            Some("a.png"),
+            "`*` 载入失败，上一张继续显示"
+        );
+        c.present("b.png", exists);
+        assert_eq!(c.shown.as_deref(), Some("b.png"));
+        c.release("b.png");
+        assert_eq!(c.shown, None);
+        c.present("a.png", exists);
+        c.release_all();
+        assert_eq!(c, CutinLayer::default());
+    }
+
+    #[test]
+    fn effect_cutin_slides_in_holds_and_slides_out() {
+        set_canvas(800, 600);
+        let mut c = EffectCutin::new("ev_x.png", 800, 300, 100, 1000);
+        assert_eq!((c.x, c.y), (-800, 150));
+        let mut sound = None;
+        for _ in 0..30 {
+            if let Some(s) = c.tick() {
+                sound = Some(s);
+            }
+            if c.state == 1 {
+                break;
+            }
+        }
+        assert_eq!(c.x, 0);
+        assert_eq!(sound.as_deref(), Some("ev_x.wav"));
+        for _ in 0..eden_vm::Scheduler::DEFAULT_TPS {
+            c.tick();
+        }
+        assert!(c.finished());
+        // 停留为负时一直停着。
+        let mut forever = EffectCutin::new("ev_y.png", 400, 700, -1, -100);
+        assert_eq!((forever.x, forever.y), (800, 0));
+        for _ in 0..600 {
+            forever.tick();
+        }
+        assert_eq!((forever.x, forever.finished()), (0, false));
+    }
+
+    #[test]
+    fn snow2_ramps_count_and_fades_out() {
+        set_canvas(800, 600);
+        let mut s = Snow2Effect::new("Snow2H", "p", 10, -32).unwrap();
+        assert!(s.horizontal && !s.mirrored && !s.trails);
+        for _ in 0..80 {
+            assert!(s.tick());
+        }
+        assert_eq!(s.particles.len(), 10);
+        assert_eq!(s.alpha, 256);
+        assert!(s.particles.iter().all(|p| p.tier <= 2));
+        s.target = 3;
+        for _ in 0..600 {
+            s.tick();
+        }
+        assert_eq!(s.particles.len(), 3);
+        s.fadeout();
+        let mut alive = true;
+        for _ in 0..eden_vm::Scheduler::DEFAULT_TPS {
+            alive = s.tick();
+            if !alive {
+                break;
+            }
+        }
+        assert!(!alive);
+        assert!(Snow2Effect::new("Snow3", "p", 1, 1).is_none());
+        let trails = Snow2Effect::new("Snow2", "p", 5, 8).unwrap();
+        assert!(trails.trails && !trails.horizontal);
+    }
+}

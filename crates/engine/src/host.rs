@@ -6,10 +6,10 @@ use crate::scene::{MessageState, Scene};
 use crate::settings::Settings;
 use crate::storage::StorageBackend;
 use eden_formats::script::{
-    Arg, CharCmd, Effect, Message, Movie, Panel, PlayBgm, PlaySe, Raw, ScrollXf, Stage,
-    Transition,
+    Arg, CharCmd, Cutin, Effect, Message, Movie, Panel, PlayBgm, PlaySe, Raw, Rotate, ScrollXf,
+    Stage, Transition,
 };
-use eden_vm::Host;
+use eden_vm::{Host, StageFilters};
 use std::cell::RefCell;
 use std::rc::Rc;
 pub fn strict_mode_from_env() -> bool {
@@ -73,6 +73,43 @@ impl EngineHost {
         {
             log::warn!("已读表持久化失败: {error}");
         }
+    }
+    fn persist_cg_seen(&self) {
+        if let Err(error) = self.storage.write("cgseen.tsv", &self.cg_seen.borrow().to_bytes()) {
+            log::warn!("CG 解锁集持久化失败: {error}");
+        }
+    }
+    /// 图片能否载入（读取中也算能，失败或缺失算不能）。
+    fn image_loadable(&self, name: &str) -> bool {
+        use crate::resource::ResourceState;
+        !name.is_empty()
+            && matches!(self.resources.request_image(name), ResourceState::Ready(_) | ResourceState::Pending)
+    }
+    fn image_size(&self, name: &str) -> Option<(i32, i32)> {
+        use crate::resource::ResourceState;
+        match self.resources.request_image(name) {
+            ResourceState::Ready(img) => Some((img.logical_w.round() as i32, img.logical_h.round() as i32)),
+            _ => None,
+        }
+    }
+    fn effect_cutin(&mut self, e: &Effect) {
+        let Some(image) = e.name2.as_ref().map(|n| n.to_string()).filter(|n| !n.is_empty() && n != "*") else {
+            log::warn!("effect(Cutin) 缺少图片名，忽略");
+            return;
+        };
+        // 缺省的整数参数按 0 处理（0x50ea30 用 atoi）。
+        let hold = e.ints.first().map(arg_i).unwrap_or(0);
+        let speed = e.ints.get(1).map(arg_i).unwrap_or(0);
+        // 原程序在创建前就登记 CG 已看（0x535c70）；快进时只登记、不创建特效。
+        self.cg_seen.borrow_mut().insert(&image);
+        self.persist_cg_seen();
+        if self.scene.borrow().skip_effects() {
+            return;
+        }
+        let (w, h) = self.image_size(&image).unwrap_or_else(crate::stage_fx::canvas);
+        self.scene
+            .borrow_mut()
+            .start_effect_cutin(crate::stage_fx::EffectCutin::new(&image, w, h, hold, speed));
     }
     fn play_voice_resolved(&mut self, name: &str) {
         self.audio.borrow_mut().stop_voice();
@@ -252,9 +289,24 @@ impl Host for EngineHost {
                 let life = e.ints.get(1).map(arg_i).unwrap_or(6000);
                 self.scene.borrow_mut().start_firefly_prefix(&prefix, count, life);
             }
+            // ef first 0x50be70 / latter 0x46002d：固定 50 个粒子，参数不读。
+            "Snow" | "SnowH" => self.scene.borrow_mut().start_effect_snow(),
+            name @ ("Snow2" | "Snow2H" | "Snow2HR") => {
+                let prefix = e.name2.as_ref().map(|n| n.to_string()).unwrap_or_default();
+                let count = e.ints.first().map(arg_i).unwrap_or(0);
+                let speed = e.ints.get(1).map(arg_i).unwrap_or(0);
+                match crate::stage_fx::Snow2Effect::new(name, &prefix, count, speed) {
+                    Some(effect) => self.scene.borrow_mut().start_snow2(effect),
+                    None => log::warn!("effect({name}) 参数无效：{prefix} {count} {speed}"),
+                }
+            }
+            "Cutin" => self.effect_cutin(e),
             "WScroll2" => {
-                self.scene.borrow_mut().wscroll2_active = true;
-                log::debug!("effect(WScroll2) 已登记背景滚屏状态（静帧兼容模式）");
+                let mut scene = self.scene.borrow_mut();
+                scene.end_effect();
+                if let [period, speed, ..] = e.ints.as_slice() {
+                    scene.walk = Some(crate::stage_fx::WalkScroll::new(arg_i(period), arg_i(speed)));
+                }
             }
             "fadeout" => self.scene.borrow_mut().fadeout_effect(),
             "end" | "*" => self.scene.borrow_mut().end_effect(),
@@ -373,6 +425,41 @@ impl Host for EngineHost {
             self.scene.borrow_mut().runtime_error.get_or_insert(error);
         }
         script
+    }
+    fn script_edition(&self) -> char {
+        if self.settings.borrow().mode_nnl != 0 { 'e' } else { 'j' }
+    }
+    fn stage_filters(&mut self, filters: &StageFilters) {
+        self.scene.borrow_mut().filters = filters.clone();
+    }
+    fn frame(&mut self, file: &str) {
+        let mut scene = self.scene.borrow_mut();
+        scene.frame = (!file.is_empty() && file != "*").then(|| file.to_owned());
+    }
+    fn cutin(&mut self, c: &Cutin) {
+        let exists = |name: &str| self.image_loadable(name);
+        let mut scene = self.scene.borrow_mut();
+        match c {
+            Cutin::Load(name) => {
+                if !scene.cutin.load(name, exists) {
+                    log::debug!("cutin load {name}：图片载入失败，按原程序不缓存");
+                }
+            }
+            Cutin::Present(name) => scene.cutin.present(name, exists),
+            Cutin::Release(name) => scene.cutin.release(name),
+            Cutin::ReleaseAll => scene.cutin.release_all(),
+        }
+    }
+    fn rotate_fg(&mut self, r: &Rotate) {
+        crate::stage_fx::FgRotation::command(&mut self.scene.borrow_mut().rotation, r);
+    }
+    fn local_var_set(&mut self, name: &str, value: &str) {
+        if name == "finderCounter" {
+            let seconds = value.trim().parse::<i64>().unwrap_or(0);
+            let mut scene = self.scene.borrow_mut();
+            scene.finder.set_seconds(seconds);
+            scene.finder_written = scene.finder.seconds();
+        }
     }
     fn unknown(&mut self, raw: &Raw) {
         if self.strict_mode {

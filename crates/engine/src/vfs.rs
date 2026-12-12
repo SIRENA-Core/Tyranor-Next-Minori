@@ -332,6 +332,7 @@ pub struct Vfs {
     localization: Option<crate::localization::LocalizationMount>,
     localization_error: RefCell<Option<String>>,
     scripts: RefCell<HashMap<String, Option<Rc<ScriptIr>>>>,
+    edition_lines: std::cell::Cell<Option<bool>>,
     images: RefCell<ByteLru<Rc<Image>>>,
     anis: RefCell<ByteLru<Rc<Ani>>>,
 }
@@ -543,6 +544,7 @@ impl Vfs {
             localization,
             localization_error: RefCell::new(None),
             scripts: RefCell::new(HashMap::new()),
+            edition_lines: std::cell::Cell::new(None),
             images: RefCell::new(ByteLru::new(IMAGE_CACHE_BUDGET)),
             anis: RefCell::new(ByteLru::new(ANI_CACHE_BUDGET)),
         };
@@ -566,6 +568,19 @@ impl Vfs {
             .filter(|entry| seen.insert(entry.name.to_ascii_lowercase()))
             .map(|entry| entry.name.clone())
             .collect()
+    }
+    /// 脚本里有没有 `[e]` / `[j]` 行首前缀（初版/优化演出脚本两套写法）。结果缓存，设置页据此
+    /// 决定是否显示演出脚本选项。
+    pub fn has_edition_lines(&self) -> bool {
+        if let Some(hit) = self.edition_lines.get() {
+            return hit;
+        }
+        let hit = self
+            .script_names()
+            .iter()
+            .any(|name| self.read_entry("scr", name).is_some_and(|bytes| bytes_have_edition_lines(&bytes)));
+        self.edition_lines.set(Some(hit));
+        hit
     }
     pub fn script_names(&self) -> Vec<String> {
         self.entry_names("scr").into_iter().filter(|name| name.to_ascii_lowercase().ends_with(".sc")).collect()
@@ -814,8 +829,8 @@ impl Vfs {
         } else {
             self.read_entry("scr", &key)
                 .map(|bytes| if self.native_chinese {
-                    // 原生中文版由英文版改制，脚本里的 `[e]` / `[j]` 行取英文版一侧。
-                    ScriptIr::parse_chinese_bytes(&eden_formats::script::select_edition_lines(&bytes, b'e'))
+                    // `[e]` / `[j]` 版本前缀留在节点上，由 VM 按设置页的演出脚本选项筛选。
+                    ScriptIr::parse_chinese_bytes(&bytes)
                 } else if self.translation_for("scr", &key).is_some() {
                     let mut ir = ScriptIr::parse_chinese_bytes(&bytes);
                     crate::localization::restore_panel_lines(&mut ir, || {
@@ -1105,6 +1120,12 @@ impl Vfs {
         }
         None
     }
+}
+/// 行首是否出现 `[e]` 或 `[j]`（原程序只认这两个版本标记）。
+pub fn bytes_have_edition_lines(bytes: &[u8]) -> bool {
+    bytes.windows(3).enumerate().any(|(i, w)| {
+        w[0] == b'[' && w[2] == b']' && matches!(w[1], b'e' | b'j') && (i == 0 || bytes[i - 1] == b'\n')
+    })
 }
 pub fn decode_png(bytes: &[u8]) -> anyhow::Result<Image> {
     let mut decoder = png::Decoder::new(bytes);
