@@ -206,7 +206,10 @@ impl FontSource {
     }
     fn load(self) -> anyhow::Result<GlyphAtlas> {
         match self {
-            Self::Bytes { bytes, name } => GlyphAtlas::from_bytes_named(bytes, name),
+            Self::Bytes { bytes, name } => GlyphAtlas::from_bytes_named(bytes, name.clone()).or_else(|error| {
+                log::warn!("字体 {name} 载入失败（{error}），改用系统字体");
+                GlyphAtlas::from_system_named("")
+            }),
             Self::System { preferred } => GlyphAtlas::from_system_named(&preferred),
         }
     }
@@ -250,6 +253,7 @@ pub struct Engine {
     pub auto_advance_every: Option<std::time::Duration>,
     pub exit_after: Option<std::time::Duration>,
     pub clicks_at: Vec<std::time::Duration>,
+    pub rclicks_at: Vec<std::time::Duration>,
     pub hovers_at: Vec<(std::time::Duration, f32, f32)>,
     pub save_at: Option<(std::time::Duration, PathBuf)>,
     cg_ani: Option<Rc<eden_formats::Ani>>,
@@ -265,6 +269,22 @@ pub struct Engine {
     active_context_menu: Option<RequestId>,
     pending_save_comment: Option<(RequestId, usize)>,
     game_menu: crate::gamemenu::GameMenu,
+    /// 子目录界面族的侧边菜单、右键菜单与画面确认框（有对应素材时代替 gameMenu 和平台菜单）。
+    side_menu: crate::subdir_ui::SideMenu,
+    rclick: Option<crate::subdir_ui::RClickMenu>,
+    confirm: Option<crate::subdir_ui::Confirm>,
+    route_select: Option<crate::subdir_ui::RouteSelect>,
+    ask: Option<crate::subdir_ui::Ask>,
+    executables: std::cell::OnceCell<Vec<Vec<u8>>>,
+    voice_keys: Rc<Vec<String>>,
+    derived_routes: RefCell<Option<Option<Rc<Vec<crate::ui_derive::Route>>>>>,
+    derived_recall: RefCell<Option<Option<Rc<crate::ui_derive::RecallBoard>>>>,
+    derived_backlog: RefCell<Option<Option<Rc<crate::subdir_ui::BacklogLayout>>>>,
+    derived_config: RefCell<Option<Option<Rc<crate::config::SubdirRows>>>>,
+    derived_flat_voices: RefCell<Option<Option<Rc<crate::config::FlatVoiceRows>>>>,
+    /// 列表式回看上一帧画出的各条（区域、条目序号），供点按重放语音和翻页用。
+    backlog_rows: RefCell<Vec<([f32; 4], usize)>>,
+    backlog_hover: Option<usize>,
     adv_mode: u8,
     skip_stopped_unread: bool,
     auto_ticks: u32,
@@ -339,7 +359,7 @@ impl Engine {
             ),
         );
         let settings = Rc::new(RefCell::new(Settings::load_or_default()));
-        let font = if let Some((bytes, name)) = vfs.override_font() {
+        let font = if let Some((bytes, name)) = vfs.override_font().or_else(|| vfs.game_font()) {
             FontSource::bytes(bytes, name)
         } else {
             FontSource::System {
@@ -397,6 +417,22 @@ impl Engine {
             None => ("a001.sc".into(), 1024.0, 640.0, true),
         };
         crate::stage_fx::set_canvas(logical_w as i32, logical_h as i32);
+        let executables = std::cell::OnceCell::new();
+        let voice_keys = if let Some(v) = native_vfs.as_ref() {
+            let exes = v.game_executables();
+            crate::settings::set_hse_channel(
+                exes.iter().any(|e| e.windows(9).any(|w| w == b"volumeHSE")),
+            );
+            let voice_entries = v.entry_names("voice");
+            let keys = crate::ui_derive::derive_voice_keys(&exes, &voice_entries);
+            log::info!("角色配音键（{} 项）: {:?}", keys.len(), keys);
+            let _ = executables.set(exes);
+            Rc::new(keys)
+        } else {
+            crate::settings::set_hse_channel(false);
+            Rc::new(Vec::new())
+        };
+        settings.borrow_mut().ensure_voice_keys(&voice_keys);
         // 舞台滤镜（.screen/.overlay/.HSVfilter）用派生图名表示，由这一层按需烘焙。
         let resources: Rc<dyn ResourceStore> =
             Rc::new(crate::image_fx::FxResourceStore::new(resources));
@@ -409,7 +445,8 @@ impl Engine {
             Rc::clone(&settings),
             Rc::clone(&read_history),
             Rc::clone(&storage),
-        );
+        )
+        .with_voice_keys(Rc::clone(&voice_keys));
         progress.entry("EYE_SEQ_DEFAULT".into()).or_insert_with(|| "3".into());
         let mut vm = Vm::new(
             host,
@@ -467,6 +504,7 @@ impl Engine {
             auto_advance_every: None,
             exit_after: None,
             clicks_at: Vec::new(),
+            rclicks_at: Vec::new(),
             hovers_at: Vec::new(),
             save_at: None,
             cg_ani: None,
@@ -481,6 +519,20 @@ impl Engine {
             active_context_menu: None,
             pending_save_comment: None,
             game_menu: Default::default(),
+            side_menu: Default::default(),
+            rclick: None,
+            confirm: None,
+            route_select: None,
+            ask: None,
+            executables,
+            voice_keys,
+            derived_routes: Default::default(),
+            derived_recall: Default::default(),
+            derived_backlog: Default::default(),
+            derived_config: Default::default(),
+            derived_flat_voices: Default::default(),
+            backlog_rows: Default::default(),
+            backlog_hover: None,
             adv_mode: 0,
             skip_stopped_unread: false,
             auto_ticks: 0,
@@ -570,8 +622,8 @@ impl Engine {
             Phase::Title { .. } => self.resolve_title_assets().base.is_none(),
             Phase::SaveLoad(menu) => missing(save_load_base(menu)),
             Phase::Memories { .. } => self.resolve_memories_assets().base.is_none(),
-            Phase::CgGallery(g) => g.viewer.is_none() && missing(&format!("cgmode{}.png", g.mode)),
-            Phase::MusicMenu(m) => missing(&m.base()),
+            Phase::CgGallery(g) => g.viewer.is_none() && !g.subdir && missing(&format!("cgmode{}.png", g.mode)),
+            Phase::MusicMenu(m) => !m.subdir && missing(&m.base()),
             Phase::Config(..) => self.resolve_config_layout().is_none(),
             Phase::Game | Phase::FlashbackMenu(_) => false,
         };
@@ -705,12 +757,17 @@ impl Engine {
             self.tick_movie();
         }
         self.tick_layer_movies();
+        if let Some(route) = &mut self.route_select {
+            route.tick();
+        }
         if in_game {
             let allowed = self.game_menu_allowed();
             let prohibit = self.vm_prohibit_save();
             let cursor = self.cursor;
             let (dx, dy) = self.game_menu_offset();
             self.game_menu.tick_offset(allowed, cursor, prohibit, dx, dy);
+            let side_allowed = self.side_menu_allowed();
+            self.side_menu.tick(side_allowed);
             if self.game_menu.adv_stop {
                 self.game_menu.adv_stop = false;
                 self.adv_mode = 0;
@@ -756,20 +813,27 @@ impl Engine {
             if !movie_active && self.adv_mode == 1 && background_ok
                 && matches!(vm.state(), RunState::AwaitInput)
             {
-                let msg_done = self
+                let (msg_done, msg_paused) = self
                     .scene
                     .borrow()
                     .message
                     .as_ref()
-                    .is_none_or(|m| m.done());
-                if msg_done {
+                    .map_or((true, false), |m| (m.done(), m.paused()));
+                if msg_done || msg_paused {
                     self.auto_ticks += 1;
                     let need = 10
                         * self.settings.borrow().message_speed_autoplay.clamp(0, 100);
                     if self.auto_ticks as i64 >= need {
                         self.auto_ticks = 0;
-                        stop_voice_on_advance(&self.settings, &self.audio);
-                        vm.advance_input();
+                        if msg_paused {
+                            // 自动模式在 `\p` 断点处同样等一段时间后接着显示。
+                            if let Some(m) = &mut self.scene.borrow_mut().message {
+                                m.reveal_all();
+                            }
+                        } else {
+                            stop_voice_on_advance(&self.settings, &self.audio);
+                            vm.advance_input();
+                        }
                     }
                 } else {
                     self.auto_ticks = 0;
@@ -861,14 +925,18 @@ impl Engine {
         let mut save_comment_request = None;
         let mut delete_slot_request = None;
         let mut sl_finish: Option<(u8, i32, Option<usize>, Option<String>, bool)> = None;
+        let mut sl_file: Option<String> = None;
+        let mut sl_subdir = false;
         if let Phase::SaveLoad(menu) = &mut self.phase {
             menu.tick();
             save_comment_request = menu.take_save_comment_request();
             delete_slot_request = menu.take_delete_request();
             if menu.dead {
+                sl_subdir = menu.subdir;
+                sl_file = menu.pending_file.take();
                 sl_finish = Some((
                     menu.mode,
-                    menu.page as i32,
+                    if menu.subdir { menu.page as i32 + 1 } else { menu.page as i32 },
                     menu.pending,
                     menu.pending_comment.take(),
                     menu.from_game,
@@ -905,10 +973,25 @@ impl Engine {
             } else {
                 self.to_title();
             }
+            if let Some(stem) = sl_file {
+                let path = Self::save_dir().join(format!("{stem}.sav"));
+                if let Err(err) = self.load(&path) {
+                    log::error!("读档失败 {}: {err:?}", path.display());
+                    self.to_title();
+                }
+            }
             if let Some(abs) = pending {
                 let path = crate::saveload::slot_file(abs, "sav");
                 if mode == 0 {
-                    let comment = pending_comment.unwrap_or_default();
+                    // 子目录界面不弹注释输入框，存档注释取当前这句正文的开头。
+                    let comment = pending_comment.unwrap_or_else(|| {
+                        if !sl_subdir {
+                            return String::new();
+                        }
+                        self.scene.borrow().message.as_ref().map_or_else(String::new, |m| {
+                            crate::render::text::plain_text(&m.body).chars().take(40).collect()
+                        })
+                    });
                     if let Err(err) = self.save_to(&path, &comment) {
                         log::error!("存档失败 {}: {err:?}", path.display());
                     }
@@ -964,6 +1047,11 @@ impl Engine {
         let mut music_dead = false;
         if let Phase::MusicMenu(m) = &mut self.phase {
             m.tick();
+            if m.subdir && m.cells.is_none() {
+                if let Some(img) = self.resources.request_image("memories/music/tracknumber.png").ready() {
+                    m.cells = Some(count_marked_cells(&img, crate::music::subdir::MAX_CELLS, crate::music::subdir::cell_rect));
+                }
+            }
             music_dead = m.dead;
             if !music_dead && m.playing {
                 if let Some(t) = self.audio.borrow().bgm_elapsed_secs() {
@@ -1225,6 +1313,11 @@ impl Engine {
         self.message_panel_hidden = false;
         self.active_context_menu = None;
         self.pending_save_comment = None;
+        self.side_menu.hide_now();
+        self.rclick = None;
+        self.confirm = None;
+        self.route_select = None;
+        self.ask = None;
         self.phase = Phase::Title {
             selection: 0,
             hover: None,
@@ -1254,8 +1347,15 @@ impl Engine {
                     let unlock_all = self.has_progress();
                     let hd = self.is_hd_ui();
                     let mut gallery = CgGallery::open_dynamic(entries, unlock_all, hd);
-                    gallery.host_layout =
-                        !hd && menu_asset_missing(&*self.resources, &format!("cgmode{}.png", gallery.mode));
+                    if ["memories/cg/base.png", "memories/cg/thumbBase.png"]
+                        .iter()
+                        .all(|name| !menu_asset_missing(&*self.resources, name))
+                    {
+                        gallery.use_subdir();
+                    } else {
+                        gallery.host_layout = !hd
+                            && menu_asset_missing(&*self.resources, &format!("cgmode{}.png", gallery.mode));
+                    }
                     self.phase = Phase::CgGallery(Box::new(gallery));
                 }
             }
@@ -1281,7 +1381,17 @@ impl Engine {
                     tracks.sort();
                     tracks.dedup();
                     let hd = self.is_hd_ui();
-                    self.phase = Phase::MusicMenu(Box::new(MusicMenu::open_dynamic(tracks, hd)));
+                    let mut menu = MusicMenu::open_dynamic(tracks, hd);
+                    menu.subdir = ["memories/music/base.png", "memories/music/tracknumber.png"]
+                        .iter()
+                        .all(|name| !menu_asset_missing(&*self.resources, name));
+                    self.phase = Phase::MusicMenu(Box::new(menu));
+                }
+            }
+            "Scene" if self.has_recall_board() => {
+                // 通关前每次都先给剧透提示（原程序看 ALL_CLEAR）。
+                if global_flag(&self.progress, "ALL_CLEAR") || !self.open_ask(crate::subdir_ui::AskKind::Recall) {
+                    self.open_recall_board();
                 }
             }
             "Scene" => {
@@ -1342,7 +1452,7 @@ impl Engine {
         crate::flashback::discover_flashbacks(&scripts, &sys_entries)
     }
     fn has_flashbacks(&self) -> bool {
-        !self.discover_flashbacks().is_empty()
+        self.has_recall_board() || !self.discover_flashbacks().is_empty()
     }
     fn to_memories(&mut self) {
         self.stop_movie_playback();
@@ -1370,6 +1480,12 @@ impl Engine {
         self.vm = Some(vm);
     }
     pub fn start_new_game(&mut self) {
+        let entry = self.entry_script.clone();
+        self.start_new_game_at(&entry);
+    }
+    fn start_new_game_at(&mut self, script: &str) {
+        self.route_select = None;
+        self.ask = None;
         self.phase = Phase::Game;
         self.backlog = None;
         self.message_panel_hidden = false;
@@ -1381,21 +1497,375 @@ impl Engine {
         self.game_menu = Default::default();
         self.adv_mode = 0;
         self.auto_ticks = 0;
-        let entry = self.entry_script.clone();
-        self.restart_vm(&entry);
+        self.restart_vm(script);
+    }
+    /// 游戏目录里的 exe（只读一次）。
+    fn executables(&self) -> &[Vec<u8>] {
+        self.executables.get_or_init(|| self.native_vfs.as_ref().map(|v| v.game_executables()).unwrap_or_default())
+    }
+    /// 两张图都已就绪时返回；还在加载（WASM）时返回 Err，不缓存推导结果。
+    fn image_pair(&self, over: &str, base: &str) -> Result<Option<(Rc<crate::vfs::Image>, Rc<crate::vfs::Image>)>, ()> {
+        let get = |name: &str| match self.resources.request_image(name) {
+            ResourceState::Ready(img) => Ok(Some(img)),
+            ResourceState::Pending => Err(()),
+            _ => Ok(None),
+        };
+        Ok(get(over)?.zip(get(base)?))
+    }
+    fn fallback_ui(&self) -> Option<&'static crate::profile::WorkFallback> {
+        self.native_vfs.as_ref().and_then(|v| v.profile().fallback_ui)
+    }
+    /// 路线选择数据（按原程序的路线顺序），从 `topmenu\SelectRoute*` 与 exe 推导，结果缓存。
+    fn routes(&self) -> Option<Rc<Vec<crate::ui_derive::Route>>> {
+        if let Some(cached) = self.derived_routes.borrow().as_ref() {
+            return cached.clone();
+        }
+        let derived = self.derive_routes().ok()?;
+        *self.derived_routes.borrow_mut() = Some(derived.clone());
+        derived
+    }
+    fn derive_routes(&self) -> Result<Option<Rc<Vec<crate::ui_derive::Route>>>, ()> {
+        use crate::ui_derive::*;
+        let Some(vfs) = self.native_vfs.as_ref() else { return Ok(None) };
+        let Some((over, base)) = self.image_pair("topmenu/SelectRouteOver.png", "topmenu/SelectRoute.png")? else { return Ok(None) };
+        let scripts = vfs.script_names();
+        let is_recall = crate::flashback::is_flashback_script;
+        let exes = self.executables();
+        // 脚本：先看 exe 里的路线脚本表，没有再按命名规律（数量以画面上推出的竖条数为准）。
+        let named = exes.iter().find_map(|exe| route_tables(&script_tables(exe, &scripts), is_recall));
+        let (starts, skips, bars) = match named {
+            Some((starts, skips)) => {
+                let Some(bars) = route_bars(&over, &base, starts.len()) else { return Ok(None) };
+                (starts, skips, bars)
+            }
+            None => {
+                let Some(found) = (2..=12).find_map(|n| {
+                    let (starts, skips) = routes_by_name(&scripts, n)?;
+                    Some((starts, skips, route_bars(&over, &base, n)?))
+                }) else {
+                    return Ok(None);
+                };
+                found
+            }
+        };
+        // 竖条与路线的对应：exe 的矩形表，没有再用作品兜底顺序，最后才按画面从左到右。
+        let n = bars.len();
+        let order = exes
+            .iter()
+            .find_map(|exe| find_rect_table(exe, &bars, n))
+            .or_else(|| {
+                let screen = self.fallback_ui()?.route_screen_order;
+                starts.iter().map(|s| screen.iter().position(|f| f.eq_ignore_ascii_case(s))).collect::<Option<Vec<_>>>()
+            })
+            .filter(|o| o.len() == n && o.iter().all(|&i| i < n))
+            .unwrap_or_else(|| (0..n).collect());
+        let routes = starts
+            .into_iter()
+            .zip(skips)
+            .enumerate()
+            .map(|(k, (script, skip_script))| Route { hit: bars[order[k]], script, skip_script })
+            .collect();
+        Ok(Some(Rc::new(routes)))
+    }
+    /// 回想版面（各块与脚本、EXIT），从 `memories\recall\recall*` 与 exe 推导，结果缓存。
+    fn recall_board(&self) -> Option<Rc<crate::ui_derive::RecallBoard>> {
+        if let Some(cached) = self.derived_recall.borrow().as_ref() {
+            return cached.clone();
+        }
+        let derived = self.derive_recall().ok()?;
+        *self.derived_recall.borrow_mut() = Some(derived.clone());
+        derived
+    }
+    fn derive_recall(&self) -> Result<Option<Rc<crate::ui_derive::RecallBoard>>, ()> {
+        use crate::ui_derive::*;
+        let Some(vfs) = self.native_vfs.as_ref() else { return Ok(None) };
+        let Some((over, base)) = self.image_pair("memories/recall/recallOver.png", "memories/recall/recall.png")? else { return Ok(None) };
+        let scripts = vfs.script_names();
+        let exes = self.executables();
+        let find = |name: &str| scripts.iter().find(|s| s.eq_ignore_ascii_case(name)).cloned();
+        // 脚本顺序：exe 的回想脚本表；没有时用作品兜底顺序。两者都没有时各块对应哪个脚本无从得知，
+        // 不用版面，退回通用回想列表。
+        let from_exe = exes.iter().find_map(|exe| recall_table(&script_tables(exe, &scripts), &scripts, crate::flashback::is_flashback_script));
+        let Some(list) = from_exe
+            .clone()
+            .or_else(|| self.fallback_ui()?.recall_column_order.iter().map(|s| find(s)).collect())
+            .filter(|l: &Vec<String>| !l.is_empty())
+        else {
+            return Ok(None);
+        };
+        let Some(regions) = regions_with_count(&over, &base, list.len() + 1) else { return Ok(None) };
+        let order = if from_exe.is_some() { exes.iter().find_map(|exe| find_rect_table(exe, &regions, list.len())) } else { None };
+        Ok(assign_recall(regions, &list, order).map(Rc::new))
+    }
+    /// 子目录设置页里与坐标表版式不同的部分（音量行、MUTE、角色语音），从底图推导，结果缓存。
+    fn subdir_config_rows(&self) -> Option<Rc<crate::config::SubdirRows>> {
+        if let Some(cached) = self.derived_config.borrow().as_ref() {
+            return cached.clone();
+        }
+        let derived = self.derive_config_rows().ok()?;
+        *self.derived_config.borrow_mut() = Some(derived.clone());
+        derived
+    }
+    fn derive_config_rows(&self) -> Result<Option<Rc<crate::config::SubdirRows>>, ()> {
+        use crate::config::{SLIDERS_SUBDIR, VOICE_CHECKS_SUBDIR};
+        use crate::ui_derive::{color_dots, locate_template_in, slider_tracks};
+        let ready = |name: &str| match self.resources.request_image(name) {
+            ResourceState::Ready(img) => Ok(Some(img)),
+            ResourceState::Pending => Err(()),
+            _ => Ok(None),
+        };
+        let Some(base) = ready("config/configBase.png")? else { return Ok(None) };
+        let half = base.logical_w / 2.0;
+        // 右栏音量：推出的条数不少于坐标表、且位置或条数与表不同才取代（前奏诗三行与表一致，不替换）。
+        let mut right: Vec<[f32; 4]> = slider_tracks(&base).into_iter().filter(|t| t[0] >= half).collect();
+        right.sort_by(|a, b| a[1].total_cmp(&b[1]));
+        let table: Vec<(f32, f32)> = SLIDERS_SUBDIR.iter().filter(|s| (17..=19).contains(&s.0)).map(|s| (s.2, s.3)).collect();
+        let same = right.len() == table.len()
+            && right.iter().zip(&table).all(|(r, &(x, y))| (r[0] - x).abs() <= 8.0 && (r[1] - y).abs() <= 8.0);
+        let volume = if right.len() >= table.len() && !same { right } else { Vec::new() };
+        let focus = ready("config/muteFocus.png")?;
+        let mutes = volume
+            .iter()
+            .map(|t| focus.as_ref().and_then(|f| locate_template_in(f, &base, [t[0] - 100.0, t[1] - 8.0, t[0], t[3] + 8.0])))
+            .collect();
+        // 角色语音：底图上与第一项圆点同色的圆点，比坐标表多时取代。
+        let (cx, cy) = VOICE_CHECKS_SUBDIR[0];
+        let sx = base.w as f32 / base.logical_w.max(1.0);
+        let sy = base.h as f32 / base.logical_h.max(1.0);
+        let i = (((cy * sy) as u32 * base.w + (cx * sx) as u32) * 4) as usize;
+        let color = [base.rgba[i], base.rgba[i + 1], base.rgba[i + 2]];
+        let min_x = VOICE_CHECKS_SUBDIR.iter().map(|v| v.0).fold(f32::MAX, f32::min);
+        let min_y = VOICE_CHECKS_SUBDIR.iter().map(|v| v.1).fold(f32::MAX, f32::min);
+        let max_y = VOICE_CHECKS_SUBDIR.iter().map(|v| v.1).fold(0.0, f32::max);
+        let dots = color_dots(&base, color, [min_x - 24.0, min_y - 20.0, base.logical_w, max_y + 20.0]);
+        let voices = if dots.len() > VOICE_CHECKS_SUBDIR.len() { dots } else { Vec::new() };
+        if volume.is_empty() && voices.is_empty() {
+            return Ok(None);
+        }
+        let hse = crate::settings::hse_channel();
+        Ok(Some(Rc::new(crate::config::SubdirRows { volume, mutes, voices, hse })))
+    }
+    fn flat_voice_rows(
+        &self,
+        layout: crate::config::ConfigLayout,
+    ) -> Option<Rc<crate::config::FlatVoiceRows>> {
+        if layout == crate::config::ConfigLayout::Subdir {
+            return None;
+        }
+        if let Some(cached) = self.derived_flat_voices.borrow().as_ref() {
+            return cached.clone();
+        }
+        let base = match self.resources.request_image("configBase.png") {
+            ResourceState::Ready(img) => img,
+            ResourceState::Pending => return None,
+            _ => {
+                *self.derived_flat_voices.borrow_mut() = Some(None);
+                return None;
+            }
+        };
+        let derived = crate::ui_derive::derive_flat_voice_rows(&base, layout).map(Rc::new);
+        if let Some(rows) = &derived {
+            log::info!("扁平设置页角色配音推导：{} 项", rows.checks.len());
+        }
+        *self.derived_flat_voices.borrow_mut() = Some(derived.clone());
+        derived
+    }
+    /// 列表式回看版面：有 `backlog\\base.png` 时从底图推导文字区与按钮，结果缓存。
+    fn backlog_layout(&self) -> Option<Rc<crate::subdir_ui::BacklogLayout>> {
+        if let Some(cached) = self.derived_backlog.borrow().as_ref() {
+            return cached.clone();
+        }
+        let derived = self.derive_backlog_layout().ok()?;
+        *self.derived_backlog.borrow_mut() = Some(derived.clone());
+        derived
+    }
+    fn derive_backlog_layout(&self) -> Result<Option<Rc<crate::subdir_ui::BacklogLayout>>, ()> {
+        use crate::subdir_ui::{BacklogButton, BacklogLayout};
+        let base = match self.resources.request_image("backlog/base.png") {
+            ResourceState::Ready(img) => img,
+            ResourceState::Pending => return Err(()),
+            _ => return Ok(None),
+        };
+        let Some(text) = crate::ui_derive::center_panel(&base, 16.0) else { return Ok(None) };
+        let mut buttons = Vec::new();
+        for button in BacklogButton::ALL {
+            match self.resources.request_image(&format!("backlog/{}1.png", button.name())) {
+                ResourceState::Ready(img) => {
+                    if let Some(r) = crate::ui_derive::locate_template(&img, &base, Some(text)) {
+                        buttons.push((button, r));
+                    }
+                }
+                ResourceState::Pending => return Err(()),
+                _ => {}
+            }
+        }
+        Ok(Some(Rc::new(BacklogLayout { text, buttons })))
+    }
+    /// 列表式回看的输入；处理了返回 true，其余（滚轮、Home/End、取消等）交给通用回看。
+    fn handle_list_backlog(&mut self, input: Action, layout: &crate::subdir_ui::BacklogLayout) -> bool {
+        use crate::subdir_ui::BacklogButton;
+        let page = self.backlog_rows.borrow().len().max(1);
+        let act = |engine: &mut Self, button: BacklogButton| {
+            let Some(view) = &mut engine.backlog else { return };
+            match button {
+                BacklogButton::Back => engine.exit_backlog(),
+                BacklogButton::UpLine => view.older(1),
+                BacklogButton::UpPage => view.older(page),
+                BacklogButton::DownLine => {
+                    view.newer(1);
+                }
+                BacklogButton::DownPage => {
+                    if !view.newer(page) {
+                        view.newest();
+                    }
+                }
+            }
+        };
+        match input {
+            Action::MouseMove { x, y } => {
+                self.cursor = Some((x, y));
+                self.backlog_hover = layout.button_at(x, y);
+                true
+            }
+            Action::Click { .. } => {
+                let Some((x, y)) = self.cursor else { return true };
+                if let Some(i) = layout.button_at(x, y) {
+                    act(self, layout.buttons[i].0);
+                } else {
+                    let hit = self.backlog_rows.borrow().iter().find(|(r, _)| in_rect(x, y, *r)).map(|(_, i)| *i);
+                    let voice = hit.and_then(|i| self.backlog.as_ref()?.entry(i).map(|e| e.voice.clone()));
+                    if let Some(voice) = voice {
+                        self.play_voice_line(&voice);
+                    }
+                }
+                true
+            }
+            Action::MouseRelease => true,
+            Action::Up => {
+                act(self, BacklogButton::UpLine);
+                true
+            }
+            Action::PageUp => {
+                act(self, BacklogButton::UpPage);
+                true
+            }
+            Action::PageDown => {
+                act(self, BacklogButton::DownPage);
+                true
+            }
+            _ => false,
+        }
+    }
+    /// 标题 START：推得出路线选择数据时先选路线，否则直接开始。
+    fn title_new_game(&mut self) {
+        match self.routes() {
+            Some(routes) if !routes.is_empty() => {
+                let rects = routes.iter().map(|r| r.hit).collect();
+                self.route_select = Some(crate::subdir_ui::RouteSelect::new(rects));
+            }
+            _ => self.start_new_game(),
+        }
+    }
+    /// 打开 `ask\` 确认页，按钮从 `*Over.png` 推导；缺素材或推不出时返回 false，由调用方按默认选项继续。
+    fn open_ask(&mut self, kind: crate::subdir_ui::AskKind) -> bool {
+        use crate::subdir_ui::{Ask, Buttons};
+        let name = kind.name();
+        let Some(base) = [format!("ask/{name}.png"), format!("ask/{name}Base.png")]
+            .into_iter()
+            .find(|n| !menu_asset_missing(&*self.resources, n))
+        else {
+            return false;
+        };
+        let over = format!("ask/{name}Over.png");
+        let Ok(Some((over_img, base_img))) = self.image_pair(&over, &base) else { return false };
+        let blur = match self.resources.request_image(&format!("ask/{name}Blur.png")) {
+            ResourceState::Ready(img) => Some(img),
+            _ => None,
+        };
+        let Some(rects) = crate::ui_derive::ask_buttons(&over_img, &base_img, blur.as_deref()) else { return false };
+        if rects.len() < 2 {
+            return false;
+        }
+        self.ask = Some(Ask { kind, buttons: Buttons::new(rects), base, over });
+        true
+    }
+    fn route_chosen(&mut self, route: usize) {
+        if !self.open_ask(crate::subdir_ui::AskKind::Route(route)) {
+            self.route_begin(route);
+        }
+    }
+    /// 路线确认页选了“从头开始”：有体验版内容可跳过的路线再问一次。
+    fn route_begin(&mut self, route: usize) {
+        let Some(entry) = self.routes().and_then(|r| r.get(route).cloned()) else { return };
+        if entry.skip_script.is_some() && self.open_ask(crate::subdir_ui::AskKind::Continue(route)) {
+            return;
+        }
+        self.start_new_game_at(&entry.script);
+    }
+    /// 确认页按钮按阅读顺序：第一个是“继续”一侧（进入回想、从头开始），其余是“返回／另一选项”。
+    fn ask_chosen(&mut self, kind: crate::subdir_ui::AskKind, button: usize) {
+        use crate::subdir_ui::AskKind;
+        self.ask = None;
+        match kind {
+            AskKind::Recall => {
+                if button == 0 {
+                    self.open_recall_board();
+                }
+            }
+            AskKind::Route(route) => {
+                if button == 0 {
+                    self.route_begin(route);
+                }
+            }
+            AskKind::Continue(route) => {
+                let Some(entry) = self.routes().and_then(|r| r.get(route).cloned()) else { return };
+                let script = if button == 0 { entry.script } else { entry.skip_script.unwrap_or(entry.script) };
+                self.start_new_game_at(&script);
+            }
+        }
+    }
+    /// 作品自带回想版面：推得出各块与脚本时可用。
+    fn has_recall_board(&self) -> bool {
+        !menu_asset_missing(&*self.resources, "memories/recall/recall.png") && self.recall_board().is_some()
+    }
+    fn open_recall_board(&mut self) {
+        let Some(board) = self.recall_board() else { return };
+        self.audio.borrow_mut().stop_all();
+        let hd = self.is_hd_ui();
+        self.phase = Phase::FlashbackMenu(Box::new(crate::flashback::FlashbackMenu::open_board(board.slots.clone(), board.exit, hd)));
+    }
+    fn start_recall(&mut self, script: &str) {
+        self.audio.borrow_mut().stop_all();
+        self.phase = Phase::Game;
+        *self.scene.borrow_mut() = Scene::default();
+        self.return_to_memories_on_end = true;
+        self.restart_vm(script);
+        self.layer_videos.clear(&mut *self.audio.borrow_mut());
+        if self.vm.is_none() {
+            self.to_memories();
+        }
     }
     fn memories_unlocked(&self) -> bool {
         !self.eden_ui || self.has_progress()
     }
     fn resolve_title_assets(&self) -> TitleAssets {
         let idx = title_bg_index(self.has_progress(), self.has_op_seen());
-        let flat = format!("topmenu{idx}.png");
-        if !menu_asset_missing(&*self.resources, &flat) {
-            return TitleAssets {
-                base: Some(flat),
-                over: self.eden_ui.then(|| format!("topmenu{idx}over.png")),
-                hits: self.default_title_hits(),
-            };
+        let candidates = if self.has_progress() {
+            [idx, 3, 2, 1, 0]
+        } else {
+            [idx, 1, 2, 3, 0]
+        };
+        for n in candidates {
+            let flat = format!("topmenu{n}.png");
+            if !menu_asset_missing(&*self.resources, &flat) {
+                let over_name = format!("topmenu{n}over.png");
+                let over = (!menu_asset_missing(&*self.resources, &over_name)).then_some(over_name);
+                return TitleAssets {
+                    base: Some(flat),
+                    over,
+                    hits: self.default_title_hits(),
+                };
+            }
         }
         if self.ui_family() == UiFamily::Classic {
             if let Some(assets) = self.classic_title_assets() {
@@ -1532,13 +2002,13 @@ impl Engine {
     fn title_activate(&mut self, item: usize) {
         self.menu_press = None;
         match TITLE_MENU[item].0 {
-            "NewGame" => self.start_new_game(),
+            "NewGame" => self.title_new_game(),
             "LoadGame" => self.open_save_load(1),
             "System" => self.open_config(),
             "Memories" => {
                 self.phase = Phase::Memories { hover: None };
             }
-            "Exit" => self.request_exit(),
+            "Exit" => self.ask_confirm(crate::subdir_ui::ConfirmAction::Exit),
             other => {
                 log::info!(
                     "标题菜单 {other}：Mosaic 属外传项（本篇无资产恒不可达）"
@@ -1547,6 +2017,8 @@ impl Engine {
         }
     }
     fn open_config(&mut self) {
+        self.rclick = None;
+        self.side_menu.hide_now();
         let cfg = crate::config::ConfigState::new(
             &self.settings.borrow(),
             self.atlas.face_name(),
@@ -1610,7 +2082,8 @@ impl Engine {
                 .get(&key)
                 .filter(|name| !name.is_empty() && name.as_str() != "*")
             {
-                let (resolved, volume, pan) = parse_vol_pan(name, s.volume_se);
+                let (base, muted) = s.se_mix(name);
+                let (resolved, volume, pan) = parse_vol_pan(name, base);
                 audio
                     .play_se(
                         &resolved,
@@ -1620,7 +2093,7 @@ impl Engine {
                         true,
                         Some(1),
                         Some(1),
-                        s.mute_se,
+                        muted,
                     );
             } else {
                 audio.stop_se(channel, None);
@@ -1791,10 +2264,265 @@ impl Engine {
             .or_else(|| vm.globals().get("prohibitSaveLoad"));
         v.is_some_and(|s| !s.is_empty() && s != "0")
     }
+    fn vm_flag(&self, name: &str) -> bool {
+        let Some(vm) = &self.vm else { return false };
+        let v = vm.locals().get(name).or_else(|| vm.globals().get(name));
+        v.is_some_and(|s| !s.is_empty() && s != "0")
+    }
+    /// 子目录界面族的侧边菜单素材（代替根目录 `gameMenu*.png`）。
+    fn has_side_menu(&self) -> bool {
+        !menu_asset_missing(&*self.resources, "sidemenu/baseAuto.png")
+            && !menu_asset_missing(&*self.resources, "sidemenu/baseSkip.png")
+    }
+    /// 子目录界面族的右键菜单素材（代替平台弹出菜单）。
+    fn has_rclick_menu(&self) -> bool {
+        ["rclick/base.png", "rclick/baseItems.png", "rclick/baseOver.png", "rclick/baseBlur.png"]
+            .iter()
+            .all(|name| !menu_asset_missing(&*self.resources, name))
+    }
+    fn has_dyn_dialog(&self) -> bool {
+        ["dlg/dynTitle.png", "dlg/dynExit.png", "dlg/dynYes.png", "dlg/dynNo.png"]
+            .iter()
+            .all(|name| !menu_asset_missing(&*self.resources, name))
+    }
+    fn side_menu_allowed(&self) -> bool {
+        self.backlog.is_none() && self.game_menu_allowed() && !self.vm_flag("prohibitSideMenu")
+    }
+    /// 右键菜单各行能否点。屏幕类选项只有桌面窗口有意义；帮助与官网需要平台能打开外部内容。
+    fn rclick_enabled(&self) -> [bool; 17] {
+        use crate::subdir_ui::{RcItem, RC_ITEMS};
+        let save_ok = !self.vm_prohibit_save();
+        let desktop = cfg!(not(any(target_os = "android", target_arch = "wasm32")));
+        RC_ITEMS.map(|item| match item {
+            RcItem::Panel => self.game_menu_allowed(),
+            RcItem::Backlog => self.vm.as_ref().is_some_and(|vm| !vm.backlog().is_empty()),
+            RcItem::Auto | RcItem::Skip | RcItem::Config | RcItem::Title | RcItem::Exit => true,
+            RcItem::QuickSave | RcItem::Save | RcItem::Load => save_ok,
+            RcItem::Fullscreen | RcItem::Windowed | RcItem::Help | RcItem::Website => desktop,
+            // 原程序的高精度缩放、抗锯齿开关和汉化说明在本实现里没有对应功能。
+            RcItem::HiRes | RcItem::Smoothing | RcItem::AboutPatch => false,
+        })
+    }
+    fn rclick_checked(&self) -> [bool; 17] {
+        use crate::subdir_ui::{RcItem, RC_ITEMS};
+        RC_ITEMS.map(|item| match item {
+            RcItem::Auto => self.adv_mode == 1,
+            RcItem::Skip => self.adv_mode == 2,
+            RcItem::Fullscreen => self.screen_mode.is_fullscreen(),
+            RcItem::Windowed => !self.screen_mode.is_fullscreen(),
+            _ => false,
+        })
+    }
+    fn rclick_command(&mut self, item: crate::subdir_ui::RcItem) {
+        use crate::subdir_ui::{ConfirmAction, RcItem};
+        self.rclick = None;
+        match item {
+            RcItem::Panel => self.context_menu_command(ContextMenuCommand::ToggleMessagePanel),
+            RcItem::Backlog => self.enter_backlog(),
+            RcItem::Auto => self.context_menu_command(ContextMenuCommand::ToggleAuto),
+            RcItem::Skip => self.context_menu_command(ContextMenuCommand::ToggleSkip),
+            RcItem::QuickSave => self.context_menu_command(ContextMenuCommand::QuickSave),
+            RcItem::Save => self.context_menu_command(ContextMenuCommand::Save),
+            RcItem::Load => self.context_menu_command(ContextMenuCommand::Load),
+            RcItem::Config => self.context_menu_command(ContextMenuCommand::Config),
+            RcItem::Fullscreen => self.context_menu_command(ContextMenuCommand::ScreenBorderless),
+            RcItem::Windowed => self.context_menu_command(ContextMenuCommand::ScreenWindowed),
+            RcItem::Help => self.context_menu_command(ContextMenuCommand::Help),
+            RcItem::Website => self.context_menu_command(ContextMenuCommand::Website),
+            RcItem::Title => self.ask_confirm(ConfirmAction::Title),
+            RcItem::Exit => self.ask_confirm(ConfirmAction::Exit),
+            RcItem::HiRes | RcItem::Smoothing | RcItem::AboutPatch => {}
+        }
+    }
+    fn side_command(&mut self, cmd: crate::subdir_ui::SideCmd) {
+        use crate::subdir_ui::{ConfirmAction, SideCmd};
+        if cmd.needs_save() && self.vm_prohibit_save() {
+            return;
+        }
+        match cmd {
+            SideCmd::AutoSkip => self.gamemenu_click(0),
+            SideCmd::QuickSave => self.gamemenu_click(1),
+            SideCmd::TextWindow => self.toggle_message_panel(),
+            SideCmd::Save => self.gamemenu_click(4),
+            SideCmd::Load => self.gamemenu_click(3),
+            SideCmd::System => self.gamemenu_click(2),
+            SideCmd::Title => self.ask_confirm(ConfirmAction::Title),
+        }
+    }
+    /// 回标题、退出先弹原生确认框；没有 `dlg\dyn*` 素材的作品维持原来的直接执行。
+    fn ask_confirm(&mut self, action: crate::subdir_ui::ConfirmAction) {
+        if self.has_dyn_dialog() {
+            self.adv_mode = 0;
+            self.confirm = Some(crate::subdir_ui::Confirm::new(action));
+        } else {
+            self.confirm_perform(action);
+        }
+    }
+    fn confirm_perform(&mut self, action: crate::subdir_ui::ConfirmAction) {
+        use crate::subdir_ui::ConfirmAction;
+        self.confirm = None;
+        self.rclick = None;
+        self.side_menu.hide_now();
+        match action {
+            ConfirmAction::Title => self.to_title(),
+            ConfirmAction::Exit => self.request_exit(),
+        }
+    }
+    /// 确认框和右键菜单打开时独占输入。返回 true 表示已处理。
+    fn handle_overlay_action(&mut self, input: Action) -> bool {
+        if let Some(ask) = &mut self.ask {
+            let (x, y) = match input {
+                Action::MouseMove { x, y } => {
+                    self.cursor = Some((x, y));
+                    (x, y)
+                }
+                _ => self.cursor.unwrap_or((-1.0, -1.0)),
+            };
+            let kind = ask.kind;
+            match input {
+                Action::MouseMove { .. } => ask.buttons.pointer_moved(x, y),
+                Action::Click { .. } => {
+                    ask.buttons.pressed(x, y);
+                }
+                Action::MouseRelease => {
+                    if let Some(i) = ask.buttons.released(x, y) {
+                        self.ask_chosen(kind, i);
+                    }
+                }
+                Action::Advance => {
+                    if let Some(i) = ask.buttons.hover {
+                        self.ask_chosen(kind, i);
+                    }
+                }
+                Action::Left | Action::Up => {
+                    let n = ask.buttons.rects.len();
+                    ask.buttons.hover = Some(ask.buttons.hover.map_or(0, |h| (h + n - 1) % n));
+                }
+                Action::Right | Action::Down => {
+                    let n = ask.buttons.rects.len();
+                    ask.buttons.hover = Some(ask.buttons.hover.map_or(0, |h| (h + 1) % n));
+                }
+                Action::Cancel | Action::RightClick => self.ask = None,
+                _ => {}
+            }
+            return true;
+        }
+        if self.route_select.is_some() {
+            if !matches!(self.phase, Phase::Title { .. }) {
+                self.route_select = None;
+                return false;
+            }
+            let Some(route) = &mut self.route_select else { return true };
+            let (x, y) = match input {
+                Action::MouseMove { x, y } => {
+                    self.cursor = Some((x, y));
+                    (x, y)
+                }
+                _ => self.cursor.unwrap_or((-1.0, -1.0)),
+            };
+            match input {
+                Action::MouseMove { .. } => route.buttons.pointer_moved(x, y),
+                Action::Click { .. } => {
+                    if route.settled() && !route.buttons.pressed(x, y) && crate::subdir_ui::RouteSelect::outside(x) {
+                        self.route_select = None;
+                    }
+                }
+                Action::MouseRelease => {
+                    if let Some(i) = route.buttons.released(x, y) {
+                        self.route_chosen(i);
+                    }
+                }
+                Action::Advance => {
+                    if let Some(i) = route.buttons.hover {
+                        self.route_chosen(i);
+                    }
+                }
+                Action::Left | Action::Right => {
+                    // 按画面上从左到右的顺序移动。
+                    let mut order: Vec<usize> = (0..route.buttons.rects.len()).collect();
+                    order.sort_by(|&a, &b| route.buttons.rects[a][0].total_cmp(&route.buttons.rects[b][0]));
+                    let pos = route.buttons.hover.and_then(|h| order.iter().position(|&o| o == h));
+                    let n = order.len();
+                    let next = match (pos, input) {
+                        (None, _) => 0,
+                        (Some(p), Action::Left) => (p + n - 1) % n,
+                        (Some(p), _) => (p + 1) % n,
+                    };
+                    route.buttons.hover = order.get(next).copied();
+                }
+                Action::Cancel | Action::RightClick => self.route_select = None,
+                _ => {}
+            }
+            return true;
+        }
+        if !matches!(self.phase, Phase::Game | Phase::Title { .. }) {
+            self.confirm = None;
+            self.rclick = None;
+            return false;
+        }
+        if let Some(confirm) = &mut self.confirm {
+            match input {
+                Action::MouseMove { x, y } => {
+                    self.cursor = Some((x, y));
+                    confirm.pointer_moved(x, y);
+                }
+                Action::Click { .. } => {
+                    let (x, y) = self.cursor.unwrap_or((-1.0, -1.0));
+                    confirm.pressed(x, y);
+                }
+                Action::MouseRelease => {
+                    let (x, y) = self.cursor.unwrap_or((-1.0, -1.0));
+                    match confirm.released(x, y) {
+                        Some(true) => {
+                            let action = confirm.action;
+                            self.confirm_perform(action);
+                        }
+                        Some(false) => self.confirm = None,
+                        None => {}
+                    }
+                }
+                Action::Cancel | Action::RightClick => self.confirm = None,
+                Action::Advance => {
+                    let action = confirm.action;
+                    self.confirm_perform(action);
+                }
+                _ => {}
+            }
+            return true;
+        }
+        if self.rclick.is_some() {
+            let enabled = self.rclick_enabled();
+            let Some(menu) = &mut self.rclick else { return true };
+            match input {
+                Action::MouseMove { x, y } => {
+                    self.cursor = Some((x, y));
+                    menu.pointer_moved(x, y, &enabled);
+                }
+                Action::Click { .. } => {
+                    let (x, y) = self.cursor.unwrap_or((-1.0, -1.0));
+                    if menu.pressed(x, y, &enabled).is_err() {
+                        self.rclick = None;
+                    }
+                }
+                Action::MouseRelease => {
+                    let (x, y) = self.cursor.unwrap_or((-1.0, -1.0));
+                    if let Some(item) = menu.released(x, y, &enabled) {
+                        self.rclick_command(item);
+                    }
+                }
+                Action::Cancel | Action::RightClick => self.rclick = None,
+                _ => {}
+            }
+            return true;
+        }
+        false
+    }
     pub(crate) fn save_dir() -> std::path::PathBuf {
         SAVE_DIR.get_or_init(resolve_save_dir).clone()
     }
     fn open_save_load(&mut self, mode: u8) {
+        self.rclick = None;
+        self.side_menu.hide_now();
         let page = self.last_save_page;
         let from_game = matches!(self.phase, Phase::Game);
         let mut menu = if self.native_vfs.is_some() {
@@ -1808,6 +2536,11 @@ impl Engine {
             )
         };
         menu.family = self.ui_family();
+        if !menu_asset_missing(&*self.resources, "saveload/loadScreen.png")
+            && !menu_asset_missing(&*self.resources, "saveload/thumbAreaBase.png")
+        {
+            menu.use_subdir();
+        }
         // 缺整页底图时按标准坐标自绘（小画布由 fallback_stage 缩放）。
         if menu.family == UiFamily::Classic && menu_asset_missing(&*self.resources, save_load_base(&menu))
         {
@@ -1937,6 +2670,9 @@ impl Engine {
             }
             (input, _) => input,
         };
+        if self.handle_overlay_action(input) {
+            return;
+        }
         let hd_ui = self.is_hd_ui();
         let title_hits = self.resolve_title_assets().hits;
         let memories_subdir = self.resolve_memories_assets().subdir;
@@ -1946,6 +2682,31 @@ impl Engine {
             crate::config::ConfigLayout::Standard
         });
         let font_picker = self.config_has_font_picker(cfg_layout);
+        let cfg_rows = (cfg_layout == crate::config::ConfigLayout::Subdir && matches!(self.phase, Phase::Config(..)))
+            .then(|| self.subdir_config_rows())
+            .flatten();
+        let flat_voices = (cfg_layout != crate::config::ConfigLayout::Subdir && matches!(self.phase, Phase::Config(..)))
+            .then(|| self.flat_voice_rows(cfg_layout))
+            .flatten();
+        let knob_w = self.resources.request_image("config/knob.png").ready().map_or(25.0, |i| i.logical_size().0);
+        let config_hit = |x: f32, y: f32| {
+            cfg_rows
+                .as_ref()
+                .and_then(|r| r.hit(x, y))
+                .or_else(|| flat_voices.as_ref().and_then(|r| r.hit(x, y)))
+                .or_else(|| {
+                    crate::config::hit_layout(cfg_layout, x, y).filter(|c| {
+                        !cfg_rows.as_ref().is_some_and(|r| r.table_cmd_replaced(*c))
+                            && !flat_voices.as_ref().is_some_and(|r| r.table_cmd_replaced(*c))
+                    })
+                })
+        };
+        let config_slider = |cmd: u8, x: f32| {
+            cfg_rows
+                .as_ref()
+                .and_then(|r| r.slider_value(cmd, x, knob_w))
+                .unwrap_or_else(|| crate::config::slider_value_layout(cfg_layout, cmd, x))
+        };
         let (lw, lh) = (self.logical_w, self.logical_h);
         let (gm_dx, gm_dy) = self.game_menu_offset();
         let enabled: Vec<bool> = (0..TITLE_MENU.len())
@@ -2025,7 +2786,11 @@ impl Engine {
             (Phase::SaveLoad(menu), Action::Click { click_count }) => {
                 if menu.is_active() {
                     if let Some((x, y)) = self.cursor {
-                        let cmd = crate::saveload::hit_cmd_for(menu.family, x, y);
+                        let cmd = if menu.subdir {
+                            crate::saveload::subdir::hit(menu.mode != 0, menu.confirm.is_some(), x, y)
+                        } else {
+                            crate::saveload::hit_cmd_for(menu.family, x, y)
+                        };
                         menu.pointer_press(cmd, click_count);
                     }
                 }
@@ -2034,7 +2799,11 @@ impl Engine {
                 if menu.is_active() {
                     let cmd = self
                         .cursor
-                        .map(|(x, y)| crate::saveload::hit_cmd_for(menu.family, x, y))
+                        .map(|(x, y)| if menu.subdir {
+                            crate::saveload::subdir::hit(menu.mode != 0, menu.confirm.is_some(), x, y)
+                        } else {
+                            crate::saveload::hit_cmd_for(menu.family, x, y)
+                        })
                         .unwrap_or(0);
                     menu.pointer_release(cmd);
                 }
@@ -2081,13 +2850,14 @@ impl Engine {
             }
             (Phase::SaveLoad(menu), Action::HomeKey) => {
                 if menu.is_active() {
-                    let first = if menu.mode == 0 { 1 } else { 0 };
+                    let first = menu.first_page();
                     menu.jump_page(first);
                 }
             }
             (Phase::SaveLoad(menu), Action::EndKey) => {
                 if menu.is_active() {
-                    menu.jump_page(9)
+                    let last = menu.last_page();
+                    menu.jump_page(last)
                 }
             }
             (Phase::Memories { hover }, Action::MouseMove { x, y }) => {
@@ -2118,6 +2888,33 @@ impl Engine {
             }
             (Phase::Memories { .. }, Action::Cancel | Action::Advance) => {
                 self.to_title();
+            }
+            (Phase::FlashbackMenu(fb), Action::MouseMove { x, y }) if !fb.board.is_empty() => {
+                self.cursor = Some((x, y));
+                fb.hover = fb.board_at(x, y);
+            }
+            (Phase::FlashbackMenu(fb), Action::Click { .. } | Action::Advance) if !fb.board.is_empty() => {
+                let at = match (input, self.cursor) {
+                    (Action::Click { .. }, Some((x, y))) => fb.board_at(x, y),
+                    (Action::Click { .. }, None) => None,
+                    _ => fb.hover,
+                };
+                match at {
+                    Some(i) if i == fb.board.len() => fb.close(),
+                    Some(i) => {
+                        let script = fb.board[i].1.clone();
+                        self.start_recall(&script);
+                    }
+                    None => {}
+                }
+            }
+            (Phase::FlashbackMenu(fb), Action::Left | Action::Up) if !fb.board.is_empty() => {
+                let n = fb.board.len() + 1;
+                fb.hover = Some(fb.hover.map_or(0, |h| (h + n - 1) % n));
+            }
+            (Phase::FlashbackMenu(fb), Action::Right | Action::Down) if !fb.board.is_empty() => {
+                let n = fb.board.len() + 1;
+                fb.hover = Some(fb.hover.map_or(0, |h| (h + 1) % n));
             }
             (Phase::FlashbackMenu(fb), Action::MouseMove { x, y }) => {
                 self.cursor = Some((x, y));
@@ -2167,6 +2964,34 @@ impl Engine {
             (Phase::CgGallery(g), Action::MouseMove { x, y }) => {
                 self.cursor = Some((x, y));
                 let _ = g;
+            }
+            (Phase::CgGallery(g), Action::Click { .. }) if g.subdir && g.viewer.is_none() => {
+                use crate::cgmode::subdir as cs;
+                let Some((x, y)) = self.cursor else { return };
+                if g.fade < 255 {
+                    return;
+                }
+                if let Some(cell) = (0..g.per_page()).find(|&c| in_rect(x, y, cs::cell_rect(c))) {
+                    let seen = self.cg_seen.borrow();
+                    if g.cell_unlocked(cell, &seen) {
+                        let names = g.viewer_names(cell, &seen);
+                        drop(seen);
+                        if !names.is_empty() {
+                            g.viewer = Some(CgViewer::new(names));
+                            viewer_skip_missing(self.resources.as_ref(), g);
+                        }
+                    }
+                    return;
+                }
+                if let Some(p) = (0..g.pages).find(|&p| in_rect(x, y, cs::dot_rect(p, g.pages, lw))) {
+                    g.page = p;
+                } else if in_rect(x, y, cs::BTN_PREV) {
+                    g.command(2);
+                } else if in_rect(x, y, cs::BTN_NEXT) {
+                    g.command(3);
+                } else if in_rect(x, y, cs::BTN_EXIT) {
+                    g.command(4);
+                }
             }
             (Phase::CgGallery(g), Action::Click { .. }) => {
                 let (x, y) = match self.cursor {
@@ -2272,7 +3097,53 @@ impl Engine {
             }
             (Phase::MusicMenu(m), Action::MouseMove { x, y }) => {
                 self.cursor = Some((x, y));
-                let _ = m;
+                if m.subdir && m.volume_drag {
+                    m.volume = crate::music::subdir::volume_at(x);
+                    if m.playing {
+                        if let Some(name) = m.track_at(m.playing_abs.max(0) as usize).map(str::to_string) {
+                            self.audio.borrow_mut().play_bgm(&name, m.volume, 0, false, None, None, false);
+                        }
+                    }
+                }
+            }
+            (Phase::MusicMenu(m), Action::MouseRelease) if m.subdir => m.volume_drag = false,
+            (Phase::MusicMenu(m), Action::Click { .. }) if m.subdir => {
+                use crate::music::subdir as ms;
+                let Some((x, y)) = self.cursor else { return };
+                if m.fade < 255 {
+                    return;
+                }
+                let play = |audio: &Rc<RefCell<dyn AudioBackend>>, name: Option<String>, volume: i64| {
+                    if let Some(name) = name {
+                        audio.borrow_mut().play_bgm(&name, volume, 0, false, None, None, false);
+                    }
+                };
+                if let Some(i) = (0..m.subdir_count()).find(|&i| in_rect(x, y, ms::cell_rect(i))) {
+                    let name = m.play_abs(i);
+                    play(&self.audio, name, m.volume);
+                } else if in_rect(x, y, ms::BTN_PLAY) {
+                    let abs = m.selected.max(0) as usize;
+                    let name = m.play_abs(abs);
+                    play(&self.audio, name, m.volume);
+                } else if in_rect(x, y, ms::BTN_STOP) {
+                    self.audio.borrow_mut().stop_bgm(None);
+                    m.stop();
+                } else if in_rect(x, y, ms::BTN_PREV) {
+                    let name = m.step_abs(-1);
+                    play(&self.audio, name, m.volume);
+                } else if in_rect(x, y, ms::BTN_NEXT) {
+                    let name = m.step_abs(1);
+                    play(&self.audio, name, m.volume);
+                } else if in_rect(x, y, ms::BTN_EXIT) {
+                    m.close();
+                } else if in_rect(x, y, [ms::VOLUME[0], ms::VOLUME[1] - 6.0, ms::VOLUME[2], ms::VOLUME[3] + 6.0]) {
+                    m.volume = ms::volume_at(x);
+                    m.volume_drag = true;
+                    if m.playing {
+                        let name = m.track_at(m.playing_abs.max(0) as usize).map(str::to_string);
+                        play(&self.audio, name, m.volume);
+                    }
+                }
             }
             (Phase::MusicMenu(m), Action::Click { click_count }) => {
                 let (x, y) = match self.cursor {
@@ -2385,13 +3256,13 @@ impl Engine {
             (Phase::MusicMenu(m), Action::Cancel) => m.close(),
             (Phase::Config(cfg, _), Action::MouseMove { x, y }) => {
                 self.cursor = Some((x, y));
-                cfg.hover = crate::config::hit_layout(cfg_layout, x, y)
+                cfg.hover = config_hit(x, y)
                     .filter(|cmd| matches!(* cmd, 100 | 101));
                 if let (true, Some(cmd)) = (cfg.is_active(), cfg.drag) {
                     config_slider_set(
                         &self.settings,
                         cmd,
-                        crate::config::slider_value_layout(cfg_layout, cmd, x),
+                        config_slider(cmd, x),
                     );
                 }
             }
@@ -2400,7 +3271,7 @@ impl Engine {
                     return;
                 }
                 let Some((x, y)) = self.cursor else { return };
-                let Some(cmd) = crate::config::hit_layout(cfg_layout, x, y)
+                let Some(cmd) = config_hit(x, y)
                     .filter(|&cmd| !crate::config::is_edition_widget(cmd) || edition_lines)
                 else {
                     return;
@@ -2408,7 +3279,7 @@ impl Engine {
                 cfg.hover = matches!(cmd, 100 | 101).then_some(cmd);
                 cfg.pressed_button = None;
                 match cmd {
-                    1..=3 | 17..=19 => {
+                    1..=3 | 17..=19 | crate::config::HSE_VOLUME => {
                         cfg.drag = Some(cmd);
                         self.platform_requests
                             .push_back(PlatformRequest::SetPointerCapture {
@@ -2417,7 +3288,7 @@ impl Engine {
                         config_slider_set(
                             &self.settings,
                             cmd,
-                            crate::config::slider_value_layout(cfg_layout, cmd, x),
+                            config_slider(cmd, x),
                         );
                     }
                     8 => cfg.screen_mode = 1,
@@ -2446,13 +3317,14 @@ impl Engine {
                         &self.audio,
                         cmd,
                         cfg_layout == crate::config::ConfigLayout::Subdir,
+                        &self.voice_keys,
                     ),
                 }
             }
             (Phase::Config(cfg, _), Action::MouseRelease) => {
                 let hit = self
                     .cursor
-                    .and_then(|(x, y)| crate::config::hit_layout(cfg_layout, x, y))
+                    .and_then(|(x, y)| config_hit(x, y))
                     .filter(|cmd| matches!(* cmd, 100 | 101));
                 cfg.hover = hit;
                 if cfg.drag.take().is_some() {
@@ -2486,6 +3358,7 @@ impl Engine {
                                 log::warn!("恢复字体失败: {err:#}");
                             }
                             *self.settings.borrow_mut() = Settings::load_or_default();
+                            self.settings.borrow_mut().ensure_voice_keys(&self.voice_keys);
                             cfg.begin_close();
                         }
                         _ => {}
@@ -2511,6 +3384,7 @@ impl Engine {
                         log::warn!("恢复字体失败: {err:#}");
                     }
                     *self.settings.borrow_mut() = Settings::load_or_default();
+                    self.settings.borrow_mut().ensure_voice_keys(&self.voice_keys);
                     cfg.begin_close();
                 }
             }
@@ -2526,6 +3400,13 @@ impl Engine {
                         self.select_hover = self.select_press;
                         return;
                     }
+                }
+                if self.has_side_menu() {
+                    let allowed = self.side_menu_allowed();
+                    if !self.side_menu.pressed(x, y, allowed) && select_count.is_none() {
+                        self.game_advance_click();
+                    }
+                    return;
                 }
                 let allowed = self.game_menu_allowed();
                 let prohibit = self.vm_prohibit_save();
@@ -2555,6 +3436,12 @@ impl Engine {
                         }
                         return;
                     }
+                }
+                if self.has_side_menu() {
+                    if let Some(cmd) = self.side_menu.released(x, y) {
+                        self.side_command(cmd);
+                    }
+                    return;
                 }
                 let allowed = self.game_menu_allowed();
                 let prohibit = self.vm_prohibit_save();
@@ -2611,6 +3498,11 @@ impl Engine {
                 self.cursor = Some((x, y));
                 if let Some(RunState::AwaitSelect { choices }) = self.vm.as_ref().map(|v| v.state()) {
                     self.select_hover = select_hit_test(lw, lh, choices.len(), x, y);
+                }
+                if self.has_side_menu() {
+                    let allowed = self.side_menu_allowed();
+                    self.side_menu.pointer_moved(x, y, allowed);
+                    return;
                 }
                 let allowed = self.game_menu_allowed();
                 let prohibit = self.vm_prohibit_save();
@@ -2740,6 +3632,11 @@ impl Engine {
             || self.backlog.is_some() || self.scene.borrow().movie.is_some()
             || self.vm.as_ref().is_some_and(|vm| vm.pragma_enabled("disable_control"))
         {
+            return;
+        }
+        if self.has_rclick_menu() {
+            self.side_menu.hide_now();
+            self.rclick = Some(crate::subdir_ui::RClickMenu::open(self.cursor, self.logical_w, self.logical_h));
             return;
         }
         let request_id = self.next_platform_request_id();
@@ -2880,6 +3777,8 @@ impl Engine {
         }
     }
     fn exit_backlog(&mut self) {
+        self.backlog_hover = None;
+        self.backlog_rows.borrow_mut().clear();
         let captured = self.backlog.as_ref().is_some_and(|view| view.dragging_gauge);
         self.backlog = None;
         self.audio.borrow_mut().stop_voice();
@@ -2891,6 +3790,11 @@ impl Engine {
         }
     }
     fn handle_backlog_action(&mut self, input: Action) {
+        if let Some(layout) = self.backlog_layout() {
+            if self.handle_list_backlog(input, &layout) {
+                return;
+            }
+        }
         match input {
             Action::MouseMove { x, y } => {
                 self.cursor = Some((x, y));
@@ -2976,19 +3880,33 @@ impl Engine {
         }
     }
     fn play_backlog_voice(&mut self) {
-        if self.settings.borrow().backlog_voice_playback == 0 {
-            return;
-        }
         let voice = self
             .backlog
             .as_ref()
             .map(|view| view.current().voice.clone())
             .unwrap_or_default();
+        self.play_voice_line(&voice);
+    }
+    fn play_voice_line(&mut self, voice: &str) {
+        if self.settings.borrow().backlog_voice_playback == 0 {
+            return;
+        }
         if voice.is_empty() {
             return;
         }
-        let tail = voice.rsplit('\\').next().unwrap_or(&voice);
+        let tail = voice.rsplit('\\').next().unwrap_or(voice);
         let settings = self.settings.borrow();
+        let (allowed, matched_key) = settings.voice_allowed(tail, &self.voice_keys);
+        if !allowed {
+            log::info!(
+                "回看角色配音已静音（key={}，voice={}），跳过播放",
+                matched_key.as_deref().unwrap_or(""),
+                tail
+            );
+            drop(settings);
+            self.audio.borrow_mut().stop_voice();
+            return;
+        }
         let (name, volume, pan) = parse_vol_pan(tail, settings.volume_voice);
         let muted = settings.mute_voice;
         drop(settings);
@@ -3011,9 +3929,18 @@ impl Engine {
             body.variables.retain(|(key, _)| key != "frameParam");
             body.variables.push(("frameParam".into(), scene.finder.centis.to_string()));
         }
-        body.variables.retain(|(key, _)| key != crate::scene::NamedLayers::SAVE_KEY);
+        body.variables.retain(|(key, _)| {
+            key != crate::scene::NamedLayers::SAVE_KEY
+                && key != crate::scene::Scene::ACTIVE_CHARS_SAVE_KEY
+        });
         if !scene.named_layers.is_empty() {
             body.variables.push((crate::scene::NamedLayers::SAVE_KEY.into(), ron::to_string(&scene.named_layers)?));
+        }
+        if !scene.active_chars.is_empty() {
+            body.variables.push((
+                crate::scene::Scene::ACTIVE_CHARS_SAVE_KEY.into(),
+                ron::to_string(&scene.active_chars)?,
+            ));
         }
         drop(scene);
         let file = eden_formats::SaveFile {
@@ -3223,6 +4150,10 @@ impl Engine {
                 }
             }
         }
+        while self.rclicks_at.first().is_some_and(|t| *t <= now) {
+            self.rclicks_at.remove(0);
+            self.handle_action(Action::RightClick);
+        }
         loop {
             let next_hover = self.hovers_at.first().map(|(t, _, _)| *t);
             let next_click = self.clicks_at.first().copied();
@@ -3294,12 +4225,16 @@ impl Engine {
         layer_movies: &mut Vec<(String, crate::video::MovieFrame)>,
         fg_rotation: &mut Option<(std::ops::Range<usize>, crate::stage_fx::FgRotation)>,
     ) {
+        // 列表式回看叠在当前画面上，不回放旧画面，也不画消息框。
+        let list_backlog = self.backlog.is_some() && self.backlog_layout().is_some();
         let scene = self
             .backlog
             .as_ref()
+            .filter(|_| !list_backlog)
             .map(|view| view.scene().clone())
             .unwrap_or_else(|| self.scene.borrow().clone());
-        let backlog_active = self.backlog.is_some();
+        let backlog_active = self.backlog.is_some() && !list_backlog;
+        let panel_hidden = self.message_panel_hidden || list_backlog;
         let alpha = scene.transition_alpha();
         let cur_stage = crate::scene::StageLayers {
             bg: scene.bg.clone(),
@@ -3393,7 +4328,7 @@ impl Engine {
             let font_size = if hd { 24.0 } else { 22.0 };
             let ruby_size = if hd { 11.0 } else { 10.0 };
             if let Some(panel_tr) = &scene.panel_tr {
-                if !self.message_panel_hidden || backlog_active {
+                if !panel_hidden || backlog_active {
                     let alpha = scene.panel_alpha();
                     let awaiting = !backlog_active
                         && self
@@ -3482,7 +4417,7 @@ impl Engine {
                     None => (msg_box, name_box),
                 };
                 if panel_text_visible(scene.panel_mode) && !panel_img.is_empty()
-                    && (!self.message_panel_hidden || backlog_active)
+                    && (!panel_hidden || backlog_active)
                 {
                     sprites
                         .push(SpriteDraw {
@@ -3493,7 +4428,7 @@ impl Engine {
                         });
                 }
                 if panel_text_visible(scene.panel_mode)
-                    && (!self.message_panel_hidden || backlog_active)
+                    && (!panel_hidden || backlog_active)
                 {
                     if let Some(msg) = &scene.message {
                         let name = msg
@@ -3579,7 +4514,7 @@ impl Engine {
                     }
                 }
             }
-            if !backlog_active {
+            if self.backlog.is_none() {
                 if let Some(RunState::AwaitSelect { choices }) = self.vm.as_ref().map(|v| v.state()) {
                     let choices = choices.clone();
                     let has_focus = self.resources.request_image("SelectFocus.png").ready().is_some();
@@ -3699,7 +4634,7 @@ impl Engine {
             sprites.push(SpriteDraw {
                 image: FINDER_DIGITS.into(),
                 rect: [x, y, cw, ch],
-                uv: [0.0, v0, 1.0, v0 + 1.0 / rows],
+                uv: [0.0, v0, 1.0, 1.0 / rows],
                 color: [1.0; 4],
             });
         }
@@ -3792,6 +4727,13 @@ impl Engine {
         let title_assets = self.resolve_title_assets();
         let memories_assets = self.resolve_memories_assets();
         let config_layout = self.resolve_config_layout();
+        let cfg_rows = (config_layout == Some(crate::config::ConfigLayout::Subdir) && matches!(self.phase, Phase::Config(..)))
+            .then(|| self.subdir_config_rows())
+            .flatten();
+        let flat_voices = config_layout
+            .filter(|&l| l != crate::config::ConfigLayout::Subdir && matches!(self.phase, Phase::Config(..)))
+            .and_then(|l| self.flat_voice_rows(l));
+        let voice_keys = Rc::clone(&self.voice_keys);
         let (lw, lh) = match stage {
             Some(_) => (crate::layout::STAGE_W, crate::layout::STAGE_H),
             None => (self.logical_w, self.logical_h),
@@ -3867,6 +4809,95 @@ impl Engine {
                             hits[i], label, item.unwrap_or(*selection) == i && enabled,
                             if enabled { alpha } else { alpha * 0.45 });
                     }
+                }
+            }
+            Phase::SaveLoad(menu) if menu.subdir => {
+                use crate::saveload::subdir as sd;
+                let a = menu.alpha();
+                let ac = [a; 4];
+                let m = if menu.mode == 0 { "save" } else { "load" };
+                let load = menu.mode != 0;
+                let hover = self.cursor.map_or(0, |(x, y)| sd::hit(load, menu.confirm.is_some(), x, y));
+                for name in [format!("saveload/{m}DefaultBackground.png"), format!("saveload/{m}Screen.png"), format!("saveload/{m}Text.png")] {
+                    sprites2.push(SpriteDraw { image: name, rect: [0.0, 0.0, lw, lh], uv: [0.0, 0.0, 1.0, 1.0], color: ac });
+                }
+                let text_over = format!("saveload/{m}TextOver.png");
+                // 当前页与悬停的页码、翻页按钮取 *TextOver 的同位置。
+                let mut lit: Vec<[f32; 4]> = vec![sd::page_rect(menu.page)];
+                match hover {
+                    2 => lit.push(sd::PREV),
+                    3 => lit.push(sd::NEXT),
+                    4 => lit.push(sd::RETURN),
+                    c @ 40..=59 => lit.push(sd::page_rect(usize::from(c - 40))),
+                    _ => {}
+                }
+                for r in lit {
+                    sprites2.push(sheet_part(&text_over, r, lw, lh, a));
+                }
+                if load {
+                    let (label, label_over) = if menu.page == sd::QUICK_PAGE {
+                        ("saveload/loadQuick.png", "saveload/loadQuickOver.png")
+                    } else {
+                        ("saveload/loadUser.png", "saveload/loadUserOver.png")
+                    };
+                    let label = if hover == 60 { label_over } else { label };
+                    if let Some(img) = self.resources.request_image(label).ready() {
+                        let (w, h) = img.logical_size();
+                        sprites2.push(SpriteDraw { image: label.into(), rect: [sd::LABEL_POS[0], sd::LABEL_POS[1], w, h], uv: [0.0, 0.0, 1.0, 1.0], color: ac });
+                    }
+                    if (120..125).contains(&hover) {
+                        if let Some(img) = self.resources.request_image("saveload/loadAutoOver.png").ready() {
+                            let (w, h) = img.logical_size();
+                            sprites2.push(SpriteDraw { image: "saveload/loadAutoOver.png".into(), rect: [sd::AUTO_LABEL_POS[0], sd::AUTO_LABEL_POS[1], w, h], uv: [0.0, 0.0, 1.0, 1.0], color: ac });
+                        }
+                    }
+                }
+                let page_img = format!("saveload/page{:02}.png", menu.page + 1);
+                if let Some(img) = self.resources.request_image(&page_img).ready() {
+                    let (w, h) = img.logical_size();
+                    sprites2.push(SpriteDraw { image: page_img, rect: [sd::PAGE_IMAGE_POS[0], sd::PAGE_IMAGE_POS[1], w, h], uv: [0.0, 0.0, 1.0, 1.0], color: ac });
+                }
+                sprites2.push(SpriteDraw {
+                    image: "saveload/thumbAreaBase.png".into(),
+                    rect: [0.0, sd::THUMB_AREA_Y, lw, 200.0],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: ac,
+                });
+                if load {
+                    sprites2.push(SpriteDraw { image: "saveload/loadAthumbBase.png".into(), rect: [0.0, 0.0, lw, lh], uv: [0.0, 0.0, 1.0, 1.0], color: ac });
+                }
+                let item_over = format!("saveload/{m}ItemOver.png");
+                let slot_text = |atlas: &mut GlyphAtlas, glyphs: &mut Vec<GlyphQuad>, slot: &crate::saveload::SaveSlot, r: [f32; 4], size: f32| {
+                    let mut text = slot.timestamp.clone();
+                    if !slot.comment.is_empty() {
+                        if !text.is_empty() { text.push_str("\\n"); }
+                        text.push_str(&slot.comment);
+                    }
+                    let quads = layout_ex(atlas, vp, &text, &TextBox { ox: 0.0, oy: 0.0, rect: r }, size, 4.0, [0.15, 0.15, 0.2, a], false, 0, None).quads;
+                    glyphs.extend(quads);
+                };
+                for (i, slot) in menu.slots.iter().enumerate() {
+                    let r = sd::slot_rect(i);
+                    if slot.exists {
+                        sprites2.push(SpriteDraw { image: slot.thumb.to_string_lossy().into_owned(), rect: [r[0] + sd::THUMB_OFF[0], r[1] + sd::THUMB_OFF[1], sd::THUMB_W, sd::THUMB_H], uv: [0.0, 0.0, 1.0, 1.0], color: ac });
+                        slot_text(&mut self.atlas, &mut glyphs2, slot, [r[0] + sd::TEXT_OFF[0], r[1] + sd::TEXT_OFF[1], r[2] - 6.0, r[3]], 15.0);
+                    }
+                    if hover == 100 + i as u8 || menu.selection == i as i32 {
+                        sprites2.push(sheet_part(&item_over, r, lw, lh, a));
+                    }
+                }
+                if load {
+                    for (i, (_, slot)) in menu.autos.iter().enumerate() {
+                        let r = sd::auto_rect(i);
+                        sprites2.push(SpriteDraw { image: slot.thumb.to_string_lossy().into_owned(), rect: [r[0] + sd::AUTO_THUMB_OFF[0], r[1] + sd::AUTO_THUMB_OFF[1], sd::AUTO_THUMB_W, sd::AUTO_THUMB_H], uv: [0.0, 0.0, 1.0, 1.0], color: ac });
+                        slot_text(&mut self.atlas, &mut glyphs2, slot, [r[0] + sd::AUTO_TEXT_OFF[0], r[1] + sd::AUTO_TEXT_OFF[1], r[2] - 4.0, r[3]], 13.0);
+                        if hover == 120 + i as u8 {
+                            sprites2.push(sheet_part("saveload/loadItemOver.png", r, lw, lh, a));
+                        }
+                    }
+                }
+                if let Some((kind, _)) = menu.confirm {
+                    push_dyn_dialog(&mut sprites2, kind, hover, lw, lh, a);
                 }
             }
             Phase::SaveLoad(menu) if menu_asset_missing(&*self.resources, save_load_base(menu)) => {
@@ -4158,6 +5189,19 @@ impl Engine {
                     }
                 }
             }
+            Phase::FlashbackMenu(fb) if !fb.board.is_empty() => {
+                let a = fb.alpha();
+                sprites.push(SpriteDraw {
+                    image: "memories/recall/recall.png".into(),
+                    rect: [0.0, 0.0, lw, lh],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [a; 4],
+                });
+                let hover = fb.hover.map(|i| fb.board.get(i).map_or(fb.board_exit, |(r, _)| *r));
+                if let Some(r) = hover {
+                    sprites.push(sheet_part("memories/recall/recallOver.png", r, lw, lh, a));
+                }
+            }
             Phase::FlashbackMenu(fb) => {
                 let a = fb.alpha();
                 let bg = ["flash0.png", "memories\\recall\\recall.png", "memories.png"]
@@ -4211,6 +5255,43 @@ impl Engine {
                 };
                 for (i, rect) in ctrls.iter().enumerate() {
                     menu_button(&mut self.atlas, vp, &mut sprites2, &mut glyphs2, *rect, labels[i], false, a);
+                }
+            }
+            Phase::CgGallery(g) if g.subdir && g.viewer.is_none() => {
+                use crate::cgmode::subdir as cs;
+                let a = g.alpha();
+                let ac = [a; 4];
+                for name in ["memories/cg/BG.png", "memories/cg/base.png"] {
+                    sprites.push(SpriteDraw { image: name.into(), rect: [0.0, 0.0, lw, lh], uv: [0.0, 0.0, 1.0, 1.0], color: ac });
+                }
+                sprites.push(SpriteDraw { image: "memories/cg/thumbBase.png".into(), rect: [0.0, 0.0, lw, 360.0], uv: [0.0, 0.0, 1.0, 1.0], color: ac });
+                let seen = self.cg_seen.borrow();
+                for cell in 0..g.per_page() {
+                    if g.cell_entry(cell).is_none() {
+                        break;
+                    }
+                    if g.cell_unlocked(cell, &seen) {
+                        let r = cs::thumb_rect(cell);
+                        sprites.push(SpriteDraw {
+                            image: g.cell_thumb(cell).unwrap_or_default(),
+                            rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]],
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            color: ac,
+                        });
+                    }
+                }
+                drop(seen);
+                let cursor = self.cursor;
+                let hovered = |r: [f32; 4]| cursor.is_some_and(|(x, y)| in_rect(x, y, r));
+                for p in 0..g.pages {
+                    let r = cs::dot_rect(p, g.pages, lw);
+                    let image = if p == g.page || hovered(r) { "memories/cg/selectOver.png" } else { "memories/cg/select.png" };
+                    sprites.push(menu_rect(r, image, a));
+                }
+                for b in [cs::BTN_PREV, cs::BTN_EXIT, cs::BTN_NEXT] {
+                    if hovered(b) {
+                        sprites.push(sheet_part("memories/cg/baseOver.png", b, lw, lh, a));
+                    }
                 }
             }
             Phase::CgGallery(g) => {
@@ -4372,6 +5453,43 @@ impl Engine {
                     }
                 }
             }
+            Phase::MusicMenu(m) if m.subdir => {
+                use crate::music::subdir as ms;
+                let a = m.alpha();
+                let ac = [a; 4];
+                for name in ["memories/music/base.png", "memories/music/tracknumber.png"] {
+                    sprites.push(SpriteDraw { image: name.into(), rect: [0.0, 0.0, lw, lh], uv: [0.0, 0.0, 1.0, 1.0], color: ac });
+                }
+                let cursor = self.cursor;
+                let hovered = |r: [f32; 4]| cursor.is_some_and(|(x, y)| in_rect(x, y, r));
+                for i in 0..m.subdir_count() {
+                    let r = ms::cell_rect(i);
+                    if m.playing_abs == i as i32 || hovered(r) {
+                        sprites.push(sheet_part("memories/music/tracknumberOver.png", r, lw, lh, a));
+                    }
+                }
+                for b in [ms::BTN_PLAY, ms::BTN_STOP, ms::BTN_PREV, ms::BTN_NEXT, ms::BTN_EXIT] {
+                    let lit = hovered(b) || (b == ms::BTN_PLAY && m.playing);
+                    if lit {
+                        sprites.push(sheet_part("memories/music/baseOver.png", b, lw, lh, a));
+                    }
+                }
+                sprites.push(SpriteDraw {
+                    image: "memories/music/knob.png".into(),
+                    rect: [ms::knob_x(m.volume), ms::VOLUME[1], ms::KNOB, ms::KNOB],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: ac,
+                });
+                let shown = if m.playing_abs >= 0 { m.playing_abs } else { m.selected };
+                if let Some(name) = (shown >= 0).then(|| m.track_at(shown as usize)).flatten() {
+                    let stem = name.rsplit(['/', '\\']).next().unwrap_or(name);
+                    let stem = stem.rsplit_once('.').map_or(stem, |(s, _)| s);
+                    let label = format!("{:03}  {stem}", shown + 1);
+                    let r = ms::TITLE;
+                    let quads = layout_ex(&mut self.atlas, vp, &label, &TextBox { ox: 0.0, oy: 0.0, rect: [r[0] + 36.0, r[1] + 8.0, r[2] - 8.0, r[3]] }, 18.0, 4.0, [1.0, 1.0, 1.0, a], false, 0, None).quads;
+                    glyphs2.extend(quads);
+                }
+            }
             Phase::MusicMenu(m) => {
                 let a = m.alpha();
                 let ac = [a, a, a, a];
@@ -4527,12 +5645,16 @@ impl Engine {
                         8 | 9 => (labels[(cmd - 1) as usize], cfg.screen_mode == i64::from(cmd == 8), None),
                         20..=22 => (labels[19], [settings.mute_bgm, settings.mute_voice, settings.mute_se][(cmd - 20) as usize], None),
                         23..=25 => (labels[20], false, None),
-                        26..=33 => (labels[21], settings.voice_chars[(cmd - 26) as usize], None),
+                        cmd if crate::config::voice_cmd_index(cmd).is_some() => {
+                            let idx = crate::config::voice_cmd_index(cmd).unwrap();
+                            let key = crate::settings::voice_key_at(&voice_keys, idx);
+                            (labels[21], settings.voice_flag(&key), None)
+                        }
                         100 | 101 => (labels[(cmd - 78) as usize], cfg.hover == Some(cmd), None),
                         _ => (labels[(cmd - 1) as usize], crate::config::check_state(&settings, cmd), None),
                     };
                     let label = if let Some(value) = value { format!("{label}  {value}%") }
-                        else if (26..=33).contains(&cmd) { format!("{label} {}", cmd - 25) }
+                        else if let Some(idx) = crate::config::voice_cmd_index(cmd) { format!("{label} {}", idx + 1) }
                         else { label.to_owned() };
                     menu_button(&mut self.atlas, vp, &mut sprites2, &mut glyphs2,
                         [x0, y0, x1, y1], &label, checked, a);
@@ -4590,7 +5712,12 @@ impl Engine {
                         cmd,
                         vals[i].clamp(0, 100),
                     );
-                    let x = base_x + (201.0 * v as f32 / 100.0);
+                    let derived = cfg_rows.as_ref().filter(|_| (17..=19).contains(&cmd)).and_then(|r| {
+                        let row = (cmd - 17) as usize;
+                        let t = r.volume.get(row)?;
+                        Some((r.knob_x(row, v, kw)?, (t[1] + t[3] - kh) / 2.0))
+                    });
+                    let (x, y) = derived.unwrap_or((base_x + (201.0 * v as f32 / 100.0), y));
                     sprites2.push(SpriteDraw {
                         image: "config/knob.png".into(),
                         rect: [x, y, kw, kh],
@@ -4604,8 +5731,35 @@ impl Engine {
                     .ready()
                     .map(|i| i.logical_size())
                     .unwrap_or((40.0, 38.0));
+                let muted = [s.mute_bgm, s.mute_voice, s.mute_se, s.mute_hse];
+                if let Some(rows) = cfg_rows.as_ref().filter(|r| !r.volume.is_empty()) {
+                    // H 场景音效行（第 4 行）的旋钮。
+                    if rows.hse {
+                        if let (Some(t), Some(x)) = (rows.volume.get(3), rows.knob_x(3, s.volume_hse.clamp(0, 100), kw)) {
+                            sprites2.push(SpriteDraw {
+                                image: "config/knob.png".into(),
+                                rect: [x, (t[1] + t[3] - kh) / 2.0, kw, kh],
+                                uv: [0.0, 0.0, 1.0, 1.0],
+                                color: ac,
+                            });
+                        }
+                    }
+                    // 底图上画着 MUTE：静音时盖常亮图，否则盖淡图。
+                    for (i, m) in rows.mutes.iter().enumerate().take(rows.rows()) {
+                        let Some(m) = m else { continue };
+                        sprites2.push(SpriteDraw {
+                            image: if muted[i] { "config/muteFocus.png" } else { "config/muteBlur.png" }.into(),
+                            rect: [m[0], m[1], m[2] - m[0], m[3] - m[1]],
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            color: ac,
+                        });
+                    }
+                }
                 for (i, &(x, y)) in crate::config::MUTE_CHECKS_SUBDIR.iter().enumerate() {
-                    if [s.mute_bgm, s.mute_voice, s.mute_se][i] {
+                    if cfg_rows.as_ref().is_some_and(|r| !r.volume.is_empty()) {
+                        break;
+                    }
+                    if muted[i] {
                         sprites2.push(SpriteDraw {
                             image: "config/muteFocus.png".into(),
                             rect: [x, y, mw, mh],
@@ -4628,8 +5782,13 @@ impl Engine {
                         color: ac,
                     });
                 };
-                for (i, &(cx, cy)) in crate::config::VOICE_CHECKS_SUBDIR.iter().enumerate() {
-                    if s.voice_chars[i] {
+                let voices: Vec<(f32, f32)> = match cfg_rows.as_ref().filter(|r| !r.voices.is_empty()) {
+                    Some(r) => r.voices.clone(),
+                    None => crate::config::VOICE_CHECKS_SUBDIR.to_vec(),
+                };
+                for (i, &(cx, cy)) in voices.iter().enumerate().take(crate::config::MAX_VOICE_TOGGLES) {
+                    let key = crate::settings::voice_key_at(&voice_keys, i);
+                    if s.voice_flag(&key) {
                         draw_check(cx, cy);
                     }
                 }
@@ -4659,11 +5818,12 @@ impl Engine {
                 } else {
                     "フォント表示\\n　サンプル表示"
                 };
+                let display_font = cfg.font_name.rsplit(['/', '\\']).next().unwrap_or(&cfg.font_name);
                 glyphs2.extend(
                     layout_ex(
                         &mut self.atlas,
                         vp,
-                        &cfg.font_name,
+                        display_font,
                         &face_box,
                         18.0,
                         8.0,
@@ -4771,18 +5931,32 @@ impl Engine {
                             });
                     }
                 }
-                for (i, &(x, y)) in geometry.voice_checks.iter().enumerate() {
-                    let boxed = voice_base.as_ref().is_none_or(|base| {
-                        has_checkbox(&base.rgba, base.w, base.h, x as u32 + 1, y as u32 + 12)
-                    });
-                    if boxed && s.voice_chars[i] {
-                        sprites2
-                            .push(SpriteDraw {
+                if let Some(fv) = flat_voices.as_ref() {
+                    for (i, &(x, y)) in fv.checks.iter().enumerate() {
+                        let key = crate::settings::voice_key_at(&voice_keys, i);
+                        if s.voice_flag(&key) {
+                            sprites2.push(SpriteDraw {
                                 image: "checkmark.png".into(),
                                 rect: [x, y, cw, ch],
                                 uv: [0.0, 0.0, 1.0, 1.0],
                                 color: ac,
                             });
+                        }
+                    }
+                } else {
+                    for (i, &(x, y)) in geometry.voice_checks.iter().enumerate() {
+                        let boxed = voice_base.as_ref().is_none_or(|base| {
+                            has_checkbox(&base.rgba, base.w, base.h, x as u32 + 1, y as u32 + 12)
+                        });
+                        let key = crate::settings::voice_key_at(&voice_keys, i);
+                        if boxed && s.voice_flag(&key) {
+                            sprites2.push(SpriteDraw {
+                                image: "checkmark.png".into(),
+                                rect: [x, y, cw, ch],
+                                uv: [0.0, 0.0, 1.0, 1.0],
+                                color: ac,
+                            });
+                        }
                     }
                 }
                 for &(cmd, x, y) in geometry.checks.iter() {
@@ -4821,7 +5995,8 @@ impl Engine {
                     };
                     let white = [1.0, 1.0, 1.0, a];
                     let atlas = &mut self.atlas;
-                    glyphs2.extend(layout_ex(atlas, vp, &cfg.font_name, &face_box, 20.0, 10.0, white, false, 0, None).quads);
+                    let display_font = cfg.font_name.rsplit(['/', '\\']).next().unwrap_or(&cfg.font_name);
+                    glyphs2.extend(layout_ex(atlas, vp, display_font, &face_box, 20.0, 10.0, white, false, 0, None).quads);
                     glyphs2.extend(
                         layout_ex(atlas, vp, sample_text, &sample_box, sample_size, sample_ruby, white, false, 0, None).quads,
                     );
@@ -4842,7 +6017,7 @@ impl Engine {
                 if self.scene.borrow().movie.is_some() {
                     self.push_movie_subtitles(vp, &mut sprites2, &mut glyphs2);
                 }
-                if self.backlog.is_none() && self.scene.borrow().movie.is_none() {
+                if self.backlog.is_none() && self.scene.borrow().movie.is_none() && !self.has_side_menu() {
                     let play_mode = self.settings.borrow().play_mode;
                     if let Some((rect, a)) = self.game_menu.back_draw_offset(gm_dx, gm_dy) {
                         let base = if play_mode != 0 {
@@ -4875,7 +6050,52 @@ impl Engine {
                         }
                     }
                 }
-                if let Some(view) = &self.backlog {
+                let list_layout = self.backlog.as_ref().and_then(|_| self.backlog_layout());
+                if let (Some(view), Some(layout)) = (&self.backlog, list_layout) {
+                    sprites2.push(SpriteDraw { image: "backlog/base.png".into(), rect: [0.0, 0.0, lw, lh], uv: [0.0, 0.0, 1.0, 1.0], color: [1.0; 4] });
+                    if let Some(i) = self.backlog_hover {
+                        if let Some((button, r)) = layout.buttons.get(i) {
+                            sprites2.push(SpriteDraw {
+                                image: format!("backlog/{}1.png", button.name()),
+                                rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]],
+                                uv: [0.0, 0.0, 1.0, 1.0],
+                                color: [1.0; 4],
+                            });
+                        }
+                    }
+                    // 从当前条往上排，最新的在最下面；放不下的整条不画。
+                    let area = layout.text;
+                    let (size, ruby) = if lh >= 720.0 { (24.0, 11.0) } else { (22.0, 10.0) };
+                    let mut bottom = area[3];
+                    let mut rows = Vec::new();
+                    let mut index = view.index() as isize;
+                    while index >= 0 {
+                        let Some(entry) = view.entry(index as usize) else { break };
+                        let mut quads = Vec::new();
+                        let mut y = 0.0f32;
+                        let speaker = crate::render::text::plain_text(&entry.speaker);
+                        if !speaker.trim().is_empty() {
+                            let out = layout_ex(&mut self.atlas, vp, &speaker, &crate::render::text::TextBox { ox: 0.0, oy: 0.0, rect: [area[0], 0.0, area[2], 4096.0] }, size, ruby, [1.0, 0.86, 0.55, 1.0], true, 0, None);
+                            y = out.quads.iter().map(|q| q.rect[1] + q.rect[3]).fold(0.0, f32::max) + 4.0;
+                            quads.extend(out.quads);
+                        }
+                        let out = layout_ex(&mut self.atlas, vp, &entry.body, &crate::render::text::TextBox { ox: 0.0, oy: 0.0, rect: [area[0], y, area[2], 4096.0] }, size, ruby, [1.0; 4], true, 0, None);
+                        let height = out.quads.iter().map(|q| q.rect[1] + q.rect[3]).fold(y, f32::max);
+                        quads.extend(out.quads);
+                        let top = bottom - height;
+                        if top < area[1] && !rows.is_empty() {
+                            break;
+                        }
+                        for mut q in quads {
+                            q.rect[1] += top;
+                            glyphs2.push(q);
+                        }
+                        rows.push(([area[0], top, area[2], bottom], index as usize));
+                        bottom = top - size * 0.75;
+                        index -= 1;
+                    }
+                    *self.backlog_rows.borrow_mut() = rows;
+                } else if let Some(view) = &self.backlog {
                     sprites
                         .push(SpriteDraw {
                             image: "backlogGauge.png".into(),
@@ -4902,6 +6122,7 @@ impl Engine {
                 }
             }
         }
+        self.push_subdir_overlays(&mut sprites2);
         if let Some(stage) = stage {
             // 铺满排版区的背景仍铺满画布，其余按比例摆放。
             let canvas = [0.0, 0.0, self.logical_w, self.logical_h];
@@ -5087,6 +6308,10 @@ impl Engine {
                 let scene = self.scene.borrow();
                 self.push_cg_patches(&scene, sprites);
             }
+        } else if let Some(far_name) = walk.and_then(|w| w.bg_far.as_deref()) {
+            let bg = crate::scene::BgSlot { name: far_name.to_owned(), win_x: 0, win_y: 0 };
+            let sprite = self.bg_sprite_alpha(&bg, alpha);
+            push_wrapped(sprites, sprite, walk.unwrap().far);
         }
         let (bg_x, bg_y) = stage.bg.as_ref().map(|b| (b.win_x as f32, b.win_y as f32)).unwrap_or((0.0, 0.0));
         for stand in &stage.stands {
@@ -5158,12 +6383,26 @@ impl Engine {
             } else {
                 let full_w = ol as f32 + img.logical_w + or as f32;
                 let draw_x = stand.x as f32 - full_w * 0.5 + ol as f32;
-                let draw_y = lh + stand.y_off as f32 - ob as f32 - img.logical_h;
+                let sway_y = walk
+                    .filter(|w| w.matches_char(&stand.resource))
+                    .map_or(0.0, |w| w.char_sway_y());
+                let draw_y = lh + stand.y_off as f32 - ob as f32 - img.logical_h + sway_y;
                 sprites.push(SpriteDraw {
                     image: stand.resource.clone(),
                     rect: [draw_x, draw_y, img.logical_w, img.logical_h],
                     uv: [0.0, 0.0, 1.0, 1.0],
                     color: [sa; 4],
+                });
+            }
+        }
+        if let Some(overlay) = walk.and_then(|w| w.overlay.as_deref()) {
+            if let Some(img) = self.resources.request_image(overlay).ready() {
+                let (tw, th) = img.logical_size();
+                sprites.push(SpriteDraw {
+                    image: overlay.to_owned(),
+                    rect: [0.0, 0.0, lw, lh],
+                    uv: [0.0, 0.0, lw.min(tw) / tw, lh.min(th) / th],
+                    color: [alpha; 4],
                 });
             }
         }
@@ -5303,7 +6542,102 @@ fn push_wrapped(sprites: &mut Vec<SpriteDraw>, mut s: SpriteDraw, offset: i64) {
     }
     sprites.push(s);
 }
+impl Engine {
+    /// 子目录界面族的侧边菜单、右键菜单与确认框，画在最上层。
+    fn push_subdir_overlays(&self, sprites: &mut Vec<SpriteDraw>) {
+        use crate::subdir_ui::{RClickMenu, RC_CHECK_OFF_X, RC_CHECK_ON_X, RC_CHECK_X, RC_ROW_Y, RC_SIZE, SIDE_ITEMS, SIDE_POS, SIDE_SIZE};
+        let part = |image: &str, origin: [f32; 2], size: [f32; 2], r: [f32; 4], a: f32| SpriteDraw {
+            image: image.into(),
+            rect: [origin[0] + r[0], origin[1] + r[1], r[2] - r[0], r[3] - r[1]],
+            uv: [r[0] / size[0], r[1] / size[1], (r[2] - r[0]) / size[0], (r[3] - r[1]) / size[1]],
+            color: [a; 4],
+        };
+        if matches!(self.phase, Phase::Game) && self.side_menu.visible() && self.has_side_menu() {
+            let a = self.side_menu.progress();
+            let origin = self.side_menu.origin();
+            let base = if self.settings.borrow().play_mode != 0 { "sidemenu/baseAuto.png" } else { "sidemenu/baseSkip.png" };
+            sprites.push(part(base, origin, SIDE_SIZE, [0.0, 0.0, SIDE_SIZE[0], SIDE_SIZE[1]], a));
+            if let Some(i) = self.side_menu.hover {
+                let r = SIDE_ITEMS[i];
+                let local = [r[0] - SIDE_POS[0], r[1] - SIDE_POS[1], r[2] - SIDE_POS[0], r[3] - SIDE_POS[1]];
+                sprites.push(part("sidemenu/over.png", origin, SIDE_SIZE, local, a));
+            }
+        }
+        if matches!(self.phase, Phase::Game) && self.backlog.is_none() {
+        if let Some(menu) = &self.rclick {
+            let enabled = self.rclick_enabled();
+            let checked = self.rclick_checked();
+            let origin = menu.origin;
+            sprites.push(part("rclick/base.png", origin, RC_SIZE, [0.0, 0.0, RC_SIZE[0], RC_SIZE[1]], 1.0));
+            let check = |sprites: &mut Vec<SpriteDraw>, x: f32, y: f32| {
+                sprites.push(SpriteDraw {
+                    image: "rclick/checkmark.png".into(),
+                    rect: [origin[0] + x, origin[1] + y, 32.0, 32.0],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [1.0; 4],
+                });
+            };
+            for i in 0..RC_ROW_Y.len() {
+                let image = if !enabled[i] {
+                    "rclick/baseBlur.png"
+                } else if menu.hover == Some(i) {
+                    "rclick/baseOver.png"
+                } else {
+                    "rclick/baseItems.png"
+                };
+                sprites.push(part(image, origin, RC_SIZE, RClickMenu::row_local(i), 1.0));
+                if checked[i] {
+                    check(sprites, RC_CHECK_X, RC_ROW_Y[i]);
+                }
+            }
+            let x = if self.message_panel_hidden { RC_CHECK_OFF_X } else { RC_CHECK_ON_X };
+            check(sprites, x, RC_ROW_Y[0]);
+        }
+        }
+        if let Some(confirm) = &self.confirm {
+            push_dyn_dialog(sprites, confirm.kind, confirm.hover, self.logical_w, self.logical_h, 1.0);
+        }
+        let (lw, lh) = (self.logical_w, self.logical_h);
+        if let Some(route) = &self.route_select {
+            use crate::subdir_ui::ROUTE_PANEL_X;
+            let p = route.progress();
+            let left = [0.0, 0.0, ROUTE_PANEL_X, lh];
+            sprites.push(sheet_part("topmenu/SelectRoute.png", left, lw, lh, p));
+            let dx = (1.0 - p) * (lw - ROUTE_PANEL_X);
+            let mut panel = sheet_part("topmenu/SelectRoute.png", [ROUTE_PANEL_X, 0.0, lw, lh], lw, lh, 1.0);
+            panel.rect[0] += dx;
+            sprites.push(panel);
+            if route.settled() {
+                if let Some(i) = route.buttons.hover {
+                    sprites.push(sheet_part("topmenu/SelectRouteOver.png", route.buttons.rects[i], lw, lh, 1.0));
+                }
+            }
+        }
+        if let Some(ask) = &self.ask {
+            sprites.push(SpriteDraw { image: ask.base.clone(), rect: [0.0, 0.0, lw, lh], uv: [0.0, 0.0, 1.0, 1.0], color: [1.0; 4] });
+            if let Some(i) = ask.buttons.hover {
+                sprites.push(sheet_part(&ask.over, ask.buttons.rects[i], lw, lh, 1.0));
+            }
+        }
+    }
+}
+/// 数一数整屏素材里前 `max` 个格子中有几个画了东西（按顺序数到第一个空格子为止）。
+fn count_marked_cells(img: &crate::vfs::Image, max: usize, rect: fn(usize) -> [f32; 4]) -> usize {
+    let sx = img.w as f32 / img.logical_w.max(1.0);
+    let sy = img.h as f32 / img.logical_h.max(1.0);
+    (0..max)
+        .take_while(|&i| {
+            let r = rect(i);
+            let (x0, y0) = ((r[0] * sx) as u32, (r[1] * sy) as u32);
+            let (x1, y1) = (((r[2] * sx) as u32).min(img.w), ((r[3] * sy) as u32).min(img.h));
+            (y0..y1).any(|y| (x0..x1).any(|x| img.rgba[((y * img.w + x) * 4 + 3) as usize] > 0))
+        })
+        .count()
+}
 fn save_load_base(menu: &SaveLoadMenu) -> &'static str {
+    if menu.subdir {
+        return if menu.mode == 0 { "saveload/saveScreen.png" } else { "saveload/loadScreen.png" };
+    }
     match (menu.family != UiFamily::Standard, menu.mode) {
         (true, _) => "saveloadBase.png",
         (false, 0) => "saveBase0.png",
@@ -5313,6 +6647,31 @@ fn save_load_base(menu: &SaveLoadMenu) -> &'static str {
 
 fn menu_asset_missing(resources: &dyn ResourceStore, name: &str) -> bool {
     matches!(resources.request_image(name), ResourceState::Missing | ResourceState::Failed(_))
+}
+
+/// 整屏素材（与画布同尺寸）里取一块 [x0, y0, x1, y1] 画在原位，用于 *Over 图的悬停高亮。
+fn sheet_part(image: &str, r: [f32; 4], lw: f32, lh: f32, alpha: f32) -> SpriteDraw {
+    let x0 = r[0].clamp(0.0, lw);
+    let y0 = r[1].clamp(0.0, lh);
+    let x1 = r[2].clamp(x0, lw);
+    let y1 = r[3].clamp(y0, lh);
+    SpriteDraw {
+        image: image.into(),
+        rect: [x0, y0, x1 - x0, y1 - y0],
+        uv: [x0 / lw, y0 / lh, (x1 - x0) / lw, (y1 - y0) / lh],
+        color: [alpha; 4],
+    }
+}
+
+/// 子目录界面族的确认框：压暗画面，居中画 `dlg/dyn*.png` 与是/否按钮（悬停 200/201 换 Over 图）。
+fn push_dyn_dialog(sprites: &mut Vec<SpriteDraw>, kind: crate::saveload::dlg::Kind, hover: u8, lw: f32, lh: f32, a: f32) {
+    use crate::saveload::dlg;
+    sprites.push(SpriteDraw { image: "~host-panel".into(), rect: [0.0, 0.0, lw, lh], uv: [0.0, 0.0, 1.0, 1.0], color: [0.0, 0.0, 0.0, 0.45 * a] });
+    sprites.push(menu_rect(dlg::BOX, kind.image(), a));
+    let yes = if hover == 200 { "dlg/dynYesOver.png" } else { "dlg/dynYes.png" };
+    let no = if hover == 201 { "dlg/dynNoOver.png" } else { "dlg/dynNo.png" };
+    sprites.push(menu_rect(dlg::YES, yes, a));
+    sprites.push(menu_rect(dlg::NO, no, a));
 }
 
 fn menu_rect(r: [f32; 4], image: &str, alpha: f32) -> SpriteDraw {
@@ -5555,6 +6914,7 @@ fn config_slider_set(settings: &Rc<RefCell<Settings>>, cmd: u8, v: i64) {
         17 => s.volume_bgm = v,
         18 => s.volume_voice = v,
         19 => s.volume_se = v,
+        crate::config::HSE_VOLUME => s.volume_hse = v,
         _ => {}
     }
 }
@@ -5574,6 +6934,7 @@ fn config_widget(
     audio: &Rc<RefCell<dyn AudioBackend>>,
     cmd: u8,
     subdir_config: bool,
+    voice_keys: &[String],
 ) {
     let mut s = settings.borrow_mut();
     match cmd {
@@ -5589,6 +6950,13 @@ fn config_widget(
         20 => s.mute_bgm = !s.mute_bgm,
         21 => s.mute_voice = !s.mute_voice,
         22 => s.mute_se = !s.mute_se,
+        crate::config::HSE_MUTE => s.mute_hse = !s.mute_hse,
+        crate::config::HSE_TEST => {
+            let vol = s.volume_hse;
+            drop(s);
+            audio.borrow_mut().play_aux("config/testHSE.wav", vol, AuxChannel::TestSe);
+            return;
+        }
         23..=25 => {
             let (name, vol, channel) = match (cmd, subdir_config) {
                 (23, true) => ("config/testBGM.wav", s.volume_bgm, AuxChannel::TestBgm),
@@ -5602,9 +6970,11 @@ fn config_widget(
             audio.borrow_mut().play_aux(name, vol, channel);
             return;
         }
-        26..=35 => {
-            let i = (cmd - 26) as usize;
-            s.voice_chars[i] = !s.voice_chars[i];
+        cmd if crate::config::voice_cmd_index(cmd).is_some() => {
+            let i = crate::config::voice_cmd_index(cmd).unwrap();
+            let key = crate::settings::voice_key_at(voice_keys, i);
+            let next = s.toggle_voice_flag(&key);
+            log::info!("角色配音开关切换：index={i} key={key} enabled={next}");
         }
         _ => {}
     }

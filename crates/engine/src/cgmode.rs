@@ -20,6 +20,39 @@ pub const BTN_RETURN: [f32; 4] = [844.0, 570.0, 946.0, 612.0];
 pub const BTN_BACK_HD: [f32; 4] = [896.0, 650.0, 1024.0, 718.0];
 pub const BTN_NEXT_HD: [f32; 4] = [1024.0, 650.0, 1152.0, 718.0];
 pub const BTN_RETURN_HD: [f32; 4] = [1152.0, 650.0, 1280.0, 718.0];
+/// 子目录界面族（`memories/cg/`）：7x3 格贴在画面顶部的 `thumbBase.png`（1280x360）上，
+/// 页码圆点 `select.png` 在 y=400 居中排一行，底栏按钮取 `baseOver.png` 的局部。坐标取自原程序数据段。
+pub mod subdir {
+    pub const PER_PAGE: usize = 21;
+    pub const COLS: usize = 7;
+    pub const CELL_X: [f32; 7] = [36.0, 212.0, 384.0, 560.0, 732.0, 908.0, 1080.0];
+    pub const CELL_X1: [f32; 7] = [200.0, 376.0, 552.0, 724.0, 900.0, 1072.0, 1248.0];
+    pub const CELL_Y: [f32; 3] = [36.0, 140.0, 244.0];
+    pub const CELL_H: f32 = 96.0;
+    pub const THUMB_X: [f32; 7] = [43.0, 217.0, 392.0, 566.0, 740.0, 914.0, 1088.0];
+    pub const THUMB_Y: [f32; 3] = [41.0, 145.0, 248.0];
+    pub const DOT_Y: f32 = 400.0;
+    pub const DOT_SIZE: f32 = 48.0;
+    pub const BTN_PREV: [f32; 4] = [334.0, 579.0, 537.0, 671.0];
+    pub const BTN_EXIT: [f32; 4] = [571.0, 579.0, 707.0, 671.0];
+    pub const BTN_NEXT: [f32; 4] = [746.0, 579.0, 886.0, 671.0];
+    pub fn cell_rect(cell: usize) -> [f32; 4] {
+        let (c, r) = (cell % COLS, cell / COLS);
+        [CELL_X[c], CELL_Y[r], CELL_X1[c], CELL_Y[r] + CELL_H]
+    }
+    /// 缩略图画在格子里，四边按原程序的左上偏移对称内缩。
+    pub fn thumb_rect(cell: usize) -> [f32; 4] {
+        let cr = cell_rect(cell);
+        let (c, r) = (cell % COLS, cell / COLS);
+        let (dx, dy) = (THUMB_X[c] - cr[0], THUMB_Y[r] - cr[1]);
+        [THUMB_X[c], THUMB_Y[r], cr[2] - dx, cr[3] - dy]
+    }
+    pub fn dot_rect(page: usize, pages: usize, lw: f32) -> [f32; 4] {
+        let x0 = ((lw - pages as f32 * DOT_SIZE) / 2.0).floor();
+        let x = x0 + page as f32 * DOT_SIZE;
+        [x, DOT_Y, x + DOT_SIZE, DOT_Y + DOT_SIZE]
+    }
+}
 /// 缩略图按原比例缩放到 `THUMB_W x THUMB_H` 以内。
 pub fn fit_thumb(w: u32, h: u32) -> (f32, f32) {
     if w == 0 || h == 0 {
@@ -175,6 +208,8 @@ pub struct CgGallery {
     pub hd: bool,
     /// 宿主自绘的非 HD 版面，格子下移给标题让位；有底图时按原作美术坐标。
     pub host_layout: bool,
+    /// 子目录界面族 `memories/cg/` 版面。
+    pub subdir: bool,
     pub viewer: Option<CgViewer>,
     pub fade: u8,
     closing: bool,
@@ -196,6 +231,7 @@ impl CgGallery {
             unlock_all: false,
             hd: false,
             host_layout: false,
+            subdir: false,
             viewer: None,
             fade: 0,
             closing: false,
@@ -214,6 +250,7 @@ impl CgGallery {
             unlock_all,
             hd,
             host_layout: false,
+            subdir: false,
             viewer: None,
             fade: 0,
             closing: false,
@@ -223,7 +260,12 @@ impl CgGallery {
         g
     }
     pub fn per_page(&self) -> usize {
-        if self.hd { 15 } else { 25 }
+        if self.subdir { subdir::PER_PAGE } else if self.hd { 15 } else { 25 }
+    }
+    /// 子目录版面换成 21 格一页，并按新页数重排。
+    pub fn use_subdir(&mut self) {
+        self.subdir = true;
+        self.rebuild();
     }
     pub fn cell_xy(&self, cell: usize) -> (f32, f32) {
         if self.hd {

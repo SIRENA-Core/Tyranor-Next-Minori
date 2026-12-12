@@ -350,6 +350,117 @@ pub const CHECKS_SUBDIR: &[(u8, f32, f32)] = &[
     (15, 938.0, 618.0),
     (16, 938.0, 668.0),
 ];
+/// H 场景音效（volumeHSE/muteHSE）：设置页第 4 行的滑块、MUTE、TEST。
+pub const HSE_VOLUME: u8 = 40;
+pub const HSE_MUTE: u8 = 41;
+pub const HSE_TEST: u8 = 42;
+/// 最多支持的角色配音开关数量（0..10 沿用 26..=35，10..40 使用 50..=79，避开 36/37/40..42/100/101）。
+pub const MAX_VOICE_TOGGLES: usize = 40;
+
+pub fn voice_cmd(index: usize) -> Option<u8> {
+    if index < 10 {
+        Some(26 + index as u8)
+    } else if index < MAX_VOICE_TOGGLES {
+        Some(50 + (index - 10) as u8)
+    } else {
+        None
+    }
+}
+
+pub fn voice_cmd_index(cmd: u8) -> Option<usize> {
+    match cmd {
+        26..=35 => Some((cmd - 26) as usize),
+        50..=79 => Some(10 + (cmd - 50) as usize),
+        _ => None,
+    }
+}
+
+/// 扁平设置页（HD / Standard / Classic）从 `configBase.png` 推导出的角色语音勾选框位置与点击区。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FlatVoiceRows {
+    /// 每个角色配音开关对应的 `checkmark.png` 左上角坐标（按当前版式角色顺序排列）。
+    pub checks: Vec<(f32, f32)>,
+    /// 每个角色配音开关对应的点击命中矩形 `[x0, y0, x1, y1]`（覆盖方框及右侧文字）。
+    pub hits: Vec<[f32; 4]>,
+}
+impl FlatVoiceRows {
+    pub fn hit(&self, x: f32, y: f32) -> Option<u8> {
+        for (i, r) in self.hits.iter().enumerate() {
+            if x >= r[0] && x < r[2] && y >= r[1] && y < r[3] {
+                return voice_cmd(i);
+            }
+        }
+        None
+    }
+    pub fn table_cmd_replaced(&self, cmd: u8) -> bool {
+        !self.hits.is_empty() && voice_cmd_index(cmd).is_some()
+    }
+}
+/// 子目录设置页里与上面坐标表版式不同的部分，从底图推导（见 `Engine::subdir_config_rows`）。
+/// 例如 genesis 的音量有四行且每行带 MUTE、角色语音有八项，前奏诗是三行无 MUTE、七项。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SubdirRows {
+    /// 右栏音量滑轨，从上到下：BGM、语音、音效、H 场景音效（作品有这项设置时）。
+    pub volume: Vec<[f32; 4]>,
+    /// 每行音量左侧的 MUTE 按钮（底图上画着）；没有时为 None。
+    pub mutes: Vec<Option<[f32; 4]>>,
+    /// 全部角色语音选项的圆点中心，按列排（左列从上到下，再右列）。
+    pub voices: Vec<(f32, f32)>,
+    /// 作品有 H 场景音效设置时，第 4 行接 volumeHSE/muteHSE。
+    pub hse: bool,
+}
+impl SubdirRows {
+    /// 推导出的控件命中；返回 None 时再查坐标表（`table_cmd_replaced` 为 true 的命令跳过）。
+    pub fn hit(&self, x: f32, y: f32) -> Option<u8> {
+        let inside = |r: [f32; 4]| x >= r[0] && x < r[2] && y >= r[1] && y < r[3];
+        let rows = self.rows();
+        for (i, t) in self.volume.iter().enumerate().take(rows) {
+            if inside([t[0] - 6.0, t[1] - 3.0, t[2] + 6.0, t[3] + 3.0]) {
+                return Some(if i == 3 { HSE_VOLUME } else { 17 + i as u8 });
+            }
+        }
+        for (i, m) in self.mutes.iter().enumerate().take(rows) {
+            let Some(m) = m else { continue };
+            if inside(*m) {
+                return Some(if i == 3 { HSE_MUTE } else { 20 + i as u8 });
+            }
+            // TEST 在 MUTE 左边。
+            if inside([m[0] - 48.0, m[1], m[0], m[3]]) {
+                return Some(if i == 3 { HSE_TEST } else { 23 + i as u8 });
+            }
+        }
+        for (i, &(cx, cy)) in self.voices.iter().enumerate().take(MAX_VOICE_TOGGLES) {
+            if inside([cx - 16.0, cy - 15.0, cx + 140.0, cy + 15.0]) {
+                return voice_cmd(i);
+            }
+        }
+        None
+    }
+    /// 有设置对应的音量行数：BGM、语音、音效，加上可选的 H 场景音效。
+    pub fn rows(&self) -> usize {
+        if self.hse { 4 } else { 3 }
+    }
+    /// 坐标表里被推导结果取代的命令（音量、MUTE、TEST、角色语音）。
+    pub fn table_cmd_replaced(&self, cmd: u8) -> bool {
+        (!self.volume.is_empty() && (17..=25).contains(&cmd))
+            || (!self.voices.is_empty() && voice_cmd_index(cmd).is_some())
+    }
+    /// 音量滑轨上旋钮的左端（旋钮宽 `knob_w`，值 0..100）。
+    pub fn knob_x(&self, row: usize, value: i64, knob_w: f32) -> Option<f32> {
+        let t = self.volume.get(row)?;
+        Some(t[0] + (t[2] - t[0] - knob_w) * value.clamp(0, 100) as f32 / 100.0)
+    }
+    pub fn slider_value(&self, cmd: u8, x: f32, knob_w: f32) -> Option<i64> {
+        let row = match cmd {
+            17..=19 => (cmd - 17) as usize,
+            HSE_VOLUME if self.hse => 3,
+            _ => return None,
+        };
+        let t = self.volume.get(row)?;
+        let span = (t[2] - t[0] - knob_w).max(1.0);
+        Some((((x - t[0] - knob_w / 2.0) / span).clamp(0.0, 1.0) * 100.0).round() as i64)
+    }
+}
 pub fn hit(x: f32, y: f32) -> Option<u8> {
     hit_for(false, x, y)
 }
@@ -452,6 +563,91 @@ impl ConfigState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_commands_cover_more_than_ten_roles_without_colliding_with_other_widgets() {
+        // 其他控件的命令（演出脚本 36/37、H 场景音量 40..=42、OK/CANCEL 100/101）不得被角色语音占用。
+        const RESERVED: [u8; 7] = [36, 37, 40, 41, 42, 100, 101];
+        for i in 0..10 {
+            let cmd = voice_cmd(i).unwrap();
+            assert_eq!(cmd, 26 + i as u8, "0..10 沿用 26..=35");
+            assert!(!RESERVED.contains(&cmd), "cmd {cmd} 与其它控件冲突");
+            assert_eq!(voice_cmd_index(cmd), Some(i));
+        }
+        for i in 10..MAX_VOICE_TOGGLES {
+            let cmd = voice_cmd(i).unwrap();
+            assert!((50..=79).contains(&cmd), "第 {i} 项映射到 {cmd}");
+            assert!(!RESERVED.contains(&cmd), "cmd {cmd} 与其它控件冲突");
+            assert_eq!(voice_cmd_index(cmd), Some(i));
+        }
+        assert_eq!(voice_cmd(10), Some(50));
+        assert_eq!(voice_cmd(MAX_VOICE_TOGGLES - 1), Some(79));
+        assert_eq!(voice_cmd(MAX_VOICE_TOGGLES), None);
+        assert_eq!(voice_cmd(MAX_VOICE_TOGGLES + 40), None);
+        for cmd in [0u8, 1, 25, 36, 37, 40, 41, 42, 49, 80, 99, 100, 101, 255] {
+            assert_eq!(voice_cmd_index(cmd), None, "cmd {cmd} 不是角色语音");
+        }
+    }
+
+    #[test]
+    fn flat_voice_rows_hit_each_of_twelve_rows_and_only_replace_voice_commands() {
+        // 两列各 6 行：左列 x=570..590，右列 x=680..700，行距 36。
+        let pos = |i: usize| -> (f32, f32) {
+            if i < 6 {
+                (570.0, 430.0 + 36.0 * i as f32)
+            } else {
+                (680.0, 430.0 + 36.0 * (i - 6) as f32)
+            }
+        };
+        let mut rows = FlatVoiceRows::default();
+        for i in 0..12 {
+            let (bx, by) = pos(i);
+            rows.hits.push([bx - 4.0, by - 6.0, bx + 20.0, by + 21.0]);
+            rows.checks.push((bx - 1.0, by - 12.0));
+        }
+        assert_eq!(rows.hits.len(), 12);
+        for i in [0usize, 5, 6, 10, 11] {
+            let (bx, by) = pos(i);
+            let want = voice_cmd(i);
+            assert_eq!(rows.hit(bx + 7.0, by + 7.0), want, "第 {i} 项框内");
+            assert_eq!(rows.hit(bx, by), want, "第 {i} 项左上角");
+            assert_eq!(rows.hit(bx + 19.0, by + 20.0), want, "第 {i} 项右侧文字区");
+        }
+        assert_eq!(rows.hit(10.0, 10.0), None);
+        assert_eq!(rows.hit(600.0, 600.0), None);
+        // 推导出的热区只接管角色语音命令，音量/MUTE/TEST/OK/CANCEL 仍用坐标表。
+        for i in 0..MAX_VOICE_TOGGLES {
+            assert!(rows.table_cmd_replaced(voice_cmd(i).unwrap()), "第 {i} 项");
+        }
+        for cmd in [1u8, 2, 3, 4, 5, 6, 7, 17, 18, 19, 20, 21, 22, 23, 24, 25, 36, 37, 40, 41, 42, 100, 101] {
+            assert!(!rows.table_cmd_replaced(cmd), "cmd {cmd} 不应被推导结果接管");
+        }
+        // 没推导出任何行时坐标表原样生效。
+        let empty = FlatVoiceRows::default();
+        assert!(!empty.table_cmd_replaced(26) && empty.hit(570.0, 430.0).is_none());
+    }
+
+    #[test]
+    fn subdir_rows_map_the_fourth_volume_row_to_hse_only_when_present() {
+        let track = |y: f32| [996.0, y, 1196.0, y + 12.0];
+        let mute = |y: f32| Some([950.0, y - 10.0, 990.0, y + 22.0]);
+        let mut rows = SubdirRows {
+            volume: vec![track(78.0), track(115.0), track(153.0), track(188.0)],
+            mutes: vec![mute(78.0), mute(115.0), mute(153.0), mute(188.0)],
+            voices: Vec::new(),
+            hse: true,
+        };
+        assert_eq!(rows.hit(1100.0, 194.0), Some(HSE_VOLUME));
+        assert_eq!(rows.hit(970.0, 194.0), Some(HSE_MUTE));
+        assert_eq!(rows.hit(920.0, 194.0), Some(HSE_TEST));
+        assert_eq!(rows.hit(1100.0, 120.0), Some(18));
+        assert_eq!(rows.slider_value(HSE_VOLUME, 996.0, 20.0), Some(0));
+        assert_eq!(rows.slider_value(HSE_VOLUME, 1196.0, 20.0), Some(100));
+        rows.hse = false;
+        assert_eq!(rows.hit(1100.0, 194.0), None);
+        assert_eq!(rows.hit(970.0, 194.0), None);
+        assert_eq!(rows.slider_value(HSE_VOLUME, 1100.0, 20.0), None);
+    }
 
     #[test]
     fn classic_config_widgets_fit_800x600_and_cancel_is_reachable() {

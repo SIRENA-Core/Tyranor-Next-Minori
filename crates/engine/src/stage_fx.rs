@@ -493,14 +493,22 @@ impl Snow2Effect {
     }
 }
 
-/// 0x460ff0..0x461196：近景每 10ms 移动 speed 像素，远景速度为 1/5。
-/// 前景在图片超出画布的范围内按正弦曲线摆动。
+/// 0x460ff0..0x461196（WScroll2）与 genesis 0x435d60..0x436660（WScrollST）：
+/// 近景每 10ms 移动 speed 像素，远景速度为近景的 1/ratio（默认 5，可由 wscroll2Ratio 覆盖）。
+/// WScroll2 摆动前景；WScrollST 可附带混合叠层（_sc/_ov/_ml/_ad）及匹配角色前缀的立绘上下摆动。
 #[derive(Debug, Clone, PartialEq)]
 pub struct WalkScroll {
     pub near: i64,
     pub far: i64,
     speed: i64,
     period: i64,
+    ratio: i64,
+    st_mode: bool,
+    pub bg_far: Option<String>,
+    pub bg_near: Option<String>,
+    pub overlay: Option<String>,
+    pub char_prefix: Option<String>,
+    pub sway_table: Vec<i32>,
     elapsed: i64,
     clock: MsClock,
 }
@@ -511,17 +519,66 @@ impl WalkScroll {
             far: 0,
             speed: speed.clamp(-32768, 32767),
             period: period.saturating_abs().max(1),
+            ratio: 5,
+            st_mode: false,
+            bg_far: None,
+            bg_near: None,
+            overlay: None,
+            char_prefix: None,
+            sway_table: Vec::new(),
             elapsed: 0,
             clock: MsClock::default(),
         }
     }
+    /// `.effect WScrollST <prefix>[,<char_prefix>[,<table_file>]] <period> <speed>`
+    /// （genesis 0x436c10：speed 取负后每 10ms 移动 speed 像素，far = near / ratio）。
+    pub fn new_st(
+        prefix: &str,
+        char_prefix: Option<String>,
+        overlay: Option<String>,
+        sway_table: Vec<i32>,
+        period: i64,
+        speed: i64,
+        ratio: i64,
+    ) -> Self {
+        let trimmed = prefix.trim();
+        let (bg_far, bg_near) = if trimmed.is_empty() || trimmed == "*" {
+            (None, None)
+        } else {
+            (Some(format!("{trimmed}_f.png")), Some(format!("{trimmed}_n.png")))
+        };
+        Self {
+            near: 0,
+            far: 0,
+            speed: (-speed).clamp(-32768, 32767),
+            period: period.saturating_abs().max(1),
+            ratio: ratio.max(1),
+            st_mode: true,
+            bg_far,
+            bg_near,
+            overlay,
+            char_prefix: char_prefix.filter(|s| !s.is_empty() && s != "*"),
+            sway_table,
+            elapsed: 0,
+            clock: MsClock::default(),
+        }
+    }
+    pub fn parse_sway_table(bytes: &[u8]) -> Vec<i32> {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .filter_map(|line| line.trim().parse::<i32>().ok())
+            .collect()
+    }
     pub fn tick(&mut self) {
         self.elapsed += self.clock.advance();
         let x = self.elapsed * self.speed / 10;
-        if (x - self.near).abs() >= 2 {
+        if self.st_mode {
             self.near = x;
-            if (x - self.far * 5).abs() > 5 {
-                self.far = x / 5;
+            self.far = x / self.ratio.max(1);
+        } else if (x - self.near).abs() >= 2 {
+            self.near = x;
+            if (x - self.far * self.ratio).abs() > self.ratio {
+                self.far = x / self.ratio;
             }
         }
     }
@@ -529,6 +586,37 @@ impl WalkScroll {
         (std::f64::consts::TAU * (self.near % self.period) as f64 / self.period as f64)
             .sin()
             .abs() as f32
+    }
+    /// WScrollST 角色立绘垂直偏移（像素，向下为正）。
+    /// 有偏移表（如 wscroll.txt）时按周期线性插值；否则回退到正弦摆动。
+    pub fn char_sway_y(&self) -> f32 {
+        if !self.st_mode {
+            return 0.0;
+        }
+        let period = self.period.max(1) as f64;
+        let phase = (self.elapsed as f64 % period) / period;
+        if !self.sway_table.is_empty() {
+            let n = self.sway_table.len();
+            let pos = phase * n as f64;
+            let i0 = (pos.floor() as usize) % n;
+            let i1 = (i0 + 1) % n;
+            let frac = (pos - pos.floor()) as f32;
+            let a = self.sway_table[i0] as f32;
+            let b = self.sway_table[i1] as f32;
+            return a + (b - a) * frac;
+        }
+        let amp = 12.0f64;
+        ((std::f64::consts::TAU * phase).sin() * amp + amp) as f32
+    }
+    pub fn matches_char(&self, resource: &str) -> bool {
+        let Some(prefix) = self.char_prefix.as_deref() else {
+            return false;
+        };
+        let base = crate::image_fx::base_name(resource);
+        let tail = base.rsplit(['\\', '/']).next().unwrap_or(base);
+        tail.len() >= prefix.len()
+            && tail.is_char_boundary(prefix.len())
+            && tail[..prefix.len()].eq_ignore_ascii_case(prefix)
     }
 }
 
@@ -623,6 +711,33 @@ mod tests {
         assert!((w.sway() - 0.8660254).abs() < 0.001);
         w.tick();
         assert_eq!((w.near, w.far), (-22, -4));
+    }
+
+    #[test]
+    fn wscroll_st_negates_speed_applies_ratio_and_sways_matching_char() {
+        let table = WalkScroll::parse_sway_table(b"0\r\n10\r\n20\r\n10\r\n");
+        assert_eq!(table, vec![0, 10, 20, 10]);
+        let mut w = WalkScroll::new_st(
+            "scroll\\bg01",
+            Some("stw_sara".into()),
+            Some("scroll\\bg01_sc.png".into()),
+            table,
+            400,
+            -8,
+            4,
+        );
+        assert_eq!(w.bg_far.as_deref(), Some("scroll\\bg01_f.png"));
+        assert_eq!(w.bg_near.as_deref(), Some("scroll\\bg01_n.png"));
+        assert!(w.matches_char("stw_sara04b01a03_01.png"));
+        assert!(w.matches_char("sub\\STW_SARA_02.png"));
+        assert!(!w.matches_char("stw_other_01.png"));
+        for _ in 0..20 {
+            w.tick();
+        }
+        // 20 ticks @ 100Hz = 200ms；speed = -(-8) = +8 -> near = 160, far = 160/4 = 40
+        assert_eq!((w.near, w.far), (160, 40));
+        // 200ms / 400ms = 0.5 -> table index 2 = 20.0
+        assert!((w.char_sway_y() - 20.0).abs() < 0.01);
     }
     #[test]
     fn rotation_wait_and_end_use_the_active_clock() {

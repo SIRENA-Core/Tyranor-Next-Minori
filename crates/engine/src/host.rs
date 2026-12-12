@@ -26,6 +26,7 @@ pub struct EngineHost {
     pub read_history: Rc<RefCell<ReadHistory>>,
     pub storage: Rc<dyn StorageBackend>,
     pub strict_mode: bool,
+    pub voice_keys: Rc<Vec<String>>,
 }
 impl EngineHost {
     pub fn new<R: ResourceStore + 'static>(
@@ -64,7 +65,12 @@ impl EngineHost {
             read_history,
             storage,
             strict_mode: strict_mode_from_env(),
+            voice_keys: Rc::new(Vec::new()),
         }
+    }
+    pub fn with_voice_keys(mut self, voice_keys: Rc<Vec<String>>) -> Self {
+        self.voice_keys = voice_keys;
+        self
     }
     fn persist_read_history(&self) {
         if let Err(error) = self
@@ -115,9 +121,13 @@ impl EngineHost {
         self.audio.borrow_mut().stop_voice();
         let tail = name.rsplit('\\').next().unwrap_or(name);
         let s = self.settings.borrow();
-        let b = tail.as_bytes();
-        let key_len = if b.len() >= 4 && b[3] == b'-' { 3 } else { 2 };
-        if b.len() >= key_len && !s.voice_flag(&tail[..key_len].to_ascii_lowercase()) {
+        let (allowed, matched_key) = s.voice_allowed(tail, &self.voice_keys);
+        if !allowed {
+            log::info!(
+                "角色配音已静音（key={}，voice={}），跳过播放",
+                matched_key.as_deref().unwrap_or(""),
+                tail
+            );
             return;
         }
         let (resolved, vol, pan) = parse_vol_pan(tail, s.volume_voice);
@@ -168,6 +178,8 @@ impl Host for EngineHost {
                 }
                     .clamp(0, 100) as u32 / crate::scene::MESSAGE_SPEED_DIV,
                 voice,
+                pauses: crate::render::text::pause_points(&body),
+                pause_cursor: 0,
                 body,
             });
         }
@@ -238,6 +250,7 @@ impl Host for EngineHost {
             CharCmd::Movie { target, file } => {
                 scene.char_movie(target, file);
             }
+            CharCmd::Seq { id, play, count, fps, .. } => scene.char_seq(*id, *play, *count, *fps),
             CharCmd::Other { subcmd, .. } => {
                 log::warn!("跳过未实现的 .char 子命令: {subcmd}");
             }
@@ -308,6 +321,44 @@ impl Host for EngineHost {
                     scene.walk = Some(crate::stage_fx::WalkScroll::new(arg_i(period), arg_i(speed)));
                 }
             }
+            "WScrollST" => {
+                let spec = e.name2.as_ref().map(ToString::to_string).unwrap_or_default();
+                let mut parts = spec.split(',');
+                let prefix = parts.next().unwrap_or("").trim();
+                let char_prefix = parts.next().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                let table_name = parts.next().map(str::trim).filter(|s| !s.is_empty() && *s != "*");
+                let overlay = (!prefix.is_empty() && prefix != "*").then(|| {
+                    ["_sc.png", "_ov.png", "_ml.png", "_ad.png"]
+                        .into_iter()
+                        .map(|suf| format!("{prefix}{suf}"))
+                        .find(|cand| self.image_loadable(cand))
+                }).flatten();
+                let sway_table = table_name
+                    .and_then(|name| {
+                        use crate::resource::{ResourceGroup, ResourceState};
+                        for group in [ResourceGroup::St, ResourceGroup::Sys, ResourceGroup::Bg] {
+                            if let ResourceState::Ready(bytes) = self.resources.request_bytes(group, name) {
+                                return Some(crate::stage_fx::WalkScroll::parse_sway_table(&bytes));
+                            }
+                        }
+                        None
+                    })
+                    .unwrap_or_default();
+                let period = e.ints.first().map(arg_i).unwrap_or(150);
+                let speed = e.ints.get(1).map(arg_i).unwrap_or(0);
+                let mut scene = self.scene.borrow_mut();
+                scene.end_effect();
+                let ratio = scene.wscroll2_ratio;
+                scene.walk = Some(crate::stage_fx::WalkScroll::new_st(
+                    prefix,
+                    char_prefix,
+                    overlay,
+                    sway_table,
+                    period,
+                    speed,
+                    ratio,
+                ));
+            }
             "fadeout" => self.scene.borrow_mut().fadeout_effect(),
             "end" | "*" => self.scene.borrow_mut().end_effect(),
             other => {
@@ -354,8 +405,9 @@ impl Host for EngineHost {
             return;
         }
         let s = self.settings.borrow();
-        let (name, vol, pan) = parse_vol_pan(&p.file.to_string(), s.volume_se);
-        let mute = s.mute_se;
+        let file = p.file.to_string();
+        let (base, mute) = s.se_mix(&file);
+        let (name, vol, pan) = parse_vol_pan(&file, base);
         drop(s);
         self.audio
             .borrow_mut()
@@ -459,6 +511,10 @@ impl Host for EngineHost {
             let mut scene = self.scene.borrow_mut();
             scene.finder.set_seconds(seconds);
             scene.finder_written = scene.finder.seconds();
+        } else if name == "wscroll2Ratio" {
+            if let Ok(ratio) = value.trim().parse::<i64>() {
+                self.scene.borrow_mut().wscroll2_ratio = if ratio >= 1 { ratio } else { 5 };
+            }
         }
     }
     fn unknown(&mut self, raw: &Raw) {
@@ -493,6 +549,142 @@ mod unsupported_script_tests {
             Rc::new(RefCell::new(crate::audio::NullAudio::default())),
             Rc::new(RefCell::new(CgSeen::default())),
             Rc::new(RefCell::new(Settings::default())))
+    }
+
+    /// 只记录 `play_voice` 收到的文件名，其余后端调用全部忽略。
+    struct RecordingAudio {
+        played: Rc<RefCell<Vec<String>>>,
+    }
+    impl AudioBackend for RecordingAudio {
+        fn play_bgm(
+            &mut self,
+            _name: &str,
+            _volume: i64,
+            _pan: i32,
+            _looping: bool,
+            _fade_in: FadeTicks,
+            _fade_out: FadeTicks,
+            _muted: bool,
+        ) {
+        }
+        fn stop_bgm(&mut self, _fade: FadeTicks) {}
+        fn play_se(
+            &mut self,
+            _name: &str,
+            _volume: i64,
+            _pan: i32,
+            _channel: usize,
+            _looping: bool,
+            _fade_in: FadeTicks,
+            _fade_out: FadeTicks,
+            _muted: bool,
+        ) {
+        }
+        fn stop_se(&mut self, _channel: usize, _fade: FadeTicks) {}
+        fn play_voice(&mut self, name: &str, _volume: i64, _pan: i32) {
+            self.played.borrow_mut().push(name.to_string());
+        }
+        fn stop_voice(&mut self) {}
+        fn play_aux(&mut self, _name: &str, _volume: i64, _channel: crate::audio::AuxChannel) {}
+        fn stop_all(&mut self) {}
+        fn start_movie_audio(&mut self, stream: crate::audio::MovieAudioStream, _volume: i64) -> bool {
+            stream.discard();
+            false
+        }
+        fn stop_movie_audio(&mut self) {}
+        fn bgm_elapsed_secs(&self) -> Option<f32> {
+            None
+        }
+        fn bgm_playing(&self) -> bool {
+            false
+        }
+        fn voice_playing(&self) -> bool {
+            false
+        }
+        fn voice_level(&self) -> f32 {
+            0.0
+        }
+        fn spectrum(&self, out: &mut [f32]) {
+            out.fill(0.0);
+        }
+    }
+
+    /// 12 项角色配音键：首项 `sak`、中项 `ryk`、末项 `etc`。
+    const VOICE_KEYS_12: [&str; 12] = [
+        "sak", "hot", "rit", "mio", "sio", "ryk", "rei", "yui", "aka", "nna", "rin", "etc",
+    ];
+
+    fn voice_gated_host(played: Rc<RefCell<Vec<String>>>) -> EngineHost {
+        let keys: Vec<String> = VOICE_KEYS_12.iter().map(|k| k.to_string()).collect();
+        let settings = Rc::new(RefCell::new(Settings::default()));
+        {
+            let mut s = settings.borrow_mut();
+            s.ensure_voice_keys(&keys);
+            for k in ["sak", "ryk", "etc"] {
+                s.set_voice_flag(k, false);
+            }
+        }
+        let audio = Rc::new(RefCell::new(RecordingAudio { played: played.clone() }));
+        EngineHost::new(
+            Rc::new(EmptyResources),
+            Rc::new(RefCell::new(Scene::default())),
+            audio,
+            Rc::new(RefCell::new(CgSeen::default())),
+            settings,
+        )
+        .with_voice_keys(Rc::new(keys))
+    }
+
+    #[test]
+    fn character_voice_switches_block_play_voice_by_prefix() {
+        let played = Rc::new(RefCell::new(Vec::<String>::new()));
+        let mut h = voice_gated_host(played.clone());
+        // 关闭的命名角色（首项 sak、中项 ryk、末项 etc）一律不发声。
+        for name in ["sak-A01", "ryk-B01", "etc-C01"] {
+            h.play_voice(name, &[]);
+        }
+        assert!(played.borrow().is_empty(), "{:?}", played.borrow());
+        // 开启中的命名角色正常播放。
+        for name in ["hot-A01", "rit-E01"] {
+            h.play_voice(name, &[]);
+        }
+        assert_eq!(
+            *played.borrow(),
+            ["hot-A01".to_string(), "rit-E01".to_string()],
+            "只有开启中的角色走到 play_voice"
+        );
+
+        // 不在命名列表里的前缀归入 etc：etc 关闭时也静音，开启时放行。
+        played.borrow_mut().clear();
+        for name in ["kur-D01", "mri-D02", "mot-D03"] {
+            h.play_voice(name, &[]);
+        }
+        assert!(played.borrow().is_empty(), "{:?}", played.borrow());
+        h.settings.borrow_mut().set_voice_flag("etc", true);
+        for name in ["kur-D01", "mri-D02", "mot-D03"] {
+            h.play_voice(name, &[]);
+        }
+        assert_eq!(*played.borrow(), ["kur-D01", "mri-D02", "mot-D03"].map(String::from).to_vec());
+        // 关闭的命名角色不受 etc 影响。
+        played.borrow_mut().clear();
+        h.play_voice("sak-A02", &[]);
+        assert!(played.borrow().is_empty());
+    }
+
+    #[test]
+    fn scripts_play_only_the_voices_their_character_switch_allows() {
+        let played = Rc::new(RefCell::new(Vec::<String>::new()));
+        let mut vm = eden_vm::Vm::new(
+            voice_gated_host(played.clone()),
+            "synthetic.sc",
+            eden_formats::ScriptIr::parse(".playVoice sak-A01\n.playVoice hot-A02\n.playVoice kur-A03\n.playVoice rit-A04\n.end"),
+        );
+        let mut steps = 0;
+        while vm.step() != eden_vm::Step::Ended {
+            steps += 1;
+            assert!(steps < 32, "脚本未在预期步数内结束");
+        }
+        assert_eq!(*played.borrow(), ["hot-A02".to_string(), "rit-A04".to_string()]);
     }
     #[test]
     fn an_unknown_game_instruction_degrades_gracefully_by_default_and_halts_in_strict_mode() {

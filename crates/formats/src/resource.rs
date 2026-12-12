@@ -14,7 +14,8 @@ impl ResourceKind {
     }
     pub fn from_name(name: &str) -> Option<Self> {
         let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".sc") {
+        // `#include` 引用的 `.inc`（如 genesis 的 recall.inc）与脚本同样按脚本密钥加密。
+        if lower.ends_with(".sc") || lower.ends_with(".inc") {
             Some(ResourceKind::Script)
         } else if lower.ends_with(".png") {
             Some(ResourceKind::Image)
@@ -74,5 +75,10 @@ mod tests {
         expected.extend_from_slice(b"52.png 00000100 p37j344s");
         assert_eq!(kb, expected);
     }
-}
 
+    #[test]
+    fn include_files_decode_with_the_script_key() {
+        assert_eq!(ResourceKind::from_name("recall.inc"), Some(ResourceKind::Script));
+        assert_eq!(ResourceKind::from_name("MEMA.SC"), Some(ResourceKind::Script));
+    }
+}

@@ -315,6 +315,9 @@ fn classify_node(kind: &NodeKind) -> Option<(String, SupportStatus, String, Opti
             CharCmd::MoveOfs { .. } => {
                 Some(("char".into(), SupportStatus::Implemented, "moveofs".into(), None))
             }
+            CharCmd::Seq { .. } => {
+                Some(("char".into(), SupportStatus::Implemented, "seq(5)".into(), None))
+            }
             CharCmd::Movie { .. } => Some((
                 "char".into(),
                 SupportStatus::Implemented,
@@ -458,7 +461,7 @@ fn classify_node(kind: &NodeKind) -> Option<(String, SupportStatus, String, Opti
             let name = e.name.to_string();
             let known = matches!(
                 name.as_str(),
-                "CrossFade" | "CrossFade2" | "Firefly" | "WScroll2" | "Snow" | "SnowH" | "Snow2"
+                "CrossFade" | "CrossFade2" | "Firefly" | "WScroll2" | "WScrollST" | "Snow" | "SnowH" | "Snow2"
                     | "Snow2H" | "Snow2HR" | "Cutin" | "fadeout" | "end" | "*"
             );
             let status = if known {

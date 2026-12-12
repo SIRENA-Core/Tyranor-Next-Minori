@@ -18,6 +18,51 @@ pub struct SceneStand {
     pub visible: bool,
     #[serde(default)]
     pub movie: Option<String>,
+    #[serde(default)]
+    pub seq: Option<FrameSeq>,
+}
+/// `.char seq` 的连号逐帧动画状态。`resource` 第一帧取自 `.char load` 给的文件名
+/// （`xxx_0001.png`），之后按 `{prefix}{帧号:04}{ext}` 换图，帧号从 1 起循环。
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct FrameSeq {
+    pub prefix: String,
+    pub ext: String,
+    pub count: i64,
+    pub fps: i64,
+    pub playing: bool,
+    pub frame: i64,
+    pub elapsed_ms: f64,
+}
+impl FrameSeq {
+    /// 文件名主干末尾的 4 位数字是帧号；没有就不成立。
+    pub fn from_resource(resource: &str, count: i64, fps: i64) -> Option<Self> {
+        let dot = resource.rfind('.')?;
+        let (stem, ext) = resource.split_at(dot);
+        let digits = stem.len().checked_sub(4)?;
+        if !stem.is_char_boundary(digits) || !stem[digits..].bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let frame = stem[digits..].parse::<i64>().ok()?.saturating_sub(1).clamp(0, count.max(1) - 1);
+        Some(Self { prefix: stem[..digits].to_string(), ext: ext.to_string(), count: count.max(1), fps: fps.max(1), playing: true, frame, elapsed_ms: 0.0 })
+    }
+    pub fn resource(&self) -> String {
+        format!("{}{:04}{}", self.prefix, self.frame + 1, self.ext)
+    }
+    /// 前进一个 60 Hz 场景帧；换帧时返回新文件名。
+    pub fn tick(&mut self) -> Option<String> {
+        if !self.playing {
+            return None;
+        }
+        self.elapsed_ms += 1000.0 / 60.0;
+        let period = 1000.0 / self.fps.max(1) as f64;
+        let steps = (self.elapsed_ms / period).floor();
+        if steps < 1.0 {
+            return None;
+        }
+        self.elapsed_ms -= steps * period;
+        self.frame = (self.frame + steps as i64).rem_euclid(self.count.max(1));
+        Some(self.resource())
+    }
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingChar {
@@ -28,6 +73,7 @@ pub struct PendingChar {
     pub alpha: u8,
     pub visible: bool,
     pub movie: Option<String>,
+    pub seq: Option<FrameSeq>,
 }
 impl Default for PendingChar {
     fn default() -> Self {
@@ -39,6 +85,7 @@ impl Default for PendingChar {
             alpha: 255,
             visible: true,
             movie: None,
+            seq: None,
         }
     }
 }
@@ -167,6 +214,10 @@ pub struct MessageState {
     pub visible_total: usize,
     pub is_read: bool,
     pub char_interval: u32,
+    /// `\p` 断点（可见字数），原程序在这里停下等点击再接着显示后面的字。
+    pub pauses: Vec<usize>,
+    /// 已经点过的断点个数。
+    pub pause_cursor: usize,
 }
 impl MessageState {
     pub fn append_text(
@@ -176,6 +227,8 @@ impl MessageState {
         speaker: Option<String>,
         voice: Option<String>,
     ) {
+        let base = self.visible_total;
+        self.pauses.extend(crate::render::text::pause_points(body).into_iter().map(|p| base + p));
         self.body.push_str(body);
         self.visible_total = self.visible_total.saturating_add(visible);
         if speaker.is_some() {
@@ -186,8 +239,16 @@ impl MessageState {
     pub fn done(&self) -> bool {
         self.revealed >= self.visible_total
     }
+    /// 当前这一段能显示到的字数。
+    fn segment_limit(&self) -> usize {
+        self.pauses.get(self.pause_cursor).copied().unwrap_or(self.visible_total).min(self.visible_total)
+    }
+    /// 停在 `\p` 断点上等点击。
+    pub fn paused(&self) -> bool {
+        !self.done() && self.revealed >= self.segment_limit()
+    }
     fn type_tick(&mut self) {
-        if self.done() {
+        if self.done() || self.paused() {
             return;
         }
         if self.char_timer > 0 {
@@ -197,8 +258,14 @@ impl MessageState {
         self.revealed += 1;
         self.char_timer = self.char_interval;
     }
+    /// 点击：正在打字就补完当前段；停在 `\p` 断点上就接着显示下一段。
     pub fn reveal_all(&mut self) {
-        self.revealed = self.visible_total;
+        if self.paused() {
+            self.pause_cursor += 1;
+            self.char_timer = 0;
+            return;
+        }
+        self.revealed = self.segment_limit();
         self.char_timer = 0;
     }
 }
@@ -734,6 +801,8 @@ pub struct Scene {
     pub pending_sounds: Vec<String>,
     /// 最近一次写回局部变量 `finderCounter` 的秒数。
     pub finder_written: i64,
+    /// `.set wscroll2Ratio = N` 给 `WScrollST` 指定的近/远景速比（默认 5）。
+    pub wscroll2_ratio: i64,
     /// 本帧处于快进（Ctrl 或跳过模式），由引擎每帧更新。
     pub skipping: bool,
 }
@@ -783,11 +852,14 @@ impl Default for Scene {
             snow2: None,
             pending_sounds: Vec::new(),
             finder_written: 0,
+            wscroll2_ratio: 5,
             skipping: false,
         }
     }
 }
 impl Scene {
+    pub(crate) const ACTIVE_CHARS_SAVE_KEY: &'static str = "host_ActiveChars";
+
     pub fn set_transition(&mut self, kind: i64, mask: Option<String>, frames: u32) {
         self.tr = TrSpec { kind, mask, frames };
     }
@@ -901,6 +973,7 @@ impl Scene {
                 alpha: 255,
                 visible: true,
                 movie: None,
+                seq: None,
             })
             .collect();
         let mut fg_layers = Vec::new();
@@ -954,6 +1027,7 @@ impl Scene {
                     alpha: pc.alpha,
                     visible: pc.visible,
                     movie: pc.movie,
+                    seq: pc.seq,
                 };
                 new_active.insert(id, stand.clone());
                 stands.push(stand);
@@ -1023,6 +1097,7 @@ impl Scene {
                     alpha: 255,
                     visible: true,
                     movie: None,
+                    seq: None,
                 });
             }
             Load { name, file, position } => {
@@ -1089,6 +1164,7 @@ impl Scene {
         let entry = self.pending_chars.entry(key).or_default();
         entry.resource = (file != "*").then(|| file.to_string());
         entry.movie = None;
+        entry.seq = None;
         if let Some([x, y]) = position {
             entry.x = x;
             entry.y_off = y.saturating_neg();
@@ -1113,6 +1189,7 @@ impl Scene {
                     alpha: active.alpha,
                     visible: active.visible,
                     movie: active.movie,
+                    seq: active.seq,
                 },
             );
         }
@@ -1137,8 +1214,51 @@ impl Scene {
                     alpha: pc.alpha,
                     visible: pc.visible,
                     movie: pc.movie,
+                    seq: pc.seq,
                 };
                 self.active_chars.insert(key, stand);
+            }
+        }
+    }
+    pub fn char_seq(&mut self, id: i64, play: bool, count: i64, fps: i64) {
+        let key = id.abs();
+        if !play {
+            if let Some(seq) = self.pending_chars.get_mut(&key).and_then(|p| p.seq.as_mut()) {
+                seq.playing = false;
+            }
+            if let Some(seq) = self.active_chars.get_mut(&key).and_then(|a| a.seq.as_mut()) {
+                seq.playing = false;
+            }
+            return;
+        }
+        let entry = self.pending_chars.entry(key).or_default();
+        // 同参数重复下达时原程序不重启（0x411d0c 比较帧数、速度后跳过）。
+        if let Some(seq) = &mut entry.seq {
+            if seq.count == count && seq.fps == fps {
+                seq.playing = true;
+                return;
+            }
+        }
+        let Some(resource) = entry.resource.clone() else {
+            log::warn!(".char seq {id}：立绘未载入图像");
+            return;
+        };
+        match FrameSeq::from_resource(&resource, count, fps) {
+            Some(seq) => entry.seq = Some(seq),
+            None => log::warn!(".char seq {id}：{resource} 不是连号帧文件名"),
+        }
+    }
+    /// 推进所有 `.char seq` 动画，换帧时同步改写已上屏立绘的文件名。
+    fn tick_frame_seqs(&mut self) {
+        for (_, active) in self.active_chars.iter_mut() {
+            let Some(seq) = active.seq.as_mut() else { continue };
+            let Some(next) = seq.tick() else { continue };
+            let old = std::mem::replace(&mut active.resource, next.clone());
+            for stand in self.stands.iter_mut() {
+                if stand.z == active.z && stand.resource == old {
+                    stand.resource = next.clone();
+                    stand.seq = active.seq.clone();
+                }
             }
         }
     }
@@ -1416,6 +1536,7 @@ impl Scene {
         if let Some(effect) = &mut self.cross_fade {
             effect.tick();
         }
+        self.tick_frame_seqs();
         if !self.layer_anims.is_empty() {
             let mut named_dirty = false;
             let mut i = 0;
@@ -1723,6 +1844,12 @@ impl Scene {
                 Err(error) => log::warn!("无法恢复存档命名图层：{error}"),
             }
         }
+        if let Some(value) = system.get(Self::ACTIVE_CHARS_SAVE_KEY) {
+            match ron::from_str(value) {
+                Ok(chars) => s.active_chars = chars,
+                Err(error) => log::warn!("无法恢复存档活动立绘图层：{error}"),
+            }
+        }
         s
     }
     pub fn transition_alpha(&self) -> f32 {
@@ -1851,6 +1978,28 @@ mod compat_scene_tests {
         assert_eq!(scene.finder.seconds(),1099);
     }
 
+    #[test]
+    fn rebuild_restores_active_chars_such_as_filmnoise_overlay() {
+        let mut orig = super::Scene::default();
+        orig.char_load(-100, "filmnoise_ani_ml.png");
+        orig.char_pos(-100, 640, 0);
+        orig.stage("[sepia]ev01_1080a01.png", 0, 0);
+        assert!(orig.visible_stands().iter().any(|s| s.resource == "filmnoise_ani_ml.png"));
+
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("stage_BGFilename".into(), "[sepia]ev01_1080a01.png".into());
+        vars.insert(
+            super::Scene::ACTIVE_CHARS_SAVE_KEY.into(),
+            ron::to_string(&orig.active_chars).unwrap(),
+        );
+        let mut restored = super::Scene::rebuild_from_system(&vars);
+        assert!(restored.visible_stands().iter().any(|s| s.resource == "filmnoise_ani_ml.png"));
+        // 读档后继续执行 .char keep -100 + .stage 仍能保留噪点层。
+        restored.char_keep(-100);
+        restored.stage("next_bg.png", 0, 0);
+        assert!(restored.visible_stands().iter().any(|s| s.resource == "filmnoise_ani_ml.png"));
+    }
+
     use super::*;
     use eden_formats::script::NamedLayerCommand;
 
@@ -1957,3 +2106,76 @@ mod compat_scene_tests {
     }
 }
 
+
+#[cfg(test)]
+mod pause_and_seq_tests {
+    use super::*;
+    fn msg(body: &str) -> MessageState {
+        MessageState {
+            message_no: 1,
+            speaker: None,
+            body: body.to_string(),
+            voice: None,
+            revealed: 0,
+            char_timer: 0,
+            visible_total: crate::render::text::visible_chars(body),
+            is_read: false,
+            char_interval: 0,
+            pauses: crate::render::text::pause_points(body),
+            pause_cursor: 0,
+        }
+    }
+    #[test]
+    fn backslash_p_pauses_until_click() {
+        let mut m = msg("ab\\pcd");
+        assert_eq!(m.pauses, vec![2]);
+        for _ in 0..10 {
+            m.type_tick();
+        }
+        assert_eq!(m.revealed, 2);
+        assert!(m.paused() && !m.done());
+        m.reveal_all();
+        for _ in 0..10 {
+            m.type_tick();
+        }
+        assert!(m.done());
+    }
+    #[test]
+    fn click_while_typing_finishes_only_current_segment() {
+        let mut m = msg("abc\\pde\\pf");
+        m.reveal_all();
+        assert_eq!(m.revealed, 3);
+        m.reveal_all();
+        m.reveal_all();
+        assert_eq!(m.revealed, 5);
+        m.reveal_all();
+        m.reveal_all();
+        assert!(m.done());
+    }
+    #[test]
+    fn frame_seq_loops_numbered_frames() {
+        let mut seq = FrameSeq::from_resource("petal\\petal_0001.png", 3, 30).unwrap();
+        assert_eq!(seq.resource(), "petal\\petal_0001.png");
+        let mut names = Vec::new();
+        for _ in 0..8 {
+            if let Some(n) = seq.tick() {
+                names.push(n);
+            }
+        }
+        assert_eq!(names, vec!["petal\\petal_0002.png", "petal\\petal_0003.png", "petal\\petal_0001.png", "petal\\petal_0002.png"]);
+        assert!(FrameSeq::from_resource("plain.png", 3, 30).is_none());
+    }
+    #[test]
+    fn char_seq_survives_stage_and_stops() {
+        let mut scene = Scene::default();
+        scene.char_load(-1, "petal\\petal_0001.png");
+        scene.char_seq(-1, true, 4, 60);
+        scene.stage_layers(None, Vec::new(), Vec::new(), None);
+        scene.tick();
+        assert_eq!(scene.active_chars[&1].resource, "petal\\petal_0002.png");
+        assert!(scene.stands.iter().any(|s| s.resource == "petal\\petal_0002.png"));
+        scene.char_seq(-1, false, 4, 60);
+        scene.tick();
+        assert_eq!(scene.active_chars[&1].resource, "petal\\petal_0002.png");
+    }
+}

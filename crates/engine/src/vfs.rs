@@ -592,6 +592,20 @@ impl Vfs {
         self.patches.get(group)?.iter().rev().find(|arc| arc.find(name).is_some())
     }
     pub fn profile(&self) -> &crate::profile::GameProfile { &self.profile }
+    /// 游戏目录里的 exe（原程序），按文件大小从大到小，最多读 64 MiB 的文件。
+    /// 只读，用来查原程序数据段里的脚本表、布局表；读不到时返回空。
+    pub fn game_executables(&self) -> Vec<Vec<u8>> {
+        let Ok(dir) = fs::read_dir(&self.root) else { return Vec::new() };
+        let mut found: Vec<(u64, PathBuf)> = dir
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")))
+            .filter_map(|p| Some((fs::metadata(&p).ok()?.len(), p)))
+            .filter(|(len, _)| *len <= 64 << 20)
+            .collect();
+        found.sort_by(|a, b| b.0.cmp(&a.0));
+        found.into_iter().filter_map(|(_, p)| fs::read(p).ok()).collect()
+    }
     pub fn has_override(&self) -> bool {
         self.override_mount.is_some()
     }
@@ -853,6 +867,11 @@ impl Vfs {
         if name.eq_ignore_ascii_case("~select-hover") {
             return Some(Rc::new(Image { w: 1, h: 1, logical_w: 1.0, logical_h: 1.0, offsets: [0; 4], rgba: vec![56, 108, 180, 235] }));
         }
+        let name = if let Some(rest) = name.strip_prefix("[nolipsync:") {
+            rest.split_once(']').map(|(_, tail)| tail).unwrap_or(name)
+        } else {
+            name
+        };
         let direct_path = Path::new(name);
         let direct_file = direct_path.is_file();
         let canonical = if name.starts_with("~anif:") {
@@ -1105,6 +1124,11 @@ impl Vfs {
             f.h as f32 / density_y.max(1e-6),
         ))
     }
+    /// 游戏目录 `plugin/` 下随游戏发行的字体（原程序用 `AddFontResourceEx` 载入 `plugin/*.font`）。
+    /// 只认 TrueType/OpenType 文件头，按文件名排序取第一个能读的。
+    pub fn game_font(&self) -> Option<(Vec<u8>, String)> {
+        game_plugin_font(&self.root)
+    }
     pub fn override_font(&self) -> Option<(Vec<u8>, String)> {
         let mount = self.override_mount.as_ref()?;
         for key in ["fonts/default.ttf", "fonts/default.otf"] {
@@ -1120,6 +1144,33 @@ impl Vfs {
         }
         None
     }
+}
+pub(crate) fn game_plugin_font(root: &Path) -> Option<(Vec<u8>, String)> {
+    let dir = fs::read_dir(root.join("plugin")).ok()?;
+    let mut paths: Vec<PathBuf> = dir
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("font"))
+        })
+        .collect();
+    paths.sort();
+    for path in paths {
+        let Ok(bytes) = fs::read(&path) else { continue };
+        let sfnt = bytes.len() > 12
+            && matches!(&bytes[..4], [0, 1, 0, 0] | b"OTTO" | b"true" | b"ttcf");
+        if !sfnt {
+            log::warn!("游戏字体 {} 不是 TrueType/OpenType，跳过", path.display());
+            continue;
+        }
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        log::info!("使用游戏自带字体 plugin/{name}");
+        return Some((bytes, format!("plugin/{name}")));
+    }
+    None
 }
 /// 行首是否出现 `[e]` 或 `[j]`（原程序只认这两个版本标记）。
 pub fn bytes_have_edition_lines(bytes: &[u8]) -> bool {

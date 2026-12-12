@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""检查 README「已验证样本」是否按原版发售日排列：按年分组，年份和组内日期升序。
+"""检查 README「已验证样本」是否按原版发售日排列（按年分组，年份和组内日期升序），
+且每张表格都包含非空的「版本」列。
 
 用法：python tools/check-samples-order.py [README 路径]
 """
@@ -10,6 +11,18 @@ import sys
 
 SECTION = "## 已验证样本"
 DATE_COLUMN = "发售日"
+VERSION_COLUMN = "版本"
+EMPTY_VERSION_PLACEHOLDERS = {
+    "",
+    "-",
+    "--",
+    "—",
+    "–",
+    "无",
+    "n/a",
+    "tbd",
+    "todo",
+}
 
 
 def cells(line):
@@ -22,7 +35,7 @@ def check(text):
     if SECTION not in lines:
         return [f"找不到章节「{SECTION}」"], 0
 
-    year = previous_year = previous_date = column = None
+    year = previous_year = previous_date = date_col = version_col = None
     group_rows = total = 0
     group_line = 0
 
@@ -39,26 +52,35 @@ def check(text):
             match = re.fullmatch(r"### (\d{4}) 年", line.rstrip())
             if not match:
                 errors.append(f"第 {number} 行：分组标题应写成「### 2015 年」")
-                year = column = None
+                year = date_col = version_col = None
                 continue
             year, group_line, group_rows = int(match[1]), number, 0
-            previous_date = column = None
+            previous_date = date_col = version_col = None
             if previous_year is not None and year <= previous_year:
                 errors.append(f"第 {number} 行：{year} 年应排在 {previous_year} 年之前，同一年只能有一个分组")
             previous_year = year
         elif line.lstrip().startswith("|"):
             row = cells(line)
             if DATE_COLUMN in row:
-                column = row.index(DATE_COLUMN)
+                date_col = row.index(DATE_COLUMN)
+                if VERSION_COLUMN in row:
+                    version_col = row.index(VERSION_COLUMN)
+                else:
+                    version_col = None
+                    errors.append(f"第 {number} 行：表头缺少「{VERSION_COLUMN}」列")
                 continue
             if row and all(re.fullmatch(r":?-+:?", c) for c in row):
                 continue
             total += 1
             group_rows += 1
-            if year is None or column is None:
+            if year is None or date_col is None:
                 errors.append(f"第 {number} 行：作品要放在年份分组里带「{DATE_COLUMN}」列的表格中")
                 continue
-            value = row[column] if column < len(row) else ""
+            if version_col is not None:
+                version_value = row[version_col] if version_col < len(row) else ""
+                if version_value.strip().lower() in EMPTY_VERSION_PLACEHOLDERS:
+                    errors.append(f"第 {number} 行：「{VERSION_COLUMN}」列不能为空或占位符（当前为「{version_value}」）")
+            value = row[date_col] if date_col < len(row) else ""
             try:
                 if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
                     raise ValueError
@@ -87,7 +109,7 @@ def main():
         print(error)
     if errors:
         return 1
-    print(f"已验证样本排序正确，共 {total} 项")
+    print(f"已验证样本排序与版本列正确，共 {total} 项")
     return 0
 
 

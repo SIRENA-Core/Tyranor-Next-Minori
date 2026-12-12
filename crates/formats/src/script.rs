@@ -426,6 +426,9 @@ pub enum CharCmd {
         target_alpha: Option<u8>,
     },
     Movie { target: String, file: String },
+    /// `.char seq <id> <t|f> <帧数> <每秒帧数> <保留>`：立绘图按 `名字_0001.png` 起的连号逐帧循环播放；
+    /// 第二个参数首字母为 `t`/`T` 才播放，其它值停止（`sppl1_en.exe` 0x44f1a6 解析、0x411bb0 执行）。
+    Seq { id: i64, play: bool, count: i64, fps: i64, reserved: i64 },
     Other { subcmd: String, args: Vec<Arg> },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -979,6 +982,10 @@ impl NodeKind {
                     join(".char", &parts)
                 }
                 CharCmd::Movie { target, file } => join(".char", &["movie".into(), target.clone(), file.clone()]),
+                CharCmd::Seq { id, play, count, fps, reserved } => join(
+                    ".char",
+                    &["seq".into(), id.to_string(), if *play { "t" } else { "f" }.into(), count.to_string(), fps.to_string(), reserved.to_string()],
+                ),
                 CharCmd::Other { subcmd, args } => {
                     let mut parts = vec![subcmd.clone()];
                     parts.extend(args.iter().map(|a| a.to_string()));
@@ -1165,6 +1172,11 @@ fn parse_line(line: &str) -> NodeKind {
             None if matches!(tag, ".message" | "pwanel") => NodeKind::NoOp(NoOp {
                 kind: NoOpKind::Unregistered(line.to_string()),
             }),
+            // 不带参数的 `.playSE`：原程序的参数解析见到 0 个参数直接返回失败（`sppl1_en.exe`
+            // 0x4530c5），加载循环不检查返回值，这一行等于不存在。
+            None if tag.starts_with("playSE") && args_str.trim().is_empty() => NodeKind::NoOp(NoOp {
+                kind: NoOpKind::Unregistered(line.to_string()),
+            }),
             None => {
                 NodeKind::Raw(Raw {
                     tag: tag.to_string(),
@@ -1344,7 +1356,9 @@ fn parse_command(tag: &str, args_str: &str) -> Option<NodeKind> {
                     file: word(&args[2]),
                     position: None,
                 })),
-                "pos" if args.len() == 4 => Some(NodeKind::Char(CharCmd::Pos {
+                // 原程序按位置取前三个参数、数字取前导整数，多余的词丢弃
+                // （Supipara Chapter 2 有 `.char pos -227 600 -50.char keep 919` 这样漏了换行的行）。
+                "pos" if args.len() >= 4 => Some(NodeKind::Char(CharCmd::Pos {
                     id: args[1].script_int(0),
                     x: args[2].script_int(0),
                     y: args[3].script_int(0),
@@ -1391,6 +1405,13 @@ fn parse_command(tag: &str, args_str: &str) -> Option<NodeKind> {
                         target_alpha,
                     }))
                 }
+                "seq" if args.len() >= 3 => Some(NodeKind::Char(CharCmd::Seq {
+                    id: args[1].script_int(0),
+                    play: word(&args[2]).starts_with(['t', 'T']),
+                    count: args.get(3).map_or(1, |a| a.script_int(1)).max(1),
+                    fps: args.get(4).map_or(1, |a| a.script_int(1)).max(1),
+                    reserved: args.get(5).map_or(0, |a| a.script_int(0)),
+                })),
                 "movie" if args.len() == 3 => Some(NodeKind::Char(CharCmd::Movie {
                     target: word(&args[1]),
                     file: word(&args[2]),
@@ -1430,8 +1451,13 @@ fn parse_command(tag: &str, args_str: &str) -> Option<NodeKind> {
                 })
         }
         "wait" => {
-            (args.len() == 1)
-                .then(|| { NodeKind::Wait(Wait { frames: args[0].clone() }) })
+            // 原程序只取第一个参数的前导整数，后面的词丢弃
+            // （Supipara Chapter 01 有 `.wait 100.transition 0 * 10` 这样漏了换行的行）。
+            match args.len() {
+                1 => Some(NodeKind::Wait(Wait { frames: args[0].clone() })),
+                n if n > 1 => Some(NodeKind::Wait(Wait { frames: Arg::Int(args[0].script_int(0)) })),
+                _ => None,
+            }
         }
         "playBGM" | "playBGM2" => {
             (!args.is_empty())
@@ -1755,6 +1781,14 @@ mod optional_argument_tests {
         let NodeKind::Stage(stage) = &ir.nodes[0].kind else { panic!("stage"); };
         assert_eq!(stage.x, Arg::Int(7)); assert_eq!(stage.y, Arg::Int(0));
         assert!(matches!(ir.nodes[1].kind, NodeKind::Wait(_)));
+    }
+    #[test]
+    fn glued_lines_keep_leading_integer_and_drop_the_rest() {
+        let ir = ScriptIr::parse(".wait 100.transition 0 * 10\n.char pos -227 600 -50.char keep 919\n.playSE \n.char seq -1 t 360 12 0");
+        assert!(matches!(&ir.nodes[0].kind, NodeKind::Wait(Wait { frames: Arg::Int(100) })));
+        assert!(matches!(&ir.nodes[1].kind, NodeKind::Char(CharCmd::Pos { id: -227, x: 600, y: -50 })));
+        assert!(matches!(&ir.nodes[2].kind, NodeKind::NoOp(NoOp { kind: NoOpKind::Unregistered(_) })));
+        assert!(matches!(&ir.nodes[3].kind, NodeKind::Char(CharCmd::Seq { id: -1, play: true, count: 360, fps: 12, reserved: 0 })));
     }
 }
 

@@ -214,7 +214,8 @@ fn scan_int(value: &str) -> Option<i32> {
     value[..index + digits].parse().ok()
 }
 
-/// `*` and the empty field hide a layer; anything else must be a plain file name.
+/// `*` and the empty field hide a layer; anything else must be a safe relative
+/// resource path (flat file name or relative subdirectory such as `scroll\bg_f.png`).
 fn resource(name: &str) -> anyhow::Result<Option<String>> {
     if name.is_empty() || name == "*" {
         return Ok(None);
@@ -222,15 +223,17 @@ fn resource(name: &str) -> anyhow::Result<Option<String>> {
     if name.len() > MAX_RESOURCE_LEN {
         anyhow::bail!("stage 资源名过长（{} 字节，上限 {MAX_RESOURCE_LEN}）", name.len());
     }
-    // Only a flat file name is accepted: no traversal, no directory part, no stream
-    // or drive separator, no NUL.
-    if name.contains("..")
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains(':')
+    if name.contains(':')
         || name.contains('\0')
+        || name.starts_with(['/', '\\'])
+        || name.ends_with(['/', '\\'])
     {
-        anyhow::bail!("stage 资源名不是安全的平面文件名：{name:?}");
+        anyhow::bail!("stage 资源名不是安全的相对路径：{name:?}");
+    }
+    for segment in name.split(['/', '\\']) {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            anyhow::bail!("stage 资源名包含非法路径段：{name:?}");
+        }
     }
     Ok(Some(name.to_owned()))
 }
@@ -470,13 +473,30 @@ mod tests {
             "1"
         ]))
         .is_err());
+        // 相对子目录路径允许（如 scroll\bg_f.png），绝对路径和穿越仍拒绝。
+        let sub = parsed(&[
+            "*",
+            "scroll\\synthetic_f.png",
+            "0",
+            "0",
+            "scroll\\synthetic_n.png",
+            "0",
+        ]);
+        assert_eq!(sub.background.as_ref().unwrap().resource, "scroll\\synthetic_f.png");
+        assert_eq!(sub.stands.len(), 1);
+        assert_eq!(sub.stands[0].resource, "scroll\\synthetic_n.png");
+        assert_eq!(sub.stands[0].position, 0);
         for unsafe_name in [
             "../synthetic.png",
-            "synthetic/name.png",
-            "synthetic\\name.png",
+            "a\\..\\synthetic.png",
+            "/synthetic/name.png",
+            "\\synthetic\\name.png",
+            "synthetic\\name.png\\",
+            "synthetic//name.png",
             "c:synthetic.png",
             "synthetic\0.png",
             "..",
+            ".",
         ] {
             let operands = vec![
                 "synthetic_fg.png".to_owned(),

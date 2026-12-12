@@ -160,6 +160,13 @@ impl ApplicationHandler for App {
                 }
             }
         }
+        if let Ok(v) = std::env::var("EDEN_RCLICK") {
+            for part in v.split(';') {
+                if let Ok(ms) = part.trim().parse::<u64>() {
+                    engine.rclicks_at.push(std::time::Duration::from_millis(ms));
+                }
+            }
+        }
         if let Ok(v) = std::env::var("EDEN_HOVER") {
             if let Some((x, y)) = v.split_once(',') {
                 if let (Ok(x), Ok(y)) = (

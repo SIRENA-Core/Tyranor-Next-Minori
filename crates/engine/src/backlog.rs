@@ -34,6 +34,9 @@ impl BacklogView {
     pub fn index(&self) -> usize {
         self.index
     }
+    pub fn entry(&self, index: usize) -> Option<&BacklogEntry> {
+        self.entries.get(index)
+    }
     pub fn current(&self) -> &BacklogEntry {
         &self.entries[self.index]
     }
@@ -102,6 +105,8 @@ fn scene_for(entry: &BacklogEntry) -> Scene {
         is_read: true,
         char_interval: crate::scene::MESSAGE_SPEED_DEFAULT
             / crate::scene::MESSAGE_SPEED_DIV,
+        pauses: Vec::new(),
+        pause_cursor: 0,
     });
     scene
 }
