@@ -8,6 +8,7 @@ use crate::render::text::TextBox;
 /// 新增候选只能接在末尾：已支持作品靠靠前的几张识别，顺序不能变。
 pub const CANVAS_PROBES: &[&str] = &[
     "topMenu0.png",
+    "topMenu1.png",
     "topmenu/TopMenuA.png",
     "topmenu/topMenuMemories.png",
     "topmenu/topmenu.png",

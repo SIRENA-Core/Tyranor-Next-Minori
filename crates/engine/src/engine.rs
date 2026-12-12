@@ -1814,13 +1814,22 @@ impl Engine {
     }
     fn resolve_title_assets(&self) -> TitleAssets {
         let idx = title_bg_index(self.has_progress(), self.has_op_seen());
-        let flat = format!("topmenu{idx}.png");
-        if !menu_asset_missing(&*self.resources, &flat) {
-            return TitleAssets {
-                base: Some(flat),
-                over: self.eden_ui.then(|| format!("topmenu{idx}over.png")),
-                hits: self.default_title_hits(),
-            };
+        let candidates = if self.has_progress() {
+            [idx, 3, 2, 1, 0]
+        } else {
+            [idx, 1, 2, 3, 0]
+        };
+        for n in candidates {
+            let flat = format!("topmenu{n}.png");
+            if !menu_asset_missing(&*self.resources, &flat) {
+                let over_name = format!("topmenu{n}over.png");
+                let over = (!menu_asset_missing(&*self.resources, &over_name)).then_some(over_name);
+                return TitleAssets {
+                    base: Some(flat),
+                    over,
+                    hits: self.default_title_hits(),
+                };
+            }
         }
         if self.ui_family() == UiFamily::Classic {
             if let Some(assets) = self.classic_title_assets() {
@@ -1972,6 +1981,8 @@ impl Engine {
         }
     }
     fn open_config(&mut self) {
+        self.rclick = None;
+        self.side_menu.hide_now();
         let cfg = crate::config::ConfigState::new(
             &self.settings.borrow(),
             self.atlas.face_name(),
@@ -2474,6 +2485,8 @@ impl Engine {
         SAVE_DIR.get_or_init(resolve_save_dir).clone()
     }
     fn open_save_load(&mut self, mode: u8) {
+        self.rclick = None;
+        self.side_menu.hide_now();
         let page = self.last_save_page;
         let from_game = matches!(self.phase, Phase::Game);
         let mut menu = if self.native_vfs.is_some() {
@@ -5736,11 +5749,12 @@ impl Engine {
                 } else {
                     "フォント表示\\n　サンプル表示"
                 };
+                let display_font = cfg.font_name.rsplit(['/', '\\']).next().unwrap_or(&cfg.font_name);
                 glyphs2.extend(
                     layout_ex(
                         &mut self.atlas,
                         vp,
-                        &cfg.font_name,
+                        display_font,
                         &face_box,
                         18.0,
                         8.0,
@@ -5898,7 +5912,8 @@ impl Engine {
                     };
                     let white = [1.0, 1.0, 1.0, a];
                     let atlas = &mut self.atlas;
-                    glyphs2.extend(layout_ex(atlas, vp, &cfg.font_name, &face_box, 20.0, 10.0, white, false, 0, None).quads);
+                    let display_font = cfg.font_name.rsplit(['/', '\\']).next().unwrap_or(&cfg.font_name);
+                    glyphs2.extend(layout_ex(atlas, vp, display_font, &face_box, 20.0, 10.0, white, false, 0, None).quads);
                     glyphs2.extend(
                         layout_ex(atlas, vp, sample_text, &sample_box, sample_size, sample_ruby, white, false, 0, None).quads,
                     );
@@ -6465,6 +6480,7 @@ impl Engine {
                 sprites.push(part("sidemenu/over.png", origin, SIDE_SIZE, local, a));
             }
         }
+        if matches!(self.phase, Phase::Game) && self.backlog.is_none() {
         if let Some(menu) = &self.rclick {
             let enabled = self.rclick_enabled();
             let checked = self.rclick_checked();
@@ -6493,6 +6509,7 @@ impl Engine {
             }
             let x = if self.message_panel_hidden { RC_CHECK_OFF_X } else { RC_CHECK_ON_X };
             check(sprites, x, RC_ROW_Y[0]);
+        }
         }
         if let Some(confirm) = &self.confirm {
             push_dyn_dialog(sprites, confirm.kind, confirm.hover, self.logical_w, self.logical_h, 1.0);
