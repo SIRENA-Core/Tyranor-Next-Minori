@@ -278,6 +278,10 @@ pub struct Engine {
     executables: std::cell::OnceCell<Vec<Vec<u8>>>,
     derived_routes: RefCell<Option<Option<Rc<Vec<crate::ui_derive::Route>>>>>,
     derived_recall: RefCell<Option<Option<Rc<crate::ui_derive::RecallBoard>>>>,
+    derived_backlog: RefCell<Option<Option<Rc<crate::subdir_ui::BacklogLayout>>>>,
+    /// 列表式回看上一帧画出的各条（区域、条目序号），供点按重放语音和翻页用。
+    backlog_rows: RefCell<Vec<([f32; 4], usize)>>,
+    backlog_hover: Option<usize>,
     adv_mode: u8,
     skip_stopped_unread: bool,
     auto_ticks: u32,
@@ -503,6 +507,9 @@ impl Engine {
             executables: Default::default(),
             derived_routes: Default::default(),
             derived_recall: Default::default(),
+            derived_backlog: Default::default(),
+            backlog_rows: Default::default(),
+            backlog_hover: None,
             adv_mode: 0,
             skip_stopped_unread: false,
             auto_ticks: 0,
@@ -1566,6 +1573,92 @@ impl Engine {
         let Some(regions) = regions_with_count(&over, &base, list.len() + 1) else { return Ok(None) };
         let order = if from_exe.is_some() { exes.iter().find_map(|exe| find_rect_table(exe, &regions, list.len())) } else { None };
         Ok(assign_recall(regions, &list, order).map(Rc::new))
+    }
+    /// 列表式回看版面：有 `backlog\\base.png` 时从底图推导文字区与按钮，结果缓存。
+    fn backlog_layout(&self) -> Option<Rc<crate::subdir_ui::BacklogLayout>> {
+        if let Some(cached) = self.derived_backlog.borrow().as_ref() {
+            return cached.clone();
+        }
+        let derived = self.derive_backlog_layout().ok()?;
+        *self.derived_backlog.borrow_mut() = Some(derived.clone());
+        derived
+    }
+    fn derive_backlog_layout(&self) -> Result<Option<Rc<crate::subdir_ui::BacklogLayout>>, ()> {
+        use crate::subdir_ui::{BacklogButton, BacklogLayout};
+        let base = match self.resources.request_image("backlog/base.png") {
+            ResourceState::Ready(img) => img,
+            ResourceState::Pending => return Err(()),
+            _ => return Ok(None),
+        };
+        let Some(text) = crate::ui_derive::center_panel(&base, 16.0) else { return Ok(None) };
+        let mut buttons = Vec::new();
+        for button in BacklogButton::ALL {
+            match self.resources.request_image(&format!("backlog/{}1.png", button.name())) {
+                ResourceState::Ready(img) => {
+                    if let Some(r) = crate::ui_derive::locate_template(&img, &base, Some(text)) {
+                        buttons.push((button, r));
+                    }
+                }
+                ResourceState::Pending => return Err(()),
+                _ => {}
+            }
+        }
+        Ok(Some(Rc::new(BacklogLayout { text, buttons })))
+    }
+    /// 列表式回看的输入；处理了返回 true，其余（滚轮、Home/End、取消等）交给通用回看。
+    fn handle_list_backlog(&mut self, input: Action, layout: &crate::subdir_ui::BacklogLayout) -> bool {
+        use crate::subdir_ui::BacklogButton;
+        let page = self.backlog_rows.borrow().len().max(1);
+        let act = |engine: &mut Self, button: BacklogButton| {
+            let Some(view) = &mut engine.backlog else { return };
+            match button {
+                BacklogButton::Back => engine.exit_backlog(),
+                BacklogButton::UpLine => view.older(1),
+                BacklogButton::UpPage => view.older(page),
+                BacklogButton::DownLine => {
+                    view.newer(1);
+                }
+                BacklogButton::DownPage => {
+                    if !view.newer(page) {
+                        view.newest();
+                    }
+                }
+            }
+        };
+        match input {
+            Action::MouseMove { x, y } => {
+                self.cursor = Some((x, y));
+                self.backlog_hover = layout.button_at(x, y);
+                true
+            }
+            Action::Click { .. } => {
+                let Some((x, y)) = self.cursor else { return true };
+                if let Some(i) = layout.button_at(x, y) {
+                    act(self, layout.buttons[i].0);
+                } else {
+                    let hit = self.backlog_rows.borrow().iter().find(|(r, _)| in_rect(x, y, *r)).map(|(_, i)| *i);
+                    let voice = hit.and_then(|i| self.backlog.as_ref()?.entry(i).map(|e| e.voice.clone()));
+                    if let Some(voice) = voice {
+                        self.play_voice_line(&voice);
+                    }
+                }
+                true
+            }
+            Action::MouseRelease => true,
+            Action::Up => {
+                act(self, BacklogButton::UpLine);
+                true
+            }
+            Action::PageUp => {
+                act(self, BacklogButton::UpPage);
+                true
+            }
+            Action::PageDown => {
+                act(self, BacklogButton::DownPage);
+                true
+            }
+            _ => false,
+        }
     }
     /// 标题 START：推得出路线选择数据时先选路线，否则直接开始。
     fn title_new_game(&mut self) {
@@ -3546,6 +3639,8 @@ impl Engine {
         }
     }
     fn exit_backlog(&mut self) {
+        self.backlog_hover = None;
+        self.backlog_rows.borrow_mut().clear();
         let captured = self.backlog.as_ref().is_some_and(|view| view.dragging_gauge);
         self.backlog = None;
         self.audio.borrow_mut().stop_voice();
@@ -3557,6 +3652,11 @@ impl Engine {
         }
     }
     fn handle_backlog_action(&mut self, input: Action) {
+        if let Some(layout) = self.backlog_layout() {
+            if self.handle_list_backlog(input, &layout) {
+                return;
+            }
+        }
         match input {
             Action::MouseMove { x, y } => {
                 self.cursor = Some((x, y));
@@ -3642,18 +3742,21 @@ impl Engine {
         }
     }
     fn play_backlog_voice(&mut self) {
-        if self.settings.borrow().backlog_voice_playback == 0 {
-            return;
-        }
         let voice = self
             .backlog
             .as_ref()
             .map(|view| view.current().voice.clone())
             .unwrap_or_default();
+        self.play_voice_line(&voice);
+    }
+    fn play_voice_line(&mut self, voice: &str) {
+        if self.settings.borrow().backlog_voice_playback == 0 {
+            return;
+        }
         if voice.is_empty() {
             return;
         }
-        let tail = voice.rsplit('\\').next().unwrap_or(&voice);
+        let tail = voice.rsplit('\\').next().unwrap_or(voice);
         let settings = self.settings.borrow();
         let (name, volume, pan) = parse_vol_pan(tail, settings.volume_voice);
         let muted = settings.mute_voice;
@@ -3964,12 +4067,16 @@ impl Engine {
         layer_movies: &mut Vec<(String, crate::video::MovieFrame)>,
         fg_rotation: &mut Option<(std::ops::Range<usize>, crate::stage_fx::FgRotation)>,
     ) {
+        // 列表式回看叠在当前画面上，不回放旧画面，也不画消息框。
+        let list_backlog = self.backlog.is_some() && self.backlog_layout().is_some();
         let scene = self
             .backlog
             .as_ref()
+            .filter(|_| !list_backlog)
             .map(|view| view.scene().clone())
             .unwrap_or_else(|| self.scene.borrow().clone());
-        let backlog_active = self.backlog.is_some();
+        let backlog_active = self.backlog.is_some() && !list_backlog;
+        let panel_hidden = self.message_panel_hidden || list_backlog;
         let alpha = scene.transition_alpha();
         let cur_stage = crate::scene::StageLayers {
             bg: scene.bg.clone(),
@@ -4063,7 +4170,7 @@ impl Engine {
             let font_size = if hd { 24.0 } else { 22.0 };
             let ruby_size = if hd { 11.0 } else { 10.0 };
             if let Some(panel_tr) = &scene.panel_tr {
-                if !self.message_panel_hidden || backlog_active {
+                if !panel_hidden || backlog_active {
                     let alpha = scene.panel_alpha();
                     let awaiting = !backlog_active
                         && self
@@ -4152,7 +4259,7 @@ impl Engine {
                     None => (msg_box, name_box),
                 };
                 if panel_text_visible(scene.panel_mode) && !panel_img.is_empty()
-                    && (!self.message_panel_hidden || backlog_active)
+                    && (!panel_hidden || backlog_active)
                 {
                     sprites
                         .push(SpriteDraw {
@@ -4163,7 +4270,7 @@ impl Engine {
                         });
                 }
                 if panel_text_visible(scene.panel_mode)
-                    && (!self.message_panel_hidden || backlog_active)
+                    && (!panel_hidden || backlog_active)
                 {
                     if let Some(msg) = &scene.message {
                         let name = msg
@@ -4249,7 +4356,7 @@ impl Engine {
                     }
                 }
             }
-            if !backlog_active {
+            if self.backlog.is_none() {
                 if let Some(RunState::AwaitSelect { choices }) = self.vm.as_ref().map(|v| v.state()) {
                     let choices = choices.clone();
                     let has_focus = self.resources.request_image("SelectFocus.png").ready().is_some();
@@ -5721,7 +5828,52 @@ impl Engine {
                         }
                     }
                 }
-                if let Some(view) = &self.backlog {
+                let list_layout = self.backlog.as_ref().and_then(|_| self.backlog_layout());
+                if let (Some(view), Some(layout)) = (&self.backlog, list_layout) {
+                    sprites2.push(SpriteDraw { image: "backlog/base.png".into(), rect: [0.0, 0.0, lw, lh], uv: [0.0, 0.0, 1.0, 1.0], color: [1.0; 4] });
+                    if let Some(i) = self.backlog_hover {
+                        if let Some((button, r)) = layout.buttons.get(i) {
+                            sprites2.push(SpriteDraw {
+                                image: format!("backlog/{}1.png", button.name()),
+                                rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]],
+                                uv: [0.0, 0.0, 1.0, 1.0],
+                                color: [1.0; 4],
+                            });
+                        }
+                    }
+                    // 从当前条往上排，最新的在最下面；放不下的整条不画。
+                    let area = layout.text;
+                    let (size, ruby) = if lh >= 720.0 { (24.0, 11.0) } else { (22.0, 10.0) };
+                    let mut bottom = area[3];
+                    let mut rows = Vec::new();
+                    let mut index = view.index() as isize;
+                    while index >= 0 {
+                        let Some(entry) = view.entry(index as usize) else { break };
+                        let mut quads = Vec::new();
+                        let mut y = 0.0f32;
+                        let speaker = crate::render::text::plain_text(&entry.speaker);
+                        if !speaker.trim().is_empty() {
+                            let out = layout_ex(&mut self.atlas, vp, &speaker, &crate::render::text::TextBox { ox: 0.0, oy: 0.0, rect: [area[0], 0.0, area[2], 4096.0] }, size, ruby, [1.0, 0.86, 0.55, 1.0], true, 0, None);
+                            y = out.quads.iter().map(|q| q.rect[1] + q.rect[3]).fold(0.0, f32::max) + 4.0;
+                            quads.extend(out.quads);
+                        }
+                        let out = layout_ex(&mut self.atlas, vp, &entry.body, &crate::render::text::TextBox { ox: 0.0, oy: 0.0, rect: [area[0], y, area[2], 4096.0] }, size, ruby, [1.0; 4], true, 0, None);
+                        let height = out.quads.iter().map(|q| q.rect[1] + q.rect[3]).fold(y, f32::max);
+                        quads.extend(out.quads);
+                        let top = bottom - height;
+                        if top < area[1] && !rows.is_empty() {
+                            break;
+                        }
+                        for mut q in quads {
+                            q.rect[1] += top;
+                            glyphs2.push(q);
+                        }
+                        rows.push(([area[0], top, area[2], bottom], index as usize));
+                        bottom = top - size * 0.75;
+                        index -= 1;
+                    }
+                    *self.backlog_rows.borrow_mut() = rows;
+                } else if let Some(view) = &self.backlog {
                     sprites
                         .push(SpriteDraw {
                             image: "backlogGauge.png".into(),

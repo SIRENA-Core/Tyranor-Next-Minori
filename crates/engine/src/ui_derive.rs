@@ -525,6 +525,141 @@ pub fn assign_recall(mut regions: Vec<Rect>, scripts: &[String], order: Option<V
     Some(RecallBoard { slots: regions.into_iter().zip(scripts.iter().cloned()).collect(), exit })
 }
 
+/// 小图（按钮的悬停图）在整屏底图上的位置。底图上画着同一个按钮的常态（颜色不同），
+/// 所以在悬停图不透明的像素上比较亮度的归一化相关。整图对不上时（常态与悬停的排版略有不同，
+/// 例如图标与文字的间距），只用最大的一组不透明列（通常是图标）来定位。`exclude` 内（文字区）不找。
+pub fn locate_template(template: &Image, base: &Image, exclude: Option<Rect>) -> Option<Rect> {
+    let (tw, th, bw, bh) = (template.w, template.h, base.w, base.h);
+    if tw == 0 || th == 0 || tw > bw || th > bh {
+        return None;
+    }
+    let lum = |r: u8, g: u8, b: u8| r as f32 * 0.3 + g as f32 * 0.59 + b as f32 * 0.11;
+    let base_lum: Vec<f32> = base
+        .rgba
+        .chunks_exact(4)
+        .map(|p| lum(p[0], p[1], p[2]) * p[3] as f32 / 255.0)
+        .collect();
+    let opaque: Vec<(u32, u32, f32)> = (0..th)
+        .flat_map(|y| (0..tw).map(move |x| (x, y)))
+        .filter_map(|(x, y)| {
+            let i = ((y * tw + x) * 4) as usize;
+            let p = &template.rgba[i..i + 4];
+            (p[3] > 128).then(|| (x, y, lum(p[0], p[1], p[2])))
+        })
+        .collect();
+    let sx = base.logical_w.max(1.0) / bw as f32;
+    let sy = base.logical_h.max(1.0) / bh as f32;
+    let excluded = |ox: u32, oy: u32| {
+        exclude.is_some_and(|r| {
+            let (cx, cy) = ((ox as f32 + tw as f32 / 2.0) * sx, (oy as f32 + th as f32 / 2.0) * sy);
+            cx >= r[0] && cx < r[2] && cy >= r[1] && cy < r[3]
+        })
+    };
+    // 在 `pixels` 上算模板放在 (ox, oy) 时的归一化相关。
+    let ncc = |pixels: &[(u32, u32, f32)], ox: u32, oy: u32| -> f32 {
+        let n = pixels.len() as f32;
+        let (mut st, mut sb, mut stt, mut sbb, mut stb) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for &(x, y, t) in pixels {
+            let b = base_lum[((oy + y) * bw + ox + x) as usize];
+            st += t;
+            sb += b;
+            stt += t * t;
+            sbb += b * b;
+            stb += t * b;
+        }
+        let cov = stb - st * sb / n;
+        let vt = stt - st * st / n;
+        let vb = sbb - sb * sb / n;
+        if vt <= 1e-3 || vb <= 1e-3 {
+            return -1.0;
+        }
+        cov / (vt * vb).sqrt()
+    };
+    let search = |pixels: &[(u32, u32, f32)]| -> (f32, u32, u32) {
+        if pixels.len() < 16 {
+            return (-1.0, 0, 0);
+        }
+        let coarse: Vec<_> = pixels.iter().copied().filter(|p| p.0 % 2 == 0 && p.1 % 2 == 0).collect();
+        let mut best = (-2.0, 0, 0);
+        for oy in (0..=bh - th).step_by(2) {
+            for ox in (0..=bw - tw).step_by(2) {
+                if excluded(ox, oy) {
+                    continue;
+                }
+                let c = ncc(&coarse, ox, oy);
+                if c > best.0 {
+                    best = (c, ox, oy);
+                }
+            }
+        }
+        let (_, cx, cy) = best;
+        let mut fine = (-2.0, cx, cy);
+        for oy in cy.saturating_sub(2)..=(cy + 2).min(bh - th) {
+            for ox in cx.saturating_sub(2)..=(cx + 2).min(bw - tw) {
+                let c = ncc(pixels, ox, oy);
+                if c > fine.0 {
+                    fine = (c, ox, oy);
+                }
+            }
+        }
+        fine
+    };
+    let rect = |ox: u32, oy: u32| [ox as f32 * sx, oy as f32 * sy, (ox + tw) as f32 * sx, (oy + th) as f32 * sy];
+    let whole = search(&opaque);
+    if whole.0 >= 0.45 {
+        return Some(rect(whole.1, whole.2));
+    }
+    // 按全透明的列把不透明部分分组，取像素最多的一组。
+    let mut groups: Vec<(u32, u32, usize)> = Vec::new();
+    let mut col_count = vec![0usize; tw as usize];
+    for p in &opaque {
+        col_count[p.0 as usize] += 1;
+    }
+    let mut x = 0;
+    while x < tw {
+        if col_count[x as usize] == 0 {
+            x += 1;
+            continue;
+        }
+        let start = x;
+        let mut n = 0;
+        while x < tw && col_count[x as usize] > 0 {
+            n += col_count[x as usize];
+            x += 1;
+        }
+        groups.push((start, x, n));
+    }
+    let (g0, g1, _) = groups.into_iter().max_by_key(|g| g.2)?;
+    let part: Vec<_> = opaque.iter().copied().filter(|p| p.0 >= g0 && p.0 < g1).collect();
+    if part.len() == opaque.len() {
+        return None;
+    }
+    let found = search(&part);
+    (found.0 >= 0.8).then(|| rect(found.1, found.2))
+}
+
+/// 整屏底图中央那块颜色连成一片的面板：从中心向四周找到颜色明显变化处，再往里收 `inset`。
+pub fn center_panel(base: &Image, inset: f32) -> Option<Rect> {
+    let (w, h) = (base.w, base.h);
+    if w < 8 || h < 8 {
+        return None;
+    }
+    let (cx, cy) = (w / 2, h / 2);
+    let c = px(base, cx, cy);
+    if c[3] < 128.0 {
+        return None;
+    }
+    let same = |x: u32, y: u32| pdiff(px(base, x, y), c) < 24.0;
+    let left = (0..cx).rev().find(|&x| !same(x, cy)).map_or(0, |x| x + 1);
+    let right = (cx..w).find(|&x| !same(x, cy)).unwrap_or(w);
+    let top = (0..cy).rev().find(|&y| !same(cx, y)).map_or(0, |y| y + 1);
+    let bottom = (cy..h).find(|&y| !same(cx, y)).unwrap_or(h);
+    let sx = base.logical_w.max(1.0) / w as f32;
+    let sy = base.logical_h.max(1.0) / h as f32;
+    let r = [left as f32 * sx + inset, top as f32 * sy + inset, right as f32 * sx - inset, bottom as f32 * sy - inset];
+    (r[2] - r[0] > 64.0 && r[3] - r[1] > 64.0).then_some(r)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -607,6 +742,29 @@ mod tests {
         assert_eq!(bars.len(), 3);
         assert!(close(bars[0], [100.0, 60.0, 190.0, 292.0]), "{bars:?}");
         assert!(bars.iter().all(|b| b[1] == bars[0][1] && b[3] == bars[0][3]));
+    }
+
+    #[test]
+    fn hover_images_are_located_on_the_base_by_outline() {
+        let mut base = image(200, 120, [0, 0, 0, 0]);
+        paint(&mut base, [20, 20, 180, 100], [120, 90, 90, 255]);
+        let mut button = image(16, 24, [0, 0, 0, 0]);
+        // 亮、暗、亮三段，加一个暗点。
+        paint(&mut button, [2, 2, 14, 22], [250, 220, 40, 255]);
+        paint(&mut button, [2, 9, 14, 15], [60, 40, 10, 255]);
+        paint(&mut button, [4, 18, 8, 21], [40, 40, 40, 255]);
+        // 底图右上角画着同样图案、颜色偏暗的常态按钮。
+        paint(&mut base, [182, 6, 194, 26], [200, 160, 30, 255]);
+        paint(&mut base, [182, 13, 194, 19], [50, 30, 10, 255]);
+        paint(&mut base, [184, 22, 188, 25], [30, 30, 30, 255]);
+        let panel = center_panel(&base, 4.0).unwrap();
+        assert!(close(panel, [24.0, 24.0, 176.0, 96.0]), "{panel:?}");
+        let r = locate_template(&button, &base, Some(panel)).unwrap();
+        assert!(close(r, [180.0, 4.0, 196.0, 28.0]), "{r:?}");
+        let mut other = image(16, 24, [0, 0, 0, 0]);
+        paint(&mut other, [0, 0, 16, 4], [250, 200, 0, 255]);
+        paint(&mut other, [0, 20, 16, 24], [250, 200, 0, 255]);
+        assert_ne!(locate_template(&other, &base, Some(panel)), Some(r));
     }
 
     /// 合成一个最小的 PE32：一个节，节内放字符串、指针表和矩形表。
@@ -745,6 +903,17 @@ mod tests {
             assert!(near(b[0], [128.0, 480.0, 512.0, 656.0]) && near(b[1], [768.0, 480.0, 1152.0, 656.0]), "{name}: {b:?}");
         }
 
+        // 回看：底图上的常态按钮位置与文字区。
+        let base = img("backlog/base.png");
+        let panel = center_panel(&base, 16.0).expect("回看文字区");
+        // 原程序文字区（exe 数据段回看按钮名表之后）为 (64,64,1184,656)。
+        assert!((0..4).all(|i| (panel[i] - [64.0, 64.0, 1184.0, 656.0][i]).abs() <= 8.0), "{panel:?}");
+        // 常态按钮画在底图上：右侧一列上一页、上一行、下一行、下一页，底部中间返回。
+        // 返回的常态与悬停排版不同（图标与文字间距差约 15 像素），按文字部分对齐，横向允许这段差。
+        for (name, x, y, dx) in [("uppage", 1224.0, 164.0, 4.0), ("upline", 1222.0, 264.0, 4.0), ("downline", 1222.0, 376.0, 4.0), ("downpage", 1224.0, 464.0, 4.0), ("back", 532.0, 672.0, 18.0)] {
+            let r = locate_template(&img(&format!("backlog/{name}1.png")), &base, Some(panel)).unwrap_or_else(|| panic!("回看按钮 {name}"));
+            assert!((r[0] - x).abs() <= dx && (r[1] - y).abs() <= 4.0, "{name}: {r:?}");
+        }
         // 回想：8 块与脚本的对应、EXIT。
         let expected_recall = [
             ([40, 40, 232, 532], "memB.sc"),

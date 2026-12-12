@@ -316,6 +316,40 @@ impl RouteSelect {
     }
 }
 
+/// 列表式回看（`backlog\\base.png` 整屏底图 + `backlog\\<名字>1.png` 悬停图）的按钮。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BacklogButton {
+    Back,
+    UpLine,
+    UpPage,
+    DownLine,
+    DownPage,
+}
+impl BacklogButton {
+    pub const ALL: [Self; 5] = [Self::Back, Self::UpLine, Self::UpPage, Self::DownLine, Self::DownPage];
+    /// 素材名（原程序按 `backlog\\` + 名字 + `0.png`/`1.png` 取常态和悬停图）。
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Back => "back",
+            Self::UpLine => "upline",
+            Self::UpPage => "uppage",
+            Self::DownLine => "downline",
+            Self::DownPage => "downpage",
+        }
+    }
+}
+/// 从底图推导出的列表式回看版面：文字区与各按钮位置（找不到的按钮不列出）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct BacklogLayout {
+    pub text: [f32; 4],
+    pub buttons: Vec<(BacklogButton, [f32; 4])>,
+}
+impl BacklogLayout {
+    pub fn button_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.buttons.iter().position(|(_, r)| inside(*r, x, y))
+    }
+}
+
 /// 画面上的确认框之后要做的事。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmAction {
