@@ -89,17 +89,26 @@ pub mod subdir {
     /// 普通存档从 10 号起编（0–9 留给 F5 快存等系统槽，与其它布局一致）。
     pub const USER_BASE: usize = 10;
     pub const MAX_ABS: usize = USER_BASE + USER_PAGES * PER_PAGE;
-    pub const THUMB_AREA_Y: f32 = 119.0;
-    pub const SLOT_X: [f32; 4] = [47.0, 349.0, 651.0, 953.0];
-    pub const SLOT_Y: [f32; 2] = [123.0, 227.0];
-    pub const SLOT_W: f32 = 284.0;
-    pub const SLOT_H: f32 = 84.0;
-    pub const THUMB_W: f32 = 149.0;
-    pub const AUTO_X: [f32; 5] = [47.0, 291.0, 535.0, 779.0, 1023.0];
-    pub const AUTO_Y: f32 = 579.0;
-    pub const AUTO_W: f32 = 218.0;
-    pub const AUTO_H: f32 = 64.0;
-    pub const AUTO_THUMB_W: f32 = 114.0;
+    // 以下坐标取自原程序数据段的布局表（1280x720）。
+    pub const THUMB_AREA_Y: f32 = 120.0;
+    pub const SLOT_X: [f32; 4] = [44.0, 344.0, 648.0, 948.0];
+    pub const SLOT_Y: [f32; 2] = [120.0, 228.0];
+    pub const SLOT_W: f32 = 292.0;
+    pub const SLOT_H: f32 = 90.0;
+    /// 缩略图左上角相对格子的偏移与大小（高亮框 `*ItemOver` 内缩 4/3 像素）。
+    pub const THUMB_OFF: [f32; 2] = [7.0, 8.0];
+    pub const THUMB_W: f32 = 134.0;
+    pub const THUMB_H: f32 = 76.0;
+    /// 文字左上角相对格子的偏移。
+    pub const TEXT_OFF: [f32; 2] = [152.0, 12.0];
+    pub const AUTO_X: [f32; 5] = [44.0, 288.0, 528.0, 772.0, 1016.0];
+    pub const AUTO_Y: f32 = 576.0;
+    pub const AUTO_W: f32 = 224.0;
+    pub const AUTO_H: f32 = 72.0;
+    pub const AUTO_THUMB_OFF: [f32; 2] = [7.0, 7.0];
+    pub const AUTO_THUMB_W: f32 = 100.0;
+    pub const AUTO_THUMB_H: f32 = 57.0;
+    pub const AUTO_TEXT_OFF: [f32; 2] = [116.0, 12.0];
     /// 页码 1–10、11–19 与放大镜（快速存档页）的中心 x，行的 y 范围。
     pub fn page_rect(page: usize) -> [f32; 4] {
         let (cx, y0, y1) = if page < 10 {
@@ -109,14 +118,14 @@ pub mod subdir {
         };
         [cx - 19.0, y0, cx + 19.0, y1]
     }
-    pub const PREV: [f32; 4] = [320.0, 664.0, 545.0, 714.0];
-    pub const RETURN: [f32; 4] = [585.0, 664.0, 696.0, 714.0];
-    pub const NEXT: [f32; 4] = [740.0, 664.0, 900.0, 714.0];
+    pub const PREV: [f32; 4] = [296.0, 664.0, 544.0, 704.0];
+    pub const RETURN: [f32; 4] = [584.0, 664.0, 696.0, 712.0];
+    pub const NEXT: [f32; 4] = [744.0, 664.0, 928.0, 704.0];
     /// 读档页左上标签（`loadUser.png`/`loadQuick.png`）与自动存档标签（`loadAutoOver.png`）。
-    pub const LABEL_POS: [f32; 2] = [37.0, 37.0];
-    pub const LABEL_HIT: [f32; 4] = [37.0, 40.0, 560.0, 110.0];
-    pub const AUTO_LABEL_POS: [f32; 2] = [36.0, 492.0];
-    pub const PAGE_IMAGE_POS: [f32; 2] = [44.0, 330.0];
+    pub const LABEL_POS: [f32; 2] = [32.0, 32.0];
+    pub const LABEL_HIT: [f32; 4] = [32.0, 32.0, 640.0, 112.0];
+    pub const AUTO_LABEL_POS: [f32; 2] = [32.0, 497.0];
+    pub const PAGE_IMAGE_POS: [f32; 2] = [704.0, 352.0];
     pub fn slot_rect(i: usize) -> [f32; 4] {
         let x = SLOT_X[i % 4];
         let y = SLOT_Y[i / 4];
@@ -154,11 +163,12 @@ pub mod subdir {
     }
 }
 
-/// 子目录界面族的确认框 `dlg/dyn*.png`（258x120，居中）与是/否按钮（59x59）。
+/// 子目录界面族的确认框 `dlg/dyn*.png`（258x120）与是/否按钮（59x59）。
 pub mod dlg {
-    pub const BOX: [f32; 4] = [511.0, 268.0, 769.0, 388.0];
-    pub const YES: [f32; 4] = [566.0, 396.0, 625.0, 455.0];
-    pub const NO: [f32; 4] = [655.0, 396.0, 714.0, 455.0];
+    /// 对话框居中；是/否按钮在框内 (40,52)/(164,52)，取自原程序数据段。
+    pub const BOX: [f32; 4] = [511.0, 300.0, 769.0, 420.0];
+    pub const YES: [f32; 4] = [551.0, 352.0, 610.0, 411.0];
+    pub const NO: [f32; 4] = [675.0, 352.0, 734.0, 411.0];
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Kind { Save, Overwrite, Load, Title, Exit }
     impl Kind {

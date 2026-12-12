@@ -253,6 +253,7 @@ pub struct Engine {
     pub auto_advance_every: Option<std::time::Duration>,
     pub exit_after: Option<std::time::Duration>,
     pub clicks_at: Vec<std::time::Duration>,
+    pub rclicks_at: Vec<std::time::Duration>,
     pub hovers_at: Vec<(std::time::Duration, f32, f32)>,
     pub save_at: Option<(std::time::Duration, PathBuf)>,
     cg_ani: Option<Rc<eden_formats::Ani>>,
@@ -268,6 +269,10 @@ pub struct Engine {
     active_context_menu: Option<RequestId>,
     pending_save_comment: Option<(RequestId, usize)>,
     game_menu: crate::gamemenu::GameMenu,
+    /// 子目录界面族的侧边菜单、右键菜单与画面确认框（有对应素材时代替 gameMenu 和平台菜单）。
+    side_menu: crate::subdir_ui::SideMenu,
+    rclick: Option<crate::subdir_ui::RClickMenu>,
+    confirm: Option<crate::subdir_ui::Confirm>,
     adv_mode: u8,
     skip_stopped_unread: bool,
     auto_ticks: u32,
@@ -470,6 +475,7 @@ impl Engine {
             auto_advance_every: None,
             exit_after: None,
             clicks_at: Vec::new(),
+            rclicks_at: Vec::new(),
             hovers_at: Vec::new(),
             save_at: None,
             cg_ani: None,
@@ -484,6 +490,9 @@ impl Engine {
             active_context_menu: None,
             pending_save_comment: None,
             game_menu: Default::default(),
+            side_menu: Default::default(),
+            rclick: None,
+            confirm: None,
             adv_mode: 0,
             skip_stopped_unread: false,
             auto_ticks: 0,
@@ -714,6 +723,8 @@ impl Engine {
             let cursor = self.cursor;
             let (dx, dy) = self.game_menu_offset();
             self.game_menu.tick_offset(allowed, cursor, prohibit, dx, dy);
+            let side_allowed = self.side_menu_allowed();
+            self.side_menu.tick(side_allowed);
             if self.game_menu.adv_stop {
                 self.game_menu.adv_stop = false;
                 self.adv_mode = 0;
@@ -1254,6 +1265,9 @@ impl Engine {
         self.message_panel_hidden = false;
         self.active_context_menu = None;
         self.pending_save_comment = None;
+        self.side_menu.hide_now();
+        self.rclick = None;
+        self.confirm = None;
         self.phase = Phase::Title {
             selection: 0,
             hover: None,
@@ -1567,7 +1581,7 @@ impl Engine {
             "Memories" => {
                 self.phase = Phase::Memories { hover: None };
             }
-            "Exit" => self.request_exit(),
+            "Exit" => self.ask_confirm(crate::subdir_ui::ConfirmAction::Exit),
             other => {
                 log::info!(
                     "标题菜单 {other}：Mosaic 属外传项（本篇无资产恒不可达）"
@@ -1820,6 +1834,174 @@ impl Engine {
             .or_else(|| vm.globals().get("prohibitSaveLoad"));
         v.is_some_and(|s| !s.is_empty() && s != "0")
     }
+    fn vm_flag(&self, name: &str) -> bool {
+        let Some(vm) = &self.vm else { return false };
+        let v = vm.locals().get(name).or_else(|| vm.globals().get(name));
+        v.is_some_and(|s| !s.is_empty() && s != "0")
+    }
+    /// 子目录界面族的侧边菜单素材（代替根目录 `gameMenu*.png`）。
+    fn has_side_menu(&self) -> bool {
+        !menu_asset_missing(&*self.resources, "sidemenu/baseAuto.png")
+            && !menu_asset_missing(&*self.resources, "sidemenu/baseSkip.png")
+    }
+    /// 子目录界面族的右键菜单素材（代替平台弹出菜单）。
+    fn has_rclick_menu(&self) -> bool {
+        ["rclick/base.png", "rclick/baseItems.png", "rclick/baseOver.png", "rclick/baseBlur.png"]
+            .iter()
+            .all(|name| !menu_asset_missing(&*self.resources, name))
+    }
+    fn has_dyn_dialog(&self) -> bool {
+        ["dlg/dynTitle.png", "dlg/dynExit.png", "dlg/dynYes.png", "dlg/dynNo.png"]
+            .iter()
+            .all(|name| !menu_asset_missing(&*self.resources, name))
+    }
+    fn side_menu_allowed(&self) -> bool {
+        self.backlog.is_none() && self.game_menu_allowed() && !self.vm_flag("prohibitSideMenu")
+    }
+    /// 右键菜单各行能否点。屏幕类选项只有桌面窗口有意义；帮助与官网需要平台能打开外部内容。
+    fn rclick_enabled(&self) -> [bool; 17] {
+        use crate::subdir_ui::{RcItem, RC_ITEMS};
+        let save_ok = !self.vm_prohibit_save();
+        let desktop = cfg!(not(any(target_os = "android", target_arch = "wasm32")));
+        RC_ITEMS.map(|item| match item {
+            RcItem::Panel => self.game_menu_allowed(),
+            RcItem::Backlog => self.vm.as_ref().is_some_and(|vm| !vm.backlog().is_empty()),
+            RcItem::Auto | RcItem::Skip | RcItem::Config | RcItem::Title | RcItem::Exit => true,
+            RcItem::QuickSave | RcItem::Save | RcItem::Load => save_ok,
+            RcItem::Fullscreen | RcItem::Windowed | RcItem::Help | RcItem::Website => desktop,
+            // 原程序的高精度缩放、抗锯齿开关和汉化说明在本实现里没有对应功能。
+            RcItem::HiRes | RcItem::Smoothing | RcItem::AboutPatch => false,
+        })
+    }
+    fn rclick_checked(&self) -> [bool; 17] {
+        use crate::subdir_ui::{RcItem, RC_ITEMS};
+        RC_ITEMS.map(|item| match item {
+            RcItem::Auto => self.adv_mode == 1,
+            RcItem::Skip => self.adv_mode == 2,
+            RcItem::Fullscreen => self.screen_mode.is_fullscreen(),
+            RcItem::Windowed => !self.screen_mode.is_fullscreen(),
+            _ => false,
+        })
+    }
+    fn rclick_command(&mut self, item: crate::subdir_ui::RcItem) {
+        use crate::subdir_ui::{ConfirmAction, RcItem};
+        self.rclick = None;
+        match item {
+            RcItem::Panel => self.context_menu_command(ContextMenuCommand::ToggleMessagePanel),
+            RcItem::Backlog => self.enter_backlog(),
+            RcItem::Auto => self.context_menu_command(ContextMenuCommand::ToggleAuto),
+            RcItem::Skip => self.context_menu_command(ContextMenuCommand::ToggleSkip),
+            RcItem::QuickSave => self.context_menu_command(ContextMenuCommand::QuickSave),
+            RcItem::Save => self.context_menu_command(ContextMenuCommand::Save),
+            RcItem::Load => self.context_menu_command(ContextMenuCommand::Load),
+            RcItem::Config => self.context_menu_command(ContextMenuCommand::Config),
+            RcItem::Fullscreen => self.context_menu_command(ContextMenuCommand::ScreenBorderless),
+            RcItem::Windowed => self.context_menu_command(ContextMenuCommand::ScreenWindowed),
+            RcItem::Help => self.context_menu_command(ContextMenuCommand::Help),
+            RcItem::Website => self.context_menu_command(ContextMenuCommand::Website),
+            RcItem::Title => self.ask_confirm(ConfirmAction::Title),
+            RcItem::Exit => self.ask_confirm(ConfirmAction::Exit),
+            RcItem::HiRes | RcItem::Smoothing | RcItem::AboutPatch => {}
+        }
+    }
+    fn side_command(&mut self, cmd: crate::subdir_ui::SideCmd) {
+        use crate::subdir_ui::{ConfirmAction, SideCmd};
+        if cmd.needs_save() && self.vm_prohibit_save() {
+            return;
+        }
+        match cmd {
+            SideCmd::AutoSkip => self.gamemenu_click(0),
+            SideCmd::QuickSave => self.gamemenu_click(1),
+            SideCmd::TextWindow => self.toggle_message_panel(),
+            SideCmd::Save => self.gamemenu_click(4),
+            SideCmd::Load => self.gamemenu_click(3),
+            SideCmd::System => self.gamemenu_click(2),
+            SideCmd::Title => self.ask_confirm(ConfirmAction::Title),
+        }
+    }
+    /// 回标题、退出先弹原生确认框；没有 `dlg\dyn*` 素材的作品维持原来的直接执行。
+    fn ask_confirm(&mut self, action: crate::subdir_ui::ConfirmAction) {
+        if self.has_dyn_dialog() {
+            self.adv_mode = 0;
+            self.confirm = Some(crate::subdir_ui::Confirm::new(action));
+        } else {
+            self.confirm_perform(action);
+        }
+    }
+    fn confirm_perform(&mut self, action: crate::subdir_ui::ConfirmAction) {
+        use crate::subdir_ui::ConfirmAction;
+        self.confirm = None;
+        self.rclick = None;
+        self.side_menu.hide_now();
+        match action {
+            ConfirmAction::Title => self.to_title(),
+            ConfirmAction::Exit => self.request_exit(),
+        }
+    }
+    /// 确认框和右键菜单打开时独占输入。返回 true 表示已处理。
+    fn handle_overlay_action(&mut self, input: Action) -> bool {
+        if !matches!(self.phase, Phase::Game | Phase::Title { .. }) {
+            self.confirm = None;
+            self.rclick = None;
+            return false;
+        }
+        if let Some(confirm) = &mut self.confirm {
+            match input {
+                Action::MouseMove { x, y } => {
+                    self.cursor = Some((x, y));
+                    confirm.pointer_moved(x, y);
+                }
+                Action::Click { .. } => {
+                    let (x, y) = self.cursor.unwrap_or((-1.0, -1.0));
+                    confirm.pressed(x, y);
+                }
+                Action::MouseRelease => {
+                    let (x, y) = self.cursor.unwrap_or((-1.0, -1.0));
+                    match confirm.released(x, y) {
+                        Some(true) => {
+                            let action = confirm.action;
+                            self.confirm_perform(action);
+                        }
+                        Some(false) => self.confirm = None,
+                        None => {}
+                    }
+                }
+                Action::Cancel | Action::RightClick => self.confirm = None,
+                Action::Advance => {
+                    let action = confirm.action;
+                    self.confirm_perform(action);
+                }
+                _ => {}
+            }
+            return true;
+        }
+        if self.rclick.is_some() {
+            let enabled = self.rclick_enabled();
+            let Some(menu) = &mut self.rclick else { return true };
+            match input {
+                Action::MouseMove { x, y } => {
+                    self.cursor = Some((x, y));
+                    menu.pointer_moved(x, y, &enabled);
+                }
+                Action::Click { .. } => {
+                    let (x, y) = self.cursor.unwrap_or((-1.0, -1.0));
+                    if menu.pressed(x, y, &enabled).is_err() {
+                        self.rclick = None;
+                    }
+                }
+                Action::MouseRelease => {
+                    let (x, y) = self.cursor.unwrap_or((-1.0, -1.0));
+                    if let Some(item) = menu.released(x, y, &enabled) {
+                        self.rclick_command(item);
+                    }
+                }
+                Action::Cancel | Action::RightClick => self.rclick = None,
+                _ => {}
+            }
+            return true;
+        }
+        false
+    }
     pub(crate) fn save_dir() -> std::path::PathBuf {
         SAVE_DIR.get_or_init(resolve_save_dir).clone()
     }
@@ -1971,6 +2153,9 @@ impl Engine {
             }
             (input, _) => input,
         };
+        if self.handle_overlay_action(input) {
+            return;
+        }
         let hd_ui = self.is_hd_ui();
         let title_hits = self.resolve_title_assets().hits;
         let memories_subdir = self.resolve_memories_assets().subdir;
@@ -2570,6 +2755,13 @@ impl Engine {
                         return;
                     }
                 }
+                if self.has_side_menu() {
+                    let allowed = self.side_menu_allowed();
+                    if !self.side_menu.pressed(x, y, allowed) && select_count.is_none() {
+                        self.game_advance_click();
+                    }
+                    return;
+                }
                 let allowed = self.game_menu_allowed();
                 let prohibit = self.vm_prohibit_save();
                 match self.game_menu.mouse_offset(x, y, true, allowed, prohibit, gm_dx, gm_dy) {
@@ -2598,6 +2790,12 @@ impl Engine {
                         }
                         return;
                     }
+                }
+                if self.has_side_menu() {
+                    if let Some(cmd) = self.side_menu.released(x, y) {
+                        self.side_command(cmd);
+                    }
+                    return;
                 }
                 let allowed = self.game_menu_allowed();
                 let prohibit = self.vm_prohibit_save();
@@ -2654,6 +2852,11 @@ impl Engine {
                 self.cursor = Some((x, y));
                 if let Some(RunState::AwaitSelect { choices }) = self.vm.as_ref().map(|v| v.state()) {
                     self.select_hover = select_hit_test(lw, lh, choices.len(), x, y);
+                }
+                if self.has_side_menu() {
+                    let allowed = self.side_menu_allowed();
+                    self.side_menu.pointer_moved(x, y, allowed);
+                    return;
                 }
                 let allowed = self.game_menu_allowed();
                 let prohibit = self.vm_prohibit_save();
@@ -2783,6 +2986,11 @@ impl Engine {
             || self.backlog.is_some() || self.scene.borrow().movie.is_some()
             || self.vm.as_ref().is_some_and(|vm| vm.pragma_enabled("disable_control"))
         {
+            return;
+        }
+        if self.has_rclick_menu() {
+            self.side_menu.hide_now();
+            self.rclick = Some(crate::subdir_ui::RClickMenu::open(self.cursor, self.logical_w, self.logical_h));
             return;
         }
         let request_id = self.next_platform_request_id();
@@ -3265,6 +3473,10 @@ impl Engine {
                     }
                 }
             }
+        }
+        while self.rclicks_at.first().is_some_and(|t| *t <= now) {
+            self.rclicks_at.remove(0);
+            self.handle_action(Action::RightClick);
         }
         loop {
             let next_hover = self.hovers_at.first().map(|(t, _, _)| *t);
@@ -3971,7 +4183,7 @@ impl Engine {
                 let slot_text = |atlas: &mut GlyphAtlas, glyphs: &mut Vec<GlyphQuad>, slot: &crate::saveload::SaveSlot, r: [f32; 4], size: f32| {
                     let mut text = slot.timestamp.clone();
                     if !slot.comment.is_empty() {
-                        if !text.is_empty() { text.push('\n'); }
+                        if !text.is_empty() { text.push_str("\\n"); }
                         text.push_str(&slot.comment);
                     }
                     let quads = layout_ex(atlas, vp, &text, &TextBox { ox: 0.0, oy: 0.0, rect: r }, size, 4.0, [0.15, 0.15, 0.2, a], false, 0, None).quads;
@@ -3980,20 +4192,20 @@ impl Engine {
                 for (i, slot) in menu.slots.iter().enumerate() {
                     let r = sd::slot_rect(i);
                     if slot.exists {
-                        sprites2.push(SpriteDraw { image: slot.thumb.to_string_lossy().into_owned(), rect: [r[0], r[1], sd::THUMB_W, sd::SLOT_H], uv: [0.0, 0.0, 1.0, 1.0], color: ac });
-                        slot_text(&mut self.atlas, &mut glyphs2, slot, [r[0] + sd::THUMB_W + 6.0, r[1] + 6.0, r[2] - 4.0, r[3]], 15.0);
+                        sprites2.push(SpriteDraw { image: slot.thumb.to_string_lossy().into_owned(), rect: [r[0] + sd::THUMB_OFF[0], r[1] + sd::THUMB_OFF[1], sd::THUMB_W, sd::THUMB_H], uv: [0.0, 0.0, 1.0, 1.0], color: ac });
+                        slot_text(&mut self.atlas, &mut glyphs2, slot, [r[0] + sd::TEXT_OFF[0], r[1] + sd::TEXT_OFF[1], r[2] - 6.0, r[3]], 15.0);
                     }
                     if hover == 100 + i as u8 || menu.selection == i as i32 {
-                        sprites2.push(sheet_part(&item_over, [r[0] - 3.0, r[1] - 3.0, r[0] + sd::THUMB_W + 3.0, r[3] + 3.0], lw, lh, a));
+                        sprites2.push(sheet_part(&item_over, r, lw, lh, a));
                     }
                 }
                 if load {
                     for (i, (_, slot)) in menu.autos.iter().enumerate() {
                         let r = sd::auto_rect(i);
-                        sprites2.push(SpriteDraw { image: slot.thumb.to_string_lossy().into_owned(), rect: [r[0], r[1], sd::AUTO_THUMB_W, sd::AUTO_H], uv: [0.0, 0.0, 1.0, 1.0], color: ac });
-                        slot_text(&mut self.atlas, &mut glyphs2, slot, [r[0] + sd::AUTO_THUMB_W + 5.0, r[1] + 4.0, r[2] - 3.0, r[3]], 13.0);
+                        sprites2.push(SpriteDraw { image: slot.thumb.to_string_lossy().into_owned(), rect: [r[0] + sd::AUTO_THUMB_OFF[0], r[1] + sd::AUTO_THUMB_OFF[1], sd::AUTO_THUMB_W, sd::AUTO_THUMB_H], uv: [0.0, 0.0, 1.0, 1.0], color: ac });
+                        slot_text(&mut self.atlas, &mut glyphs2, slot, [r[0] + sd::AUTO_TEXT_OFF[0], r[1] + sd::AUTO_TEXT_OFF[1], r[2] - 4.0, r[3]], 13.0);
                         if hover == 120 + i as u8 {
-                            sprites2.push(sheet_part("saveload/loadItemOver.png", [r[0] - 3.0, r[1] - 3.0, r[0] + sd::AUTO_THUMB_W + 3.0, r[3] + 3.0], lw, lh, a));
+                            sprites2.push(sheet_part("saveload/loadItemOver.png", r, lw, lh, a));
                         }
                     }
                 }
@@ -4974,7 +5186,7 @@ impl Engine {
                 if self.scene.borrow().movie.is_some() {
                     self.push_movie_subtitles(vp, &mut sprites2, &mut glyphs2);
                 }
-                if self.backlog.is_none() && self.scene.borrow().movie.is_none() {
+                if self.backlog.is_none() && self.scene.borrow().movie.is_none() && !self.has_side_menu() {
                     let play_mode = self.settings.borrow().play_mode;
                     if let Some((rect, a)) = self.game_menu.back_draw_offset(gm_dx, gm_dy) {
                         let base = if play_mode != 0 {
@@ -5034,6 +5246,7 @@ impl Engine {
                 }
             }
         }
+        self.push_subdir_overlays(&mut sprites2);
         if let Some(stage) = stage {
             // 铺满排版区的背景仍铺满画布，其余按比例摆放。
             let canvas = [0.0, 0.0, self.logical_w, self.logical_h];
@@ -5434,6 +5647,61 @@ fn push_wrapped(sprites: &mut Vec<SpriteDraw>, mut s: SpriteDraw, offset: i64) {
         sprites.push(left);
     }
     sprites.push(s);
+}
+impl Engine {
+    /// 子目录界面族的侧边菜单、右键菜单与确认框，画在最上层。
+    fn push_subdir_overlays(&self, sprites: &mut Vec<SpriteDraw>) {
+        use crate::subdir_ui::{RClickMenu, RC_CHECK_OFF_X, RC_CHECK_ON_X, RC_CHECK_X, RC_ROW_Y, RC_SIZE, SIDE_ITEMS, SIDE_POS, SIDE_SIZE};
+        let part = |image: &str, origin: [f32; 2], size: [f32; 2], r: [f32; 4], a: f32| SpriteDraw {
+            image: image.into(),
+            rect: [origin[0] + r[0], origin[1] + r[1], r[2] - r[0], r[3] - r[1]],
+            uv: [r[0] / size[0], r[1] / size[1], (r[2] - r[0]) / size[0], (r[3] - r[1]) / size[1]],
+            color: [a; 4],
+        };
+        if matches!(self.phase, Phase::Game) && self.side_menu.visible() && self.has_side_menu() {
+            let a = self.side_menu.progress();
+            let origin = self.side_menu.origin();
+            let base = if self.settings.borrow().play_mode != 0 { "sidemenu/baseAuto.png" } else { "sidemenu/baseSkip.png" };
+            sprites.push(part(base, origin, SIDE_SIZE, [0.0, 0.0, SIDE_SIZE[0], SIDE_SIZE[1]], a));
+            if let Some(i) = self.side_menu.hover {
+                let r = SIDE_ITEMS[i];
+                let local = [r[0] - SIDE_POS[0], r[1] - SIDE_POS[1], r[2] - SIDE_POS[0], r[3] - SIDE_POS[1]];
+                sprites.push(part("sidemenu/over.png", origin, SIDE_SIZE, local, a));
+            }
+        }
+        if let Some(menu) = &self.rclick {
+            let enabled = self.rclick_enabled();
+            let checked = self.rclick_checked();
+            let origin = menu.origin;
+            sprites.push(part("rclick/base.png", origin, RC_SIZE, [0.0, 0.0, RC_SIZE[0], RC_SIZE[1]], 1.0));
+            let check = |sprites: &mut Vec<SpriteDraw>, x: f32, y: f32| {
+                sprites.push(SpriteDraw {
+                    image: "rclick/checkmark.png".into(),
+                    rect: [origin[0] + x, origin[1] + y, 32.0, 32.0],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: [1.0; 4],
+                });
+            };
+            for i in 0..RC_ROW_Y.len() {
+                let image = if !enabled[i] {
+                    "rclick/baseBlur.png"
+                } else if menu.hover == Some(i) {
+                    "rclick/baseOver.png"
+                } else {
+                    "rclick/baseItems.png"
+                };
+                sprites.push(part(image, origin, RC_SIZE, RClickMenu::row_local(i), 1.0));
+                if checked[i] {
+                    check(sprites, RC_CHECK_X, RC_ROW_Y[i]);
+                }
+            }
+            let x = if self.message_panel_hidden { RC_CHECK_OFF_X } else { RC_CHECK_ON_X };
+            check(sprites, x, RC_ROW_Y[0]);
+        }
+        if let Some(confirm) = &self.confirm {
+            push_dyn_dialog(sprites, confirm.kind, confirm.hover, self.logical_w, self.logical_h, 1.0);
+        }
+    }
 }
 fn save_load_base(menu: &SaveLoadMenu) -> &'static str {
     if menu.subdir {

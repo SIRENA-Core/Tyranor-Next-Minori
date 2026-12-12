@@ -26,6 +26,7 @@ pub mod scene;
 pub mod settings;
 pub mod stage_fx;
 pub mod storage;
+pub mod subdir_ui;
 pub mod vfs;
 pub mod video;
 #[cfg(target_os = "android")]
