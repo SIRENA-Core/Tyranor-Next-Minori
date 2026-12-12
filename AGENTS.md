@@ -4,10 +4,10 @@
 
 ## 当前状态（先读）
 
-- Android 宿主已实现；已有 MuMu Android 15 / x86_64 的核心流程实测，范围见 `docs/validation.md`。完整通关、真实 PAZ v0 游戏与 ARM64 真机仍待验证。
-- 标准启动协议（`PROTOCOL_VERSION=1`）与 `SETTINGS_JSON` 已在 MuMu x86_64 上用 `am start` 实测。TYN 主 App 已验证《夏空的英仙座》的启动与屏上快捷栏设置下发。
+- Android 宿主已实现；已有 MuMu Android 15 / x86_64 的 9 部作品核心流程与界面实测，范围见 `docs/validation.md`。完整通关、真实 PAZ v0 游戏与 ARM64 真机仍待验证。
+- 标准启动协议（`PROTOCOL_VERSION=1`）与 `SETTINGS_JSON` 已在 MuMu x86_64 上用 `am start` 实测。TYN 主 App（`origin/main`）已验证 9 部样本的目录扫描识别，并实测拉起《夏空的英仙座》（含快捷栏设置下发）、`ef` 两作、《TRINOLINE: GENESIS》与《魔女爱丽丝 STORY #01 / #02》。
 - 只报告实际执行过的构建、单测与运行检查；不得把已实现或已编译等同于兼容性验证，也不得把局部通过宣传为完整兼容。
-- 新增已验证作品时，在 `README.md`「已验证样本」里写明原版（日文版）发售日（YYYY-MM-DD），按年分组、年份和组内日期升序插入；体验版、附录盘按自己的公开发布日期排。`docs/validation.md` 的作品列用同一顺序。改完运行 `python tools/check-samples-order.py`。
+- 新增已验证作品时，在 `README.md`「已验证样本」里写明原版发售日（YYYY-MM-DD）、三语名（中文名 / 英文名 / 日文名）与非空的「版本」列（写清官方/发行商/汉化组具体名称，未核实来源的注明“未确认”），按年分组、年份和组内日期升序插入；体验版、附录盘或海外独发章节按自己的公开发布日期排。`docs/validation.md` 的作品列用同一顺序。改完运行 `python tools/check-samples-order.py`（CI 会同时校验排序与「版本」列非空）。
 - 运行结论必须注明模拟器或真机、语言与推进范围；没有证据就写「待验证」。
 - **新作品进「已验证样本」的门槛**：先在 TYN（当前 `origin/main` 构建的包）里扫描该游戏目录，确认被识别为 Minori，再从 TYN 启动进游戏（有汉化的默认进汉化版），之后才能写进 README 样本表和 `docs/validation.md`。体验版、汉化目录和多余文件不得导致误识别或漏识别。识别失败时，在记录里写明是 TYN 的 `EngineScanner` 还是 `MinoriPazProbe` 的哪条规则没过；TYN 侧的修复走主 App 仓库，不在本仓库改。只用 `am start` 直接启动跑通的作品，只能写成「宿主可运行，TYN 识别待验证」。
 

@@ -4,7 +4,13 @@
 
 ## 来源
 
-密钥和资源口令表来自 [GARbro Formats.dat](https://github.com/morkt/GARbro/blob/8ad1c652c6f73e18c611bf6e8a7d09d881876375/ArcFormats/Resources/Formats.dat)（数据库版本 148），《永不落幕的前奏诗 序曲》的方案另按原版程序核对。全部收录在 `crates/formats/src/paz_schemes.rs`。`ef - the first tale` 不在该库中，其密钥和口令是从游戏自带可执行文件的密钥表读出的（索引密钥与数据密钥各 10 行，按字节取负存放）。算法参考 [Musica/ArcPAZ.cs](https://github.com/morkt/GARbro/blob/master/ArcFormats/Musica/ArcPAZ.cs)。本仓库不包含游戏脚本、图片、声音或存档。
+密钥和资源口令表主要来自 [GARbro Formats.dat](https://github.com/morkt/GARbro/blob/8ad1c652c6f73e18c611bf6e8a7d09d881876375/ArcFormats/Resources/Formats.dat)（数据库版本 148），其余未收录方案依据对应作品自带可执行文件分析补充，全部收录在 `crates/formats/src/paz_schemes.rs`：
+
+- `ef - the first tale`：密钥与口令从游戏自带可执行文件的密钥表读出（索引密钥与数据密钥各 10 行，按字节取负存放）。
+- 《永不落幕的前奏诗 序曲》（BugBug 附录）：方案按原版程序核对。
+- 《魔女爱丽丝 STORY #01 / #02》官方中文版（`sppl1_en.exe` / `sppl2_en.exe`）：两章共用同一套密钥方案；32 字节索引/数据密钥按字节取负存放在 `.data` 段，4 个资源口令在可执行文件中以同目录 `.chm` 文件名为密钥经 RC4 加密存放，静态逆向解密得到明文口令后收录。
+
+算法参考 [Musica/ArcPAZ.cs](https://github.com/morkt/GARbro/blob/master/ArcFormats/Musica/ArcPAZ.cs)。本仓库不包含游戏脚本、图片、声音、字体或存档。
 
 ## 档案版本
 
@@ -18,17 +24,18 @@
 - 分卷：`.paz` 后接连续的 `.pazA`–`.pazZ`，遇到第一个缺卷停止；按总长度校验，只读请求到的范围。浏览器端不支持分卷挂载。
 - 选方案：用已收录的密钥逐个试解索引，并校验结构和条目边界，不按前缀白名单拒绝。头部异或字节为 0 时先按明文方案试解（另要求条目名不含控制字符、数据不落在索引里）。解不开时报错并带上封包前缀。
 - 外层整文件加密：原始头部不像 PAZ 时，用已收录的外层口令逐个试解开头 36 字节，解出的头部像 PAZ 才采用，之后对所有读取透明解密。
-- 资源名：派生密钥用小写文件名的 CP932 字节（无法表示时回退 UTF-8）。
+- 资源名：派生密钥用小写文件名的 CP932 字节（无法表示时回退 UTF-8）；`.inc` 等脚本包含文件（如 `TRINOLINE: GENESIS` 的 `recall.inc`）按脚本资源类型同等解密。
 
-## 汉化数据
+## 汉化数据与字体
 
 | 形态 | 说明 |
 | --- | --- |
 | `*_cn.paz` / `cn*.paz` | 按条目覆盖原档，缺的回退原版；`bg` 可以是 FUYINPAK 背景包 |
 | `{group}{N}_cn.paz`（N=1..9） | 引擎编号补丁包的汉化版，按条目覆盖，编号大的优先，排在 `*_cn.paz` 之后。可以是明文 PAZ，也可以套外层整文件加密 |
 | `name.acr` | 姓名表，随汉化 PAZ 一起加载 |
-| 原生中文版 + `*_cn` 子目录 | 根目录脚本本身是 GBK 文本（抽样 GB2312 双字节占绝大多数）时按中文版处理；名字以 `_cn` 结尾、内含同名 PAZ 的一级子目录（如 `r18_cn`）作附加内容覆盖层，同名条目优先。脚本里的 `[e]` / `[j]` 行前缀取 `[e]` 一侧 |
+| 原生 / 官方中文版与 `*_cn` 子目录 | 根目录脚本本身是中文文本（如 `ef - the first tale.`、`すぴぱら STORY #01 / #02` 官方中文版、覆盖式汉化版 `TRINOLINE: GENESIS`）时直接按中文版处理；名字以 `_cn` 结尾、内含同名 PAZ 的一级子目录（如 `r18_cn`）作附加内容覆盖层，同名条目优先。脚本里的 `[e]` / `[j]` 行前缀默认取 `[e]`，可在设置页切换 |
 | `.mys`（MoleBox / STELPACK） | 根目录唯一一个；从同目录或一级子目录的 PE 容器、ZIP 里静态读出目录密钥，不执行任何 Windows 程序 |
+| 游戏自带字体（`plugin/*.font`） | 运行时自动探测游戏目录 `plugin/` 下的 TrueType/OpenType 字体（如《魔女爱丽丝 STORY #01 / #02》官方中文版自带的 `sppl_font.font`，为 SIL OFL 1.1 授权的 Noto Sans SC Medium）并优先用于正文渲染；仓库本身不收录游戏字体 |
 
 ## 编号补丁包
 
@@ -44,21 +51,31 @@
 - `EF_Chinese_B.ta` 是改名的 TrueType 字体（内部名 SimHei 3.02，含点阵表），汉化程序通过 `AddFontResourceA` 和 `CreateFontA` 钩子用它显示中文。宿主用内置中文字体显示，不读这个文件。
 - `汉化补丁` 目录里是补丁安装包的压缩备份，已经打进游戏目录，运行时不用；`注册表恢复.exe` 只写 Windows 注册表。
 
+## TRINOLINE: GENESIS 汉化硬盘版
+
+以下结论来自对测试样本目录本身的分析：
+
+- 民间硬盘版补丁直接以中文版 `scr.paz`、`sys.paz` 及替换后的 `genesis_cn_patch.exe` 覆盖原版文件，目录内不含日文原版 `scr.paz` / `sys.paz` 备份（`genesis_bak.mai` 为原程序壳备份，补丁备份压缩包内仅含补丁本身）。
+- 封包仍沿用原版 `Trinoline: Genesis` PAZ v2 密钥方案，含 `bg.pazA`、`st.pazA` 分卷。
+- 因此宿主自动按中文版启动，且无法在无日文原版封包的目录里切回日文。
+
 ## 收录的方案
 
-“已验证”指在 MuMu `x86_64` 上做过原版和汉化的功能检查，不是通关。
+“已验证”指在 MuMu `x86_64` 上做过功能与界面检查且已在 TYN 扫描识别并拉起，不代表完整通关。
 
 | 作品 / 版本标识 | PAZ 版本 | 状态 |
 | --- | --- | --- |
-| eden\* | 1 | 已验证 |
-| Natsuzora no Perseus | 2 | 已验证 |
-| Soreyori no Prologue | 2 | 已验证 |
-| Soreyori no Prologue [BugBug] | 2 | 已验证 |
+| ef - the first tale | 1 | 已验证（MangaGamer 全年龄版底座简体中文版，含 `r18_cn`）；密钥与口令来自游戏自带 exe 密钥表 |
+| ef - the latter tale | 1 | 已验证（官方日文版与音羽教会 V3.5 汉化版）；汉化封包为明文 PAZ 加外层整文件加密 |
+| eden\* | 1 | 已验证（官方日文版与音羽教会 v1.0 汉化版） |
+| Supipara - Chapter 01/02 (sppl_en) | 2 | 已验证（STORY #01 / #02 官方中文版共用）；密钥取负存放，资源口令经 `.chm` 文件名 RC4 解密 |
+| Natsuzora no Perseus | 2 | 已验证（官方日文版与 `.mys` 汉化版） |
+| Soreyori no Prologue | 2 | 已验证（官方日文版与 `cn*.paz` 汉化版） |
+| Soreyori no Prologue [BugBug] | 2 | 已验证（BugBug 附录官方日文版与 `cn*.paz` 汉化版） |
+| Trinoline: Genesis | 2 | 已验证（覆盖式民间汉化硬盘版） |
 | Haru no Ashioto | 0 | 只收录，未实测 |
 | Sakura no Sakukoro | 0 | 只收录，未实测 |
-| ef - the first tale | 1 | MuMu x86_64 摸底（原生中文版），未走完整流程；密钥与口令来自游戏自带 exe 的密钥表，不在 GARbro 库里 |
-| ef - the latter tale | 1 | MuMu x86_64 摸底（日文原版与汉化版），未走完整流程；汉化封包为明文 PAZ 加外层整文件加密，见上文 |
-| eden\* PLUS+MOSAIC | 1 | 只收录，未实测 |
+| eden\* PLUS+MOSAIC | 1 | 只收录（随 eden\* 本篇共存测试），未独立实测 |
 | Mashiro Iro Symphony | 1 | 只收录，未实测 |
 | Riddle Garden | 1 | 只收录，未实测 |
 | Steal My Heart ~Rhapsody of moonlight~ | 1 | 只收录，未实测 |
@@ -67,10 +84,9 @@
 | Sono Hi no Kemono ni wa [Trial] | 1 | 只收录，未实测 |
 | Sono Hi no Kemono ni wa | 2 | 只收录，未实测 |
 | Tsumi no Hikari Rendezvous | 2 | 只收录，未实测 |
-| Supipara Story #01 - Spring Has Come! | 2 | 只收录，未实测 |
+| Supipara Story #01 - Spring Has Come! | 2 | 只收录（日文原版方案），未实测 |
 | 12 no Tsuki no Eve | 2 | 只收录，未实测 |
 | Trinoline | 2 | 只收录，未实测 |
-| Trinoline: Genesis | 2 | 只收录，未实测 |
 
 ## 诊断工具
 
@@ -97,4 +113,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 IN THE SOFTWARE.
-

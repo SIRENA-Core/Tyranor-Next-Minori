@@ -427,7 +427,7 @@ pub enum CharCmd {
     },
     Movie { target: String, file: String },
     /// `.char seq <id> <t|f> <帧数> <每秒帧数> <保留>`：立绘图按 `名字_0001.png` 起的连号逐帧循环播放；
-    /// 第二个参数首字母为 `t`/`T` 才播放，其它值停止（Supipara 英文版 0x44f1a6 解析、0x411bb0 执行）。
+    /// 第二个参数首字母为 `t`/`T` 才播放，其它值停止（`sppl1_en.exe` 0x44f1a6 解析、0x411bb0 执行）。
     Seq { id: i64, play: bool, count: i64, fps: i64, reserved: i64 },
     Other { subcmd: String, args: Vec<Arg> },
 }
@@ -1172,7 +1172,7 @@ fn parse_line(line: &str) -> NodeKind {
             None if matches!(tag, ".message" | "pwanel") => NodeKind::NoOp(NoOp {
                 kind: NoOpKind::Unregistered(line.to_string()),
             }),
-            // 不带参数的 `.playSE`：原程序的参数解析见到 0 个参数直接返回失败（Supipara 英文版
+            // 不带参数的 `.playSE`：原程序的参数解析见到 0 个参数直接返回失败（`sppl1_en.exe`
             // 0x4530c5），加载循环不检查返回值，这一行等于不存在。
             None if tag.starts_with("playSE") && args_str.trim().is_empty() => NodeKind::NoOp(NoOp {
                 kind: NoOpKind::Unregistered(line.to_string()),
