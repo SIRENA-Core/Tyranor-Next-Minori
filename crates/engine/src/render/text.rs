@@ -321,6 +321,14 @@ pub struct TextOut {
 pub fn visible_chars(text: &str) -> usize {
     body_tokens(text).iter().map(|s| s.len()).sum()
 }
+/// 去掉控制符和注音后的正文，换行折成空格。
+pub fn plain_text(text: &str) -> String {
+    body_tokens(text)
+        .iter()
+        .map(|seg| seg.iter().map(|t| t.c).collect::<String>())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 /// 正文里 `\p`（点击后接着显示）前面的可见字数，按出现顺序。
 pub fn pause_points(text: &str) -> Vec<usize> {
     let mut out = Vec::new();

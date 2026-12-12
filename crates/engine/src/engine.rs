@@ -871,14 +871,18 @@ impl Engine {
         let mut save_comment_request = None;
         let mut delete_slot_request = None;
         let mut sl_finish: Option<(u8, i32, Option<usize>, Option<String>, bool)> = None;
+        let mut sl_file: Option<String> = None;
+        let mut sl_subdir = false;
         if let Phase::SaveLoad(menu) = &mut self.phase {
             menu.tick();
             save_comment_request = menu.take_save_comment_request();
             delete_slot_request = menu.take_delete_request();
             if menu.dead {
+                sl_subdir = menu.subdir;
+                sl_file = menu.pending_file.take();
                 sl_finish = Some((
                     menu.mode,
-                    menu.page as i32,
+                    if menu.subdir { menu.page as i32 + 1 } else { menu.page as i32 },
                     menu.pending,
                     menu.pending_comment.take(),
                     menu.from_game,
@@ -915,10 +919,25 @@ impl Engine {
             } else {
                 self.to_title();
             }
+            if let Some(stem) = sl_file {
+                let path = Self::save_dir().join(format!("{stem}.sav"));
+                if let Err(err) = self.load(&path) {
+                    log::error!("读档失败 {}: {err:?}", path.display());
+                    self.to_title();
+                }
+            }
             if let Some(abs) = pending {
                 let path = crate::saveload::slot_file(abs, "sav");
                 if mode == 0 {
-                    let comment = pending_comment.unwrap_or_default();
+                    // 子目录界面不弹注释输入框，存档注释取当前这句正文的开头。
+                    let comment = pending_comment.unwrap_or_else(|| {
+                        if !sl_subdir {
+                            return String::new();
+                        }
+                        self.scene.borrow().message.as_ref().map_or_else(String::new, |m| {
+                            crate::render::text::plain_text(&m.body).chars().take(40).collect()
+                        })
+                    });
                     if let Err(err) = self.save_to(&path, &comment) {
                         log::error!("存档失败 {}: {err:?}", path.display());
                     }
@@ -1818,6 +1837,11 @@ impl Engine {
             )
         };
         menu.family = self.ui_family();
+        if !menu_asset_missing(&*self.resources, "saveload/loadScreen.png")
+            && !menu_asset_missing(&*self.resources, "saveload/thumbAreaBase.png")
+        {
+            menu.use_subdir();
+        }
         // 缺整页底图时按标准坐标自绘（小画布由 fallback_stage 缩放）。
         if menu.family == UiFamily::Classic && menu_asset_missing(&*self.resources, save_load_base(&menu))
         {
@@ -2035,7 +2059,11 @@ impl Engine {
             (Phase::SaveLoad(menu), Action::Click { click_count }) => {
                 if menu.is_active() {
                     if let Some((x, y)) = self.cursor {
-                        let cmd = crate::saveload::hit_cmd_for(menu.family, x, y);
+                        let cmd = if menu.subdir {
+                            crate::saveload::subdir::hit(menu.mode != 0, menu.confirm.is_some(), x, y)
+                        } else {
+                            crate::saveload::hit_cmd_for(menu.family, x, y)
+                        };
                         menu.pointer_press(cmd, click_count);
                     }
                 }
@@ -2044,7 +2072,11 @@ impl Engine {
                 if menu.is_active() {
                     let cmd = self
                         .cursor
-                        .map(|(x, y)| crate::saveload::hit_cmd_for(menu.family, x, y))
+                        .map(|(x, y)| if menu.subdir {
+                            crate::saveload::subdir::hit(menu.mode != 0, menu.confirm.is_some(), x, y)
+                        } else {
+                            crate::saveload::hit_cmd_for(menu.family, x, y)
+                        })
                         .unwrap_or(0);
                     menu.pointer_release(cmd);
                 }
@@ -2091,13 +2123,14 @@ impl Engine {
             }
             (Phase::SaveLoad(menu), Action::HomeKey) => {
                 if menu.is_active() {
-                    let first = if menu.mode == 0 { 1 } else { 0 };
+                    let first = menu.first_page();
                     menu.jump_page(first);
                 }
             }
             (Phase::SaveLoad(menu), Action::EndKey) => {
                 if menu.is_active() {
-                    menu.jump_page(9)
+                    let last = menu.last_page();
+                    menu.jump_page(last)
                 }
             }
             (Phase::Memories { hover }, Action::MouseMove { x, y }) => {
@@ -3709,7 +3742,7 @@ impl Engine {
             sprites.push(SpriteDraw {
                 image: FINDER_DIGITS.into(),
                 rect: [x, y, cw, ch],
-                uv: [0.0, v0, 1.0, v0 + 1.0 / rows],
+                uv: [0.0, v0, 1.0, 1.0 / rows],
                 color: [1.0; 4],
             });
         }
@@ -3877,6 +3910,95 @@ impl Engine {
                             hits[i], label, item.unwrap_or(*selection) == i && enabled,
                             if enabled { alpha } else { alpha * 0.45 });
                     }
+                }
+            }
+            Phase::SaveLoad(menu) if menu.subdir => {
+                use crate::saveload::subdir as sd;
+                let a = menu.alpha();
+                let ac = [a; 4];
+                let m = if menu.mode == 0 { "save" } else { "load" };
+                let load = menu.mode != 0;
+                let hover = self.cursor.map_or(0, |(x, y)| sd::hit(load, menu.confirm.is_some(), x, y));
+                for name in [format!("saveload/{m}DefaultBackground.png"), format!("saveload/{m}Screen.png"), format!("saveload/{m}Text.png")] {
+                    sprites2.push(SpriteDraw { image: name, rect: [0.0, 0.0, lw, lh], uv: [0.0, 0.0, 1.0, 1.0], color: ac });
+                }
+                let text_over = format!("saveload/{m}TextOver.png");
+                // 当前页与悬停的页码、翻页按钮取 *TextOver 的同位置。
+                let mut lit: Vec<[f32; 4]> = vec![sd::page_rect(menu.page)];
+                match hover {
+                    2 => lit.push(sd::PREV),
+                    3 => lit.push(sd::NEXT),
+                    4 => lit.push(sd::RETURN),
+                    c @ 40..=59 => lit.push(sd::page_rect(usize::from(c - 40))),
+                    _ => {}
+                }
+                for r in lit {
+                    sprites2.push(sheet_part(&text_over, r, lw, lh, a));
+                }
+                if load {
+                    let (label, label_over) = if menu.page == sd::QUICK_PAGE {
+                        ("saveload/loadQuick.png", "saveload/loadQuickOver.png")
+                    } else {
+                        ("saveload/loadUser.png", "saveload/loadUserOver.png")
+                    };
+                    let label = if hover == 60 { label_over } else { label };
+                    if let Some(img) = self.resources.request_image(label).ready() {
+                        let (w, h) = img.logical_size();
+                        sprites2.push(SpriteDraw { image: label.into(), rect: [sd::LABEL_POS[0], sd::LABEL_POS[1], w, h], uv: [0.0, 0.0, 1.0, 1.0], color: ac });
+                    }
+                    if (120..125).contains(&hover) {
+                        if let Some(img) = self.resources.request_image("saveload/loadAutoOver.png").ready() {
+                            let (w, h) = img.logical_size();
+                            sprites2.push(SpriteDraw { image: "saveload/loadAutoOver.png".into(), rect: [sd::AUTO_LABEL_POS[0], sd::AUTO_LABEL_POS[1], w, h], uv: [0.0, 0.0, 1.0, 1.0], color: ac });
+                        }
+                    }
+                }
+                let page_img = format!("saveload/page{:02}.png", menu.page + 1);
+                if let Some(img) = self.resources.request_image(&page_img).ready() {
+                    let (w, h) = img.logical_size();
+                    sprites2.push(SpriteDraw { image: page_img, rect: [sd::PAGE_IMAGE_POS[0], sd::PAGE_IMAGE_POS[1], w, h], uv: [0.0, 0.0, 1.0, 1.0], color: ac });
+                }
+                sprites2.push(SpriteDraw {
+                    image: "saveload/thumbAreaBase.png".into(),
+                    rect: [0.0, sd::THUMB_AREA_Y, lw, 200.0],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color: ac,
+                });
+                if load {
+                    sprites2.push(SpriteDraw { image: "saveload/loadAthumbBase.png".into(), rect: [0.0, 0.0, lw, lh], uv: [0.0, 0.0, 1.0, 1.0], color: ac });
+                }
+                let item_over = format!("saveload/{m}ItemOver.png");
+                let slot_text = |atlas: &mut GlyphAtlas, glyphs: &mut Vec<GlyphQuad>, slot: &crate::saveload::SaveSlot, r: [f32; 4], size: f32| {
+                    let mut text = slot.timestamp.clone();
+                    if !slot.comment.is_empty() {
+                        if !text.is_empty() { text.push('\n'); }
+                        text.push_str(&slot.comment);
+                    }
+                    let quads = layout_ex(atlas, vp, &text, &TextBox { ox: 0.0, oy: 0.0, rect: r }, size, 4.0, [0.15, 0.15, 0.2, a], false, 0, None).quads;
+                    glyphs.extend(quads);
+                };
+                for (i, slot) in menu.slots.iter().enumerate() {
+                    let r = sd::slot_rect(i);
+                    if slot.exists {
+                        sprites2.push(SpriteDraw { image: slot.thumb.to_string_lossy().into_owned(), rect: [r[0], r[1], sd::THUMB_W, sd::SLOT_H], uv: [0.0, 0.0, 1.0, 1.0], color: ac });
+                        slot_text(&mut self.atlas, &mut glyphs2, slot, [r[0] + sd::THUMB_W + 6.0, r[1] + 6.0, r[2] - 4.0, r[3]], 15.0);
+                    }
+                    if hover == 100 + i as u8 || menu.selection == i as i32 {
+                        sprites2.push(sheet_part(&item_over, [r[0] - 3.0, r[1] - 3.0, r[0] + sd::THUMB_W + 3.0, r[3] + 3.0], lw, lh, a));
+                    }
+                }
+                if load {
+                    for (i, (_, slot)) in menu.autos.iter().enumerate() {
+                        let r = sd::auto_rect(i);
+                        sprites2.push(SpriteDraw { image: slot.thumb.to_string_lossy().into_owned(), rect: [r[0], r[1], sd::AUTO_THUMB_W, sd::AUTO_H], uv: [0.0, 0.0, 1.0, 1.0], color: ac });
+                        slot_text(&mut self.atlas, &mut glyphs2, slot, [r[0] + sd::AUTO_THUMB_W + 5.0, r[1] + 4.0, r[2] - 3.0, r[3]], 13.0);
+                        if hover == 120 + i as u8 {
+                            sprites2.push(sheet_part("saveload/loadItemOver.png", [r[0] - 3.0, r[1] - 3.0, r[0] + sd::AUTO_THUMB_W + 3.0, r[3] + 3.0], lw, lh, a));
+                        }
+                    }
+                }
+                if let Some((kind, _)) = menu.confirm {
+                    push_dyn_dialog(&mut sprites2, kind, hover, lw, lh, a);
                 }
             }
             Phase::SaveLoad(menu) if menu_asset_missing(&*self.resources, save_load_base(menu)) => {
@@ -5314,6 +5436,9 @@ fn push_wrapped(sprites: &mut Vec<SpriteDraw>, mut s: SpriteDraw, offset: i64) {
     sprites.push(s);
 }
 fn save_load_base(menu: &SaveLoadMenu) -> &'static str {
+    if menu.subdir {
+        return if menu.mode == 0 { "saveload/saveScreen.png" } else { "saveload/loadScreen.png" };
+    }
     match (menu.family != UiFamily::Standard, menu.mode) {
         (true, _) => "saveloadBase.png",
         (false, 0) => "saveBase0.png",
@@ -5323,6 +5448,31 @@ fn save_load_base(menu: &SaveLoadMenu) -> &'static str {
 
 fn menu_asset_missing(resources: &dyn ResourceStore, name: &str) -> bool {
     matches!(resources.request_image(name), ResourceState::Missing | ResourceState::Failed(_))
+}
+
+/// 整屏素材（与画布同尺寸）里取一块 [x0, y0, x1, y1] 画在原位，用于 *Over 图的悬停高亮。
+fn sheet_part(image: &str, r: [f32; 4], lw: f32, lh: f32, alpha: f32) -> SpriteDraw {
+    let x0 = r[0].clamp(0.0, lw);
+    let y0 = r[1].clamp(0.0, lh);
+    let x1 = r[2].clamp(x0, lw);
+    let y1 = r[3].clamp(y0, lh);
+    SpriteDraw {
+        image: image.into(),
+        rect: [x0, y0, x1 - x0, y1 - y0],
+        uv: [x0 / lw, y0 / lh, (x1 - x0) / lw, (y1 - y0) / lh],
+        color: [alpha; 4],
+    }
+}
+
+/// 子目录界面族的确认框：压暗画面，居中画 `dlg/dyn*.png` 与是/否按钮（悬停 200/201 换 Over 图）。
+fn push_dyn_dialog(sprites: &mut Vec<SpriteDraw>, kind: crate::saveload::dlg::Kind, hover: u8, lw: f32, lh: f32, a: f32) {
+    use crate::saveload::dlg;
+    sprites.push(SpriteDraw { image: "~host-panel".into(), rect: [0.0, 0.0, lw, lh], uv: [0.0, 0.0, 1.0, 1.0], color: [0.0, 0.0, 0.0, 0.45 * a] });
+    sprites.push(menu_rect(dlg::BOX, kind.image(), a));
+    let yes = if hover == 200 { "dlg/dynYesOver.png" } else { "dlg/dynYes.png" };
+    let no = if hover == 201 { "dlg/dynNoOver.png" } else { "dlg/dynNo.png" };
+    sprites.push(menu_rect(dlg::YES, yes, a));
+    sprites.push(menu_rect(dlg::NO, no, a));
 }
 
 fn menu_rect(r: [f32; 4], image: &str, alpha: f32) -> SpriteDraw {

@@ -79,6 +79,105 @@ pub fn sheet_geometry(family: UiFamily) -> SheetGeometry {
 
 pub const DELETE_BTN_RECT_CLASSIC: [f32; 4] = [350.0, 558.0, 422.0, 594.0];
 
+/// 子目录界面族（`saveload/loadScreen.png` 等，1280x720）：每页 8 格，第 1–19 页是普通存档，
+/// 第 20 页（页码条上的放大镜，页码图为「PAGE Q」）是快速存档；读档页底部另有 5 格最近的菜单快存。
+/// 坐标按素材量出：`thumbAreaBase.png` 叠在 y=119，`*ItemOver.png`、`loadAthumbBase.png` 为整屏定位。
+pub mod subdir {
+    pub const PER_PAGE: usize = 8;
+    pub const USER_PAGES: usize = 19;
+    pub const QUICK_PAGE: usize = 19;
+    /// 普通存档从 10 号起编（0–9 留给 F5 快存等系统槽，与其它布局一致）。
+    pub const USER_BASE: usize = 10;
+    pub const MAX_ABS: usize = USER_BASE + USER_PAGES * PER_PAGE;
+    pub const THUMB_AREA_Y: f32 = 119.0;
+    pub const SLOT_X: [f32; 4] = [47.0, 349.0, 651.0, 953.0];
+    pub const SLOT_Y: [f32; 2] = [123.0, 227.0];
+    pub const SLOT_W: f32 = 284.0;
+    pub const SLOT_H: f32 = 84.0;
+    pub const THUMB_W: f32 = 149.0;
+    pub const AUTO_X: [f32; 5] = [47.0, 291.0, 535.0, 779.0, 1023.0];
+    pub const AUTO_Y: f32 = 579.0;
+    pub const AUTO_W: f32 = 218.0;
+    pub const AUTO_H: f32 = 64.0;
+    pub const AUTO_THUMB_W: f32 = 114.0;
+    /// 页码 1–10、11–19 与放大镜（快速存档页）的中心 x，行的 y 范围。
+    pub fn page_rect(page: usize) -> [f32; 4] {
+        let (cx, y0, y1) = if page < 10 {
+            (887.0 + 38.5 * page as f32, 400.0, 440.0)
+        } else {
+            (879.5 + 38.8 * (page - 10) as f32, 449.0, 494.0)
+        };
+        [cx - 19.0, y0, cx + 19.0, y1]
+    }
+    pub const PREV: [f32; 4] = [320.0, 664.0, 545.0, 714.0];
+    pub const RETURN: [f32; 4] = [585.0, 664.0, 696.0, 714.0];
+    pub const NEXT: [f32; 4] = [740.0, 664.0, 900.0, 714.0];
+    /// 读档页左上标签（`loadUser.png`/`loadQuick.png`）与自动存档标签（`loadAutoOver.png`）。
+    pub const LABEL_POS: [f32; 2] = [37.0, 37.0];
+    pub const LABEL_HIT: [f32; 4] = [37.0, 40.0, 560.0, 110.0];
+    pub const AUTO_LABEL_POS: [f32; 2] = [36.0, 492.0];
+    pub const PAGE_IMAGE_POS: [f32; 2] = [44.0, 330.0];
+    pub fn slot_rect(i: usize) -> [f32; 4] {
+        let x = SLOT_X[i % 4];
+        let y = SLOT_Y[i / 4];
+        [x, y, x + SLOT_W, y + SLOT_H]
+    }
+    pub fn auto_rect(i: usize) -> [f32; 4] {
+        [AUTO_X[i], AUTO_Y, AUTO_X[i] + AUTO_W, AUTO_Y + AUTO_H]
+    }
+    /// 子目录布局的命令号：100+i 普通格，120+i 底部快存格，40+n 页码，60 标签，2/3/4 翻页与返回，
+    /// 确认框 200 是、201 否。
+    pub fn hit(load: bool, confirm: bool, x: f32, y: f32) -> u8 {
+        let inside = |r: [f32; 4]| x >= r[0] && x < r[2] && y >= r[1] && y < r[3];
+        if confirm {
+            return if inside(super::dlg::YES) { 200 } else if inside(super::dlg::NO) { 201 } else { 0 };
+        }
+        if let Some(i) = (0..PER_PAGE).find(|&i| inside(slot_rect(i))) {
+            return 100 + i as u8;
+        }
+        if load {
+            if let Some(i) = (0..5).find(|&i| inside(auto_rect(i))) {
+                return 120 + i as u8;
+            }
+            if inside(LABEL_HIT) {
+                return 60;
+            }
+        }
+        let pages = if load { USER_PAGES + 1 } else { USER_PAGES };
+        if let Some(p) = (0..pages).find(|&p| inside(page_rect(p))) {
+            return 40 + p as u8;
+        }
+        if inside(PREV) { 2 } else if inside(RETURN) { 4 } else if inside(NEXT) { 3 } else { 0 }
+    }
+    pub fn abs(page: usize, i: usize) -> usize {
+        if page == QUICK_PAGE { i } else { USER_BASE + page * PER_PAGE + i }
+    }
+}
+
+/// 子目录界面族的确认框 `dlg/dyn*.png`（258x120，居中）与是/否按钮（59x59）。
+pub mod dlg {
+    pub const BOX: [f32; 4] = [511.0, 268.0, 769.0, 388.0];
+    pub const YES: [f32; 4] = [566.0, 396.0, 625.0, 455.0];
+    pub const NO: [f32; 4] = [655.0, 396.0, 714.0, 455.0];
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Kind { Save, Overwrite, Load, Title, Exit }
+    impl Kind {
+        pub fn image(self) -> &'static str {
+            match self {
+                Kind::Save => "dlg/dynSave.png",
+                Kind::Overwrite => "dlg/dynOverwrite.png",
+                Kind::Load => "dlg/dynLoad.png",
+                Kind::Title => "dlg/dynTitle.png",
+                Kind::Exit => "dlg/dynExit.png",
+            }
+        }
+    }
+    pub fn hit(x: f32, y: f32) -> Option<bool> {
+        let inside = |r: [f32; 4]| x >= r[0] && x < r[2] && y >= r[1] && y < r[3];
+        if inside(YES) { Some(true) } else if inside(NO) { Some(false) } else { None }
+    }
+}
+
 pub fn slot_rects(family: UiFamily) -> &'static [[f32; 4]; 10] {
     match family {
         UiFamily::Standard => &SLOT_RECTS,
@@ -154,8 +253,10 @@ pub struct SaveSlot {
     pub thumb: PathBuf,
 }
 fn probe(abs: usize, storage: Option<&dyn StorageBackend>) -> SaveSlot {
-    let sav = slot_file(abs, "sav");
-    let thumb = slot_file(abs, "png");
+    probe_path(slot_file(abs, "sav"), storage, &format!("eden{abs:04}"))
+}
+fn probe_path(sav: PathBuf, storage: Option<&dyn StorageBackend>, stem: &str) -> SaveSlot {
+    let thumb = sav.with_extension("png");
     let mut s = SaveSlot {
         exists: false,
         timestamp: String::new(),
@@ -164,8 +265,8 @@ fn probe(abs: usize, storage: Option<&dyn StorageBackend>) -> SaveSlot {
         thumb,
     };
     if let Some(storage) = storage {
-        let sav_key = format!("saves/eden{abs:04}.sav");
-        let thumb_key = format!("saves/eden{abs:04}.png");
+        let sav_key = format!("saves/{stem}.sav");
+        let thumb_key = format!("saves/{stem}.png");
         let Ok(Some(bytes)) = storage.read(&sav_key) else {
             return s;
         };
@@ -177,7 +278,7 @@ fn probe(abs: usize, storage: Option<&dyn StorageBackend>) -> SaveSlot {
         };
         s.exists = true;
         s.comment = file.header.comment;
-        s.thumb = PathBuf::from(format!("~save/eden{abs:04}.png"));
+        s.thumb = PathBuf::from(format!("~save/{stem}.png"));
         return s;
     }
     if !sav.is_file() || !s.thumb.is_file() {
@@ -216,6 +317,14 @@ pub struct SaveLoadMenu {
     pub pending: Option<usize>,
     pub pending_delete: Option<usize>,
     pub family: UiFamily,
+    /// 子目录界面族（`saveload/` 下的整屏素材）。
+    pub subdir: bool,
+    /// 子目录读档页底部：最近的菜单快存（文件名主干，如 `edenPM0003`）。
+    pub autos: Vec<(String, SaveSlot)>,
+    /// 读档目标是底部快存格时的文件名主干。
+    pub pending_file: Option<String>,
+    /// 子目录界面的确认框：(种类, 命令号)。
+    pub confirm: Option<(dlg::Kind, u8)>,
     save_comment_request: Option<usize>,
     awaiting_save_comment: bool,
     pub pending_comment: Option<String>,
@@ -285,6 +394,10 @@ impl SaveLoadMenu {
             pending: None,
             pending_delete: None,
             family: UiFamily::Standard,
+            subdir: false,
+            autos: Vec::new(),
+            pending_file: None,
+            confirm: None,
             save_comment_request: None,
             awaiting_save_comment: false,
             pending_comment: None,
@@ -294,14 +407,74 @@ impl SaveLoadMenu {
         m
     }
     pub fn rebuild(&mut self) {
+        if self.subdir {
+            self.slots = (0..subdir::PER_PAGE)
+                .map(|i| probe(subdir::abs(self.page, i), self.storage.as_deref()))
+                .collect();
+            return;
+        }
         self.slots = (0..10)
             .map(|i| probe(self.page * 10 + i, self.storage.as_deref()))
             .collect();
     }
+    /// 切到子目录界面族：每页 8 格，读档页先翻到最新存档所在页，并列出底部快存。
+    pub fn use_subdir(&mut self) {
+        self.subdir = true;
+        let newest_abs = (0..subdir::MAX_ABS)
+            .filter_map(|abs| {
+                let s = probe(abs, self.storage.as_deref());
+                s.exists.then_some((s.mtime, abs))
+            })
+            .max_by_key(|(t, _)| *t)
+            .map(|(_, abs)| abs);
+        self.page = match (self.mode, newest_abs) {
+            (0, _) => self.page.saturating_sub(1).min(subdir::USER_PAGES - 1),
+            (_, Some(abs)) if abs < subdir::USER_BASE => subdir::QUICK_PAGE,
+            (_, Some(abs)) => (abs - subdir::USER_BASE) / subdir::PER_PAGE,
+            (_, None) => 0,
+        };
+        self.newest = newest_abs.map_or(-1, |a| a as i32);
+        self.oldest = -1;
+        self.selection = -1;
+        if self.mode != 0 {
+            self.autos = self.recent_quick_saves(5);
+        }
+        self.rebuild();
+    }
+    /// 菜单快存 `edenPM####.sav`，按修改时间从新到旧。
+    fn recent_quick_saves(&self, limit: usize) -> Vec<(String, SaveSlot)> {
+        let mut found: Vec<(Option<SystemTime>, String, SaveSlot)> = (1..=100)
+            .filter_map(|n| {
+                let stem = format!("edenPM{n:04}");
+                let path = crate::engine::Engine::save_dir().join(format!("{stem}.sav"));
+                let slot = probe_path(path, self.storage.as_deref(), &stem);
+                slot.exists.then(|| (slot.mtime, stem, slot))
+            })
+            .collect();
+        found.sort_by(|a, b| b.0.cmp(&a.0));
+        found.into_iter().take(limit).map(|(_, stem, slot)| (stem, slot)).collect()
+    }
+    fn page_bounds(&self) -> (usize, usize) {
+        if self.subdir {
+            (0, if self.mode == 0 { subdir::USER_PAGES - 1 } else { subdir::QUICK_PAGE })
+        } else {
+            (if self.mode == 0 { 1 } else { 0 }, 9)
+        }
+    }
+    pub fn last_page(&self) -> usize {
+        self.page_bounds().1
+    }
+    pub fn first_page(&self) -> usize {
+        self.page_bounds().0
+    }
+    /// 当前页第 i 格对应的存档编号。
+    pub fn abs_of(&self, i: usize) -> usize {
+        if self.subdir { subdir::abs(self.page, i) } else { self.page * 10 + i }
+    }
     pub fn turn_page(&mut self, dir: i32) {
-        let min = if self.mode == 0 { 1 } else { 0 };
+        let (min, max) = self.page_bounds();
         let target = self.page as i32 + dir;
-        if target >= min && target <= 9 {
+        if target >= min as i32 && target <= max as i32 {
             self.page = target as usize;
             self.selection = -1;
             self.rebuild();
@@ -315,6 +488,11 @@ impl SaveLoadMenu {
         }
     }
     pub fn key_left(&mut self) {
+        if self.subdir {
+            let sel = self.selection.max(0);
+            self.selection = if self.selection < 0 { 0 } else { (sel + 7) % 8 };
+            return;
+        }
         if self.selection < 0 {
             self.selection = 9;
         } else {
@@ -322,6 +500,11 @@ impl SaveLoadMenu {
         }
     }
     pub fn key_right(&mut self) {
+        if self.subdir {
+            let sel = self.selection.max(0);
+            self.selection = if self.selection < 0 { 0 } else { (sel + 1) % 8 };
+            return;
+        }
         if self.selection < 0 {
             self.selection = 0;
         } else {
@@ -329,6 +512,11 @@ impl SaveLoadMenu {
         }
     }
     pub fn key_up(&mut self) {
+        if self.subdir {
+            let sel = self.selection.max(0);
+            self.selection = if self.selection < 0 { 0 } else { (sel + 4) % 8 };
+            return;
+        }
         if self.selection < 0 {
             self.selection = 9;
         } else if self.selection >= 5 {
@@ -338,6 +526,11 @@ impl SaveLoadMenu {
         }
     }
     pub fn key_down(&mut self) {
+        if self.subdir {
+            let sel = self.selection.max(0);
+            self.selection = if self.selection < 0 { 0 } else { (sel + 4) % 8 };
+            return;
+        }
         if self.selection < 0 {
             self.selection = 0;
         } else if self.selection >= 5 {
@@ -345,6 +538,9 @@ impl SaveLoadMenu {
         } else {
             self.selection = if self.selection == 4 { 0 } else { self.selection + 1 };
         }
+    }
+    pub fn per_page(&self) -> usize {
+        if self.subdir { subdir::PER_PAGE } else { 10 }
     }
     pub fn pointer_press(&mut self, cmd: u8, click_count: u8) {
         self.pressed_cmd = cmd;
@@ -359,6 +555,10 @@ impl SaveLoadMenu {
         }
     }
     fn command(&mut self, cmd: u8) {
+        if self.subdir {
+            self.subdir_command(cmd);
+            return;
+        }
         match cmd {
             2 => self.turn_page(-1),
             3 => self.turn_page(1),
@@ -390,7 +590,72 @@ impl SaveLoadMenu {
             _ => {}
         }
     }
+    /// 子目录界面：点格子先弹原生确认框（保存/覆盖/读取），选“是”才执行。
+    fn subdir_command(&mut self, cmd: u8) {
+        if let Some((kind, target)) = self.confirm {
+            match cmd {
+                200 => {
+                    self.confirm = None;
+                    match (kind, target) {
+                        (dlg::Kind::Load, t) if (120..125).contains(&t) => {
+                            if let Some((stem, _)) = self.autos.get(usize::from(t - 120)) {
+                                self.pending_file = Some(stem.clone());
+                                self.state = 2;
+                            }
+                        }
+                        (_, t) if (100..108).contains(&t) => {
+                            self.pending = Some(self.abs_of(usize::from(t - 100)));
+                            self.state = 2;
+                        }
+                        _ => {}
+                    }
+                }
+                201 => self.confirm = None,
+                _ => {}
+            }
+            return;
+        }
+        match cmd {
+            2 => self.turn_page(-1),
+            3 => self.turn_page(1),
+            4 => self.state = 2,
+            60 => {
+                let target = if self.page == subdir::QUICK_PAGE { 0 } else { subdir::QUICK_PAGE };
+                self.jump_page(target);
+            }
+            c if (40..60).contains(&c) => {
+                let page = usize::from(c - 40);
+                if page <= self.last_page() {
+                    self.jump_page(page);
+                }
+            }
+            c if (100..108).contains(&c) => {
+                let i = usize::from(c - 100);
+                self.selection = i as i32;
+                let exists = self.slots.get(i).is_some_and(|s| s.exists);
+                if self.mode == 0 {
+                    self.confirm = Some((if exists { dlg::Kind::Overwrite } else { dlg::Kind::Save }, c));
+                } else if exists {
+                    self.confirm = Some((dlg::Kind::Load, c));
+                }
+            }
+            c if (120..125).contains(&c) => {
+                if self.mode != 0 && self.autos.get(usize::from(c - 120)).is_some() {
+                    self.confirm = Some((dlg::Kind::Load, c));
+                }
+            }
+            _ => {}
+        }
+    }
     pub fn confirm(&mut self) {
+        if self.subdir {
+            if self.confirm.is_some() {
+                self.subdir_command(200);
+            } else if self.selection >= 0 {
+                self.subdir_command(100 + self.selection as u8);
+            }
+            return;
+        }
         if self.selection >= 0 {
             let c = 100 + self.selection as u8;
             self.double_cmd = c;
@@ -415,6 +680,9 @@ impl SaveLoadMenu {
         }
     }
     pub fn close(&mut self) {
+        if self.confirm.take().is_some() {
+            return;
+        }
         if !self.awaiting_save_comment {
             self.state = 2;
         }
