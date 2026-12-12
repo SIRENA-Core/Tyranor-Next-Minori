@@ -24,7 +24,7 @@
 ## 自动检查（当前分支）
 
 - `python tools/check-samples-order.py`：9 部样本按年份与发售日升序、且每行「版本」列非空校验通过。
-- `cargo test --workspace --locked`：全 workspace 单测通过（含合成路线/回想通用推导、`WScrollST`、`_sc/_ml/_ad` 混合管线、`host_ActiveChars` 读档恢复与各格式/VM 测试）。
+- `cargo test --workspace --locked`：全 workspace 单测通过（含 `eden-engine` 93 项，覆盖合成路线/回想通用推导、角色配音底图检测与 PE/无 PE 推导、12 项及超过 10 项持久化、`EngineHost` 单角色静音与 `etc` 拦截、`WScrollST`、`_sc/_ml/_ad` 混合管线、`host_ActiveChars` 读档恢复与各格式/VM 测试）。
 - Java `MinoriProfileTest` 与 `MinoriLaunchRequestTest` 契约测试通过。
 - `eden`（Windows）、`eden-web`（WASM `wasm32-unknown-unknown`）、Android `x86_64` 原生库与并存测试 APK 构建通过；双 ABI 由 CI 验证。
 - `minori-probe coverage`：全部 9 部样本、14 组脚本（含双语版本）均为 0 未实现、0 部分实现，详见 [开发状态](development-status.md#指令静态覆盖回归minori-probe-coverage)。
@@ -56,14 +56,14 @@
 ### 专项实测记录
 
 - **ef - the first tale.**（原生简体中文 + `r18_cn`）：800×600 4:3 居中不拉伸；原生标题、剧情、快捷栏、存读档（缩略图）、原生设置页（含初版/优化演出切换）均在 MuMu 实测通过。
-- **ef - the latter tale.**（日文原版与音羽教会 V3.5 汉化）：默认进汉化版（字幕条开场 `pre001.sc`、正文与说话人名、语音、快捷栏、存读档、设置页），切 `ja` 可读同存档显示日文；`movie2`（一周目不可跳、二周目及影片鉴赏可跳）、713 张 CG 与差分翻看、通关标记 `ef_800_01` 换 `title5.png` 均实测通过。本轮 MuMu 回归确认标题与 800×600 原生读档页无退化。
-- **eden\***（日文原版与音羽教会 v1.0 汉化）：标题、剧情、存读档、回看、自动/快进、快捷栏全项、片头/片尾字幕视频、语音/BGM/音效与生命周期恢复均实测通过。本轮 MuMu 回归确认标题与原生读档页无退化。
-- **魔女爱丽丝 STORY #01**（官方中文版）：MuMu 实测原生标题（`topMenu1.png` 含“魔女爱丽丝”中文 logo）、简体中文正文与樱花 `.char seq` 动画、`plugin/sppl_font.font` 加载（设置页字体名无折行）、快捷栏、原生读档、原生设置、原生回忆入口、原生 CG 鉴赏、原生音乐鉴赏均正常。
-- **夏空的英仙座**（日文原版与 `.mys` 汉化）：标题、剧情、`.select` 分支、场景回想、`.ass` 字幕片头、语音/BGM/音效、快捷栏均实测通过。本轮 Windows 桌面端离屏回归确认标题、原生设置页与原生读档页无退化。
+- **ef - the latter tale.**（日文原版与音羽教会 V3.5 汉化）：默认进汉化版（字幕条开场 `pre001.sc`、正文与说话人名、语音、快捷栏、存读档、设置页），切 `ja` 可读同存档显示日文；`movie2`（一周目不可跳、二周目及影片鉴赏可跳）、713 张 CG 与差分翻看、通关标记 `ef_800_01` 换 `title5.png` 均实测通过。本轮 MuMu 回归确认标题、800×600 原生读档页与 10 项角色配音设置页无退化。
+- **eden\***（日文原版与音羽教会 v1.0 汉化）：标题、剧情、存读档、回看、自动/快进、快捷栏全项、片头/片尾字幕视频、语音/BGM/音效与生命周期恢复均实测通过。本轮 MuMu 回归确认标题、原生读档页与 8 项角色配音设置页无退化。
+- **魔女爱丽丝 STORY #01**（官方中文版）：MuMu 实测原生标题（`topMenu1.png` 含“魔女爱丽丝”中文 logo）、简体中文正文与樱花 `.char seq` 动画、`plugin/sppl_font.font` 加载（设置页字体名无折行）、快捷栏、原生读档、原生设置页（通用推导出全部 12 项角色配音，实测首项 `sak` / 中项 `ryk` / 末项 `etc` 点击取消、12 项 `settings.tsv` 完整落盘、冷重启恢复，以及关闭 `maj` 后在剧情中实机捕获 `角色配音已静音（key=maj，voice=maj-A00_01-0003 / 0005）` 拦截日志）、原生回忆入口、原生 CG 鉴赏、原生音乐鉴赏均正常。
+- **夏空的英仙座**（日文原版与 `.mys` 汉化）：标题、剧情、`.select` 分支、场景回想、`.ass` 字幕片头、语音/BGM/音效、快捷栏均实测通过。本轮 Windows 桌面端离屏回归确认标题、原生读档页与 5 项角色配音设置页（全 5 项显示、首项 `ren` 与末项 `etc` 点击取消、5 项 `settings.tsv` 完整持久化）无退化。
 - **永不落幕的前奏诗**（日文原版与 `cn*.paz` 汉化）：标题、剧情、存读档、图层内嵌视频、全角背景图解密、337 张 CG 均实测通过。本轮 Windows 桌面端离屏回归确认标题、子目录原生读档页（`saveload\`）与无叠层原生 MEMORIES 页正常。
 - **永不落幕的前奏诗 序曲**（BugBug 附录日文原版与 `cn*.paz` 汉化）：标题、设置、剧情与汉化存读档实测通过；三行音量游标与日文原版底图一致。
 - **TRINOLINE: GENESIS**（覆盖式民间汉化硬盘版）：MuMu 实测原生标题、原生路线选择（`SelectRoute`）、`askRoute` / `askContinue` 确认页、实时与读档恢复胶片噪点（`filmnoise_ani_ml.png` 正片叠底透出底图、`host_ActiveChars` 读档后保持）、`dlg\dyn*` 存档确认框、原生读档缩略图、快捷栏、原生设置页（四行音量含 H 场景音效 + 八角色语音）、原生列表式回看、原生右键菜单（切入读档/设置时收起不叠层）、无叠层原生 MEMORIES、原生 CG / 音乐、`askRecall` 与原生 8 格回想（含 `recall.inc` 解密播放）均正常。
-- **魔女爱丽丝 STORY #02**（官方中文版）：MuMu 实测原生标题、简体中文正文、`plugin/sppl_font.font` 加载、快捷栏、原生存档、原生设置、原生回忆入口、原生 CG 鉴赏、原生音乐鉴赏均正常。
+- **魔女爱丽丝 STORY #02**（官方中文版）：MuMu 实测原生标题、简体中文正文、`plugin/sppl_font.font` 加载、快捷栏、原生存档、原生设置页（通用推导出全部 12 项角色配音，实测首项 `sak` / 中项 `hig` / 末项 `etc` 点击取消、12 项 `settings.tsv` 完整落盘与冷重启恢复；实时语音静音由共用 `EngineHost` 路径与单测覆盖）、原生回忆入口、原生 CG 鉴赏、原生音乐鉴赏均正常。
 
 ## 启动协议与设置下发（versionCode 3）
 

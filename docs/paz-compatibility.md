@@ -55,7 +55,7 @@
 
 以下结论来自对测试样本目录本身的分析：
 
-- 民间硬盘版补丁直接以中文版 `scr.paz`、`sys.paz` 及替换后的 `genesis_cn_patch.exe` 覆盖原版文件，目录内不含日文原版 `scr.paz` / `sys.paz` 备份（`genesis_bak.mai` 为原程序壳备份，补丁备份压缩包内仅含补丁本身）。
+- 民间硬盘版补丁（说明文档注明由 `plusxy` 基于另一位未署名作者的 ISO 汉化补丁改制，原汉化组未确认）直接以中文版 `scr.paz`、`sys.paz` 及替换后的 `genesis_cn_patch.exe` 覆盖原版文件，目录内不含日文原版 `scr.paz` / `sys.paz` 备份（`genesis_bak.mai` 为原程序壳备份，补丁备份压缩包内仅含补丁本身）。
 - 封包仍沿用原版 `Trinoline: Genesis` PAZ v2 密钥方案，含 `bg.pazA`、`st.pazA` 分卷。
 - 因此宿主自动按中文版启动，且无法在无日文原版封包的目录里切回日文。
 

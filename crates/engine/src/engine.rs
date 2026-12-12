@@ -276,10 +276,12 @@ pub struct Engine {
     route_select: Option<crate::subdir_ui::RouteSelect>,
     ask: Option<crate::subdir_ui::Ask>,
     executables: std::cell::OnceCell<Vec<Vec<u8>>>,
+    voice_keys: Rc<Vec<String>>,
     derived_routes: RefCell<Option<Option<Rc<Vec<crate::ui_derive::Route>>>>>,
     derived_recall: RefCell<Option<Option<Rc<crate::ui_derive::RecallBoard>>>>,
     derived_backlog: RefCell<Option<Option<Rc<crate::subdir_ui::BacklogLayout>>>>,
     derived_config: RefCell<Option<Option<Rc<crate::config::SubdirRows>>>>,
+    derived_flat_voices: RefCell<Option<Option<Rc<crate::config::FlatVoiceRows>>>>,
     /// 列表式回看上一帧画出的各条（区域、条目序号），供点按重放语音和翻页用。
     backlog_rows: RefCell<Vec<([f32; 4], usize)>>,
     backlog_hover: Option<usize>,
@@ -416,15 +418,21 @@ impl Engine {
         };
         crate::stage_fx::set_canvas(logical_w as i32, logical_h as i32);
         let executables = std::cell::OnceCell::new();
-        if let Some(v) = native_vfs.as_ref() {
+        let voice_keys = if let Some(v) = native_vfs.as_ref() {
             let exes = v.game_executables();
             crate::settings::set_hse_channel(
                 exes.iter().any(|e| e.windows(9).any(|w| w == b"volumeHSE")),
             );
+            let voice_entries = v.entry_names("voice");
+            let keys = crate::ui_derive::derive_voice_keys(&exes, &voice_entries);
+            log::info!("角色配音键（{} 项）: {:?}", keys.len(), keys);
             let _ = executables.set(exes);
+            Rc::new(keys)
         } else {
             crate::settings::set_hse_channel(false);
-        }
+            Rc::new(Vec::new())
+        };
+        settings.borrow_mut().ensure_voice_keys(&voice_keys);
         // 舞台滤镜（.screen/.overlay/.HSVfilter）用派生图名表示，由这一层按需烘焙。
         let resources: Rc<dyn ResourceStore> =
             Rc::new(crate::image_fx::FxResourceStore::new(resources));
@@ -437,7 +445,8 @@ impl Engine {
             Rc::clone(&settings),
             Rc::clone(&read_history),
             Rc::clone(&storage),
-        );
+        )
+        .with_voice_keys(Rc::clone(&voice_keys));
         progress.entry("EYE_SEQ_DEFAULT".into()).or_insert_with(|| "3".into());
         let mut vm = Vm::new(
             host,
@@ -516,10 +525,12 @@ impl Engine {
             route_select: None,
             ask: None,
             executables,
+            voice_keys,
             derived_routes: Default::default(),
             derived_recall: Default::default(),
             derived_backlog: Default::default(),
             derived_config: Default::default(),
+            derived_flat_voices: Default::default(),
             backlog_rows: Default::default(),
             backlog_hover: None,
             adv_mode: 0,
@@ -1634,6 +1645,31 @@ impl Engine {
         let hse = crate::settings::hse_channel();
         Ok(Some(Rc::new(crate::config::SubdirRows { volume, mutes, voices, hse })))
     }
+    fn flat_voice_rows(
+        &self,
+        layout: crate::config::ConfigLayout,
+    ) -> Option<Rc<crate::config::FlatVoiceRows>> {
+        if layout == crate::config::ConfigLayout::Subdir {
+            return None;
+        }
+        if let Some(cached) = self.derived_flat_voices.borrow().as_ref() {
+            return cached.clone();
+        }
+        let base = match self.resources.request_image("configBase.png") {
+            ResourceState::Ready(img) => img,
+            ResourceState::Pending => return None,
+            _ => {
+                *self.derived_flat_voices.borrow_mut() = Some(None);
+                return None;
+            }
+        };
+        let derived = crate::ui_derive::derive_flat_voice_rows(&base, layout).map(Rc::new);
+        if let Some(rows) = &derived {
+            log::info!("扁平设置页角色配音推导：{} 项", rows.checks.len());
+        }
+        *self.derived_flat_voices.borrow_mut() = Some(derived.clone());
+        derived
+    }
     /// 列表式回看版面：有 `backlog\\base.png` 时从底图推导文字区与按钮，结果缓存。
     fn backlog_layout(&self) -> Option<Rc<crate::subdir_ui::BacklogLayout>> {
         if let Some(cached) = self.derived_backlog.borrow().as_ref() {
@@ -2649,11 +2685,21 @@ impl Engine {
         let cfg_rows = (cfg_layout == crate::config::ConfigLayout::Subdir && matches!(self.phase, Phase::Config(..)))
             .then(|| self.subdir_config_rows())
             .flatten();
+        let flat_voices = (cfg_layout != crate::config::ConfigLayout::Subdir && matches!(self.phase, Phase::Config(..)))
+            .then(|| self.flat_voice_rows(cfg_layout))
+            .flatten();
         let knob_w = self.resources.request_image("config/knob.png").ready().map_or(25.0, |i| i.logical_size().0);
         let config_hit = |x: f32, y: f32| {
-            cfg_rows.as_ref().and_then(|r| r.hit(x, y)).or_else(|| {
-                crate::config::hit_layout(cfg_layout, x, y).filter(|c| !cfg_rows.as_ref().is_some_and(|r| r.table_cmd_replaced(*c)))
-            })
+            cfg_rows
+                .as_ref()
+                .and_then(|r| r.hit(x, y))
+                .or_else(|| flat_voices.as_ref().and_then(|r| r.hit(x, y)))
+                .or_else(|| {
+                    crate::config::hit_layout(cfg_layout, x, y).filter(|c| {
+                        !cfg_rows.as_ref().is_some_and(|r| r.table_cmd_replaced(*c))
+                            && !flat_voices.as_ref().is_some_and(|r| r.table_cmd_replaced(*c))
+                    })
+                })
         };
         let config_slider = |cmd: u8, x: f32| {
             cfg_rows
@@ -3271,6 +3317,7 @@ impl Engine {
                         &self.audio,
                         cmd,
                         cfg_layout == crate::config::ConfigLayout::Subdir,
+                        &self.voice_keys,
                     ),
                 }
             }
@@ -3311,6 +3358,7 @@ impl Engine {
                                 log::warn!("恢复字体失败: {err:#}");
                             }
                             *self.settings.borrow_mut() = Settings::load_or_default();
+                            self.settings.borrow_mut().ensure_voice_keys(&self.voice_keys);
                             cfg.begin_close();
                         }
                         _ => {}
@@ -3336,6 +3384,7 @@ impl Engine {
                         log::warn!("恢复字体失败: {err:#}");
                     }
                     *self.settings.borrow_mut() = Settings::load_or_default();
+                    self.settings.borrow_mut().ensure_voice_keys(&self.voice_keys);
                     cfg.begin_close();
                 }
             }
@@ -3847,6 +3896,17 @@ impl Engine {
         }
         let tail = voice.rsplit('\\').next().unwrap_or(voice);
         let settings = self.settings.borrow();
+        let (allowed, matched_key) = settings.voice_allowed(tail, &self.voice_keys);
+        if !allowed {
+            log::info!(
+                "回看角色配音已静音（key={}，voice={}），跳过播放",
+                matched_key.as_deref().unwrap_or(""),
+                tail
+            );
+            drop(settings);
+            self.audio.borrow_mut().stop_voice();
+            return;
+        }
         let (name, volume, pan) = parse_vol_pan(tail, settings.volume_voice);
         let muted = settings.mute_voice;
         drop(settings);
@@ -4670,6 +4730,10 @@ impl Engine {
         let cfg_rows = (config_layout == Some(crate::config::ConfigLayout::Subdir) && matches!(self.phase, Phase::Config(..)))
             .then(|| self.subdir_config_rows())
             .flatten();
+        let flat_voices = config_layout
+            .filter(|&l| l != crate::config::ConfigLayout::Subdir && matches!(self.phase, Phase::Config(..)))
+            .and_then(|l| self.flat_voice_rows(l));
+        let voice_keys = Rc::clone(&self.voice_keys);
         let (lw, lh) = match stage {
             Some(_) => (crate::layout::STAGE_W, crate::layout::STAGE_H),
             None => (self.logical_w, self.logical_h),
@@ -5581,12 +5645,16 @@ impl Engine {
                         8 | 9 => (labels[(cmd - 1) as usize], cfg.screen_mode == i64::from(cmd == 8), None),
                         20..=22 => (labels[19], [settings.mute_bgm, settings.mute_voice, settings.mute_se][(cmd - 20) as usize], None),
                         23..=25 => (labels[20], false, None),
-                        26..=33 => (labels[21], settings.voice_chars[(cmd - 26) as usize], None),
+                        cmd if crate::config::voice_cmd_index(cmd).is_some() => {
+                            let idx = crate::config::voice_cmd_index(cmd).unwrap();
+                            let key = crate::settings::voice_key_at(&voice_keys, idx);
+                            (labels[21], settings.voice_flag(&key), None)
+                        }
                         100 | 101 => (labels[(cmd - 78) as usize], cfg.hover == Some(cmd), None),
                         _ => (labels[(cmd - 1) as usize], crate::config::check_state(&settings, cmd), None),
                     };
                     let label = if let Some(value) = value { format!("{label}  {value}%") }
-                        else if (26..=33).contains(&cmd) { format!("{label} {}", cmd - 25) }
+                        else if let Some(idx) = crate::config::voice_cmd_index(cmd) { format!("{label} {}", idx + 1) }
                         else { label.to_owned() };
                     menu_button(&mut self.atlas, vp, &mut sprites2, &mut glyphs2,
                         [x0, y0, x1, y1], &label, checked, a);
@@ -5718,8 +5786,9 @@ impl Engine {
                     Some(r) => r.voices.clone(),
                     None => crate::config::VOICE_CHECKS_SUBDIR.to_vec(),
                 };
-                for (i, &(cx, cy)) in voices.iter().enumerate().take(s.voice_chars.len()) {
-                    if s.voice_chars[i] {
+                for (i, &(cx, cy)) in voices.iter().enumerate().take(crate::config::MAX_VOICE_TOGGLES) {
+                    let key = crate::settings::voice_key_at(&voice_keys, i);
+                    if s.voice_flag(&key) {
                         draw_check(cx, cy);
                     }
                 }
@@ -5862,18 +5931,32 @@ impl Engine {
                             });
                     }
                 }
-                for (i, &(x, y)) in geometry.voice_checks.iter().enumerate() {
-                    let boxed = voice_base.as_ref().is_none_or(|base| {
-                        has_checkbox(&base.rgba, base.w, base.h, x as u32 + 1, y as u32 + 12)
-                    });
-                    if boxed && s.voice_chars[i] {
-                        sprites2
-                            .push(SpriteDraw {
+                if let Some(fv) = flat_voices.as_ref() {
+                    for (i, &(x, y)) in fv.checks.iter().enumerate() {
+                        let key = crate::settings::voice_key_at(&voice_keys, i);
+                        if s.voice_flag(&key) {
+                            sprites2.push(SpriteDraw {
                                 image: "checkmark.png".into(),
                                 rect: [x, y, cw, ch],
                                 uv: [0.0, 0.0, 1.0, 1.0],
                                 color: ac,
                             });
+                        }
+                    }
+                } else {
+                    for (i, &(x, y)) in geometry.voice_checks.iter().enumerate() {
+                        let boxed = voice_base.as_ref().is_none_or(|base| {
+                            has_checkbox(&base.rgba, base.w, base.h, x as u32 + 1, y as u32 + 12)
+                        });
+                        let key = crate::settings::voice_key_at(&voice_keys, i);
+                        if boxed && s.voice_flag(&key) {
+                            sprites2.push(SpriteDraw {
+                                image: "checkmark.png".into(),
+                                rect: [x, y, cw, ch],
+                                uv: [0.0, 0.0, 1.0, 1.0],
+                                color: ac,
+                            });
+                        }
                     }
                 }
                 for &(cmd, x, y) in geometry.checks.iter() {
@@ -6851,6 +6934,7 @@ fn config_widget(
     audio: &Rc<RefCell<dyn AudioBackend>>,
     cmd: u8,
     subdir_config: bool,
+    voice_keys: &[String],
 ) {
     let mut s = settings.borrow_mut();
     match cmd {
@@ -6886,9 +6970,11 @@ fn config_widget(
             audio.borrow_mut().play_aux(name, vol, channel);
             return;
         }
-        26..=35 => {
-            let i = (cmd - 26) as usize;
-            s.voice_chars[i] = !s.voice_chars[i];
+        cmd if crate::config::voice_cmd_index(cmd).is_some() => {
+            let i = crate::config::voice_cmd_index(cmd).unwrap();
+            let key = crate::settings::voice_key_at(voice_keys, i);
+            let next = s.toggle_voice_flag(&key);
+            log::info!("角色配音开关切换：index={i} key={key} enabled={next}");
         }
         _ => {}
     }

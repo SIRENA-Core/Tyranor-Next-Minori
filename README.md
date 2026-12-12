@@ -83,7 +83,7 @@ Tyranor-Next-Minori/
 | 原生中文版与 `*_cn` 附加子目录 | 支持；根目录脚本本身为中文时自动按中文处理，一级 `*_cn` 子目录作覆盖层 |
 | MoleBox / STELPACK 汉化包（`.mys`） | 支持静态读取，不运行 Windows 程序 |
 | 游戏自带字体（`plugin/*.font`）与排版 | 运行时自动加载游戏目录自带字体；西文按词换行，中日文按字换行 |
-| 扁平与子目录原生界面族 | 同时支持扁平文件名与 `saveload/`、`config/`、`memories/`、`backlog/`、`rclick/`、`sidemenu/`、`dlg/` 等子目录素材，并支持从原程序 PE/脚本通用推导路线选择与场景回想 |
+| 扁平与子目录原生界面族 | 同时支持扁平文件名与 `saveload/`、`config/`、`memories/`、`backlog/`、`rclick/`、`sidemenu/`、`dlg/` 等子目录素材；扁平/子目录设置页均支持从底图与原程序 PE/语音包通用推导角色配音开关、静音映射与任意项持久化；支持通用推导路线选择与场景回想 |
 
 密钥方案主要来自 GARbro，`ef - the first tale.`、`すぴぱら` 官方中文/海外版（`sppl1_en.exe` / `sppl2_en.exe`）与《永不落幕的前奏诗 序曲》的方案依据游戏自带程序分析补充，收录情况见 [PAZ 兼容范围](docs/paz-compatibility.md)。收录密钥只代表能解开封包，不代表能玩。发现汉化数据但校验失败时会明确报错，不会悄悄换成日文。
 
@@ -129,7 +129,7 @@ Tyranor-Next-Minori/
 
 | 作品 | 发售日 | 版本 | 封包 | 汉化形态 |
 | :--- | :--- | :--- | :--- | :--- |
-| TRINOLINE: GENESIS / TRINOLINE: GENESIS / トリノライン：ジェネシス | 2018-01-26 | 民间汉化硬盘版（覆盖日文原版，原汉化组未确认） | v2，分卷 | 覆盖式汉化 PAZ（无原版可还原） |
+| 特里诺兰：创世纪（无官方中文名） / TRINOLINE: GENESIS / トリノライン：ジェネシス | 2018-01-26 | 民间汉化硬盘版（覆盖日文原版；`plusxy` 改制硬盘版，原汉化组未确认） | v2，分卷 | 覆盖式汉化 PAZ（无原版可还原） |
 | 魔女爱丽丝 STORY #02 / Supipara - Chapter 2 / すぴぱら STORY #02 | 2018-04-12 | 官方中文版（minori / MangaGamer） | v2 | 官方中文（自带 `plugin/sppl_font.font`） |
 
 每项具体测了什么见 [验收记录](docs/validation.md)。
@@ -140,7 +140,6 @@ Tyranor-Next-Minori/
 - 上面的 9 部样本都没有完整通关。
 - 没有真实的 PAZ v0 游戏可测。
 - `ef - the first tale.` 与 `ef - the latter tale.` 的 Memories / CG / 音乐鉴赏仍使用宿主回退界面（原版素材缺独立鉴赏底图布局）；`latter tale` 通关前标题只用 `title1.png`，未按中途进度切换 `title2`～`title4`。
-- 《魔女爱丽丝 STORY #01 / #02》官方中文版的 1280×720 扁平设置页底图包含 12 项角色配音开关，宿主当前扁平 HD 坐标表按 5 项绘制（其余滑块、勾选与字体显示正常）；且游戏自带的 12 项以外的单角色静音过滤目前仅覆盖部分早期作品前缀。
 - 《永不落幕的前奏诗 序曲》汉化版的设置页底图把三行音量标成了“角色语音 / 效果音 / H场景效果音”。实际控制的是 BGM、语音、音效，和日文原版底图一致。
 - 《TRINOLINE: GENESIS》测试样本为覆盖式民间汉化硬盘版，目录内已不含日文原版 `scr.paz` / `sys.paz`，因此无法切换回日文原版。
 

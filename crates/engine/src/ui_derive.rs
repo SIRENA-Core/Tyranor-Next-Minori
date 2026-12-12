@@ -760,6 +760,343 @@ pub fn color_dots(base: &Image, color: [u8; 3], region: Rect) -> Vec<(f32, f32)>
     dots.into_iter().map(|r| ((r[0] + r[2]) / 2.0 + ox, (r[1] + r[3]) / 2.0 + oy)).collect()
 }
 
+const NON_VOICE_WORDS: &[&str] = &[
+    "ok", "up", "no", "on", "off", "yes", "auto", "skip", "back", "next", "prev", "left", "right",
+    "down", "save", "load", "font", "none", "null", "true", "false", "test", "mode", "bgm", "se",
+    "hse", "cls", "vol", "pan", "mov", "sys", "scr", "bg", "st", "log", "end", "set", "get", "add",
+    "del", "new", "exit", "menu", "help", "info", "warn", "err", "play", "stop", "mute", "wait",
+    "fade", "show", "hide", "draw", "text", "char", "page", "line", "file", "path", "dir", "png",
+    "wav", "ogg", "avi", "paz", "sav", "txt", "exe", "dll", "dat", "bin",
+];
+
+/// 从原程序 PE 数据段扫描角色配音前缀指针表（连续指向 2..=6 字节小写 ASCII 串的指针，包含 `"etc"`）。
+/// 当 `voice_prefixes` 非空时（来自 `voice.paz` 条目名），要求表中非 `"etc"` 项至少有两项且过半命中。
+pub fn voice_prefix_table(
+    exe: &[u8],
+    voice_prefixes: &std::collections::HashSet<String>,
+) -> Option<Vec<String>> {
+    let pe = PeMap::parse(exe)?;
+    let read_short = |o: usize| -> Option<String> {
+        let bytes = exe.get(o..o + pe.pointer)?;
+        let va = bytes.iter().rev().fold(0u64, |acc, &b| acc << 8 | b as u64);
+        let start = pe.offset(va)?;
+        let len = exe.get(start..)?.iter().take(16).position(|&b| b == 0)?;
+        if !(2..=6).contains(&len) {
+            return None;
+        }
+        let s = std::str::from_utf8(&exe[start..start + len]).ok()?;
+        if !s.bytes().all(|b| b.is_ascii_lowercase()) {
+            return None;
+        }
+        if s != "etc" && NON_VOICE_WORDS.contains(&s) {
+            return None;
+        }
+        Some(s.to_string())
+    };
+
+    let mut best: Option<(usize, usize, Vec<String>)> = None;
+    let mut consider = |run: &mut Vec<String>| {
+        if !(4..=32).contains(&run.len()) || !run.iter().any(|s| s == "etc") {
+            run.clear();
+            return;
+        }
+        // 表中不应有重复键。
+        let unique: std::collections::HashSet<&str> = run.iter().map(String::as_str).collect();
+        if unique.len() != run.len() {
+            run.clear();
+            return;
+        }
+        let named = run.len() - 1;
+        let hits = if voice_prefixes.is_empty() {
+            named
+        } else {
+            run.iter().filter(|s| s.as_str() != "etc" && voice_prefixes.contains(*s)).count()
+        };
+        let min_hits = if voice_prefixes.is_empty() { 3 } else { 2.max((named + 1) / 2) };
+        if hits >= min_hits {
+            let candidate = (hits, run.len(), std::mem::take(run));
+            let better = best
+                .as_ref()
+                .is_none_or(|b| (candidate.0, candidate.1) > (b.0, b.1));
+            if better {
+                best = Some(candidate);
+            }
+        }
+        run.clear();
+    };
+
+    for (raw, size) in pe.sections.iter().map(|s| (s.2, s.3)) {
+        let mut run: Vec<String> = Vec::new();
+        let mut o = raw;
+        let end = (raw + size).min(exe.len());
+        while o + pe.pointer <= end {
+            match read_short(o) {
+                Some(s) => {
+                    if run.contains(&s) {
+                        consider(&mut run);
+                    }
+                    run.push(s);
+                }
+                None => consider(&mut run),
+            }
+            o += pe.pointer;
+        }
+        consider(&mut run);
+    }
+    best.map(|(_, _, list)| list)
+}
+
+/// 通用推导当前作品的角色配音开关前缀列表：
+/// 1. 优先从游戏目录可执行文件 PE 表读取原程序定义（顺序与设置页底图严格一致）；
+/// 2. 无可执行文件或 PE 加壳无法扫出时，从 `voice.paz` 条目名统计非 `"etc"` 高频前缀并附 `"etc"`；
+/// 3. 均不可用时返回空（由调用方按位置兜底）。
+pub fn derive_voice_keys(executables: &[Vec<u8>], voice_entries: &[String]) -> Vec<String> {
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for entry in voice_entries {
+        if let Some(prefix) = crate::settings::voice_file_prefix(entry) {
+            *counts.entry(prefix).or_default() += 1;
+        }
+    }
+    let voice_prefixes: std::collections::HashSet<String> = counts.keys().cloned().collect();
+    for exe in executables {
+        if let Some(table) = voice_prefix_table(exe, &voice_prefixes) {
+            return table;
+        }
+    }
+    if counts.is_empty() {
+        return Vec::new();
+    }
+    let has_etc = counts.remove("etc").is_some();
+    let mut ranked: Vec<(String, usize)> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut out: Vec<String> = ranked.into_iter().take(31).map(|(k, _)| k).collect();
+    if has_etc || !out.is_empty() {
+        out.push("etc".to_string());
+    }
+    out
+}
+
+/// 在扁平 `configBase.png` 指定区域内通用检测所有 14x14 / 15x15 亮细框勾选框。
+/// 利用四条边框相对紧邻内圈与紧邻外圈（含投影）的局部亮度跳变，对亮/暗底图均稳健。
+/// 返回按列聚类（左列到右列）、每列按 y 升序排列的逻辑坐标方框左上角 `(bx, by)`。
+pub fn flat_voice_checkboxes(base: &Image, region: Rect) -> Vec<Vec<(f32, f32)>> {
+    if base.w < 24 || base.h < 24 || base.rgba.len() < (base.w * base.h * 4) as usize {
+        return Vec::new();
+    }
+    let (w, h) = (base.w as usize, base.h as usize);
+    let sx = base.w as f32 / base.logical_w.max(1.0);
+    let sy = base.h as f32 / base.logical_h.max(1.0);
+    let x0 = ((region[0] * sx).floor() as isize).clamp(2, (w as isize) - 18) as usize;
+    let y0 = ((region[1] * sy).floor() as isize).clamp(2, (h as isize) - 18) as usize;
+    let x1 = ((region[2] * sx).ceil() as isize).clamp(x0 as isize, (w as isize) - 18) as usize;
+    let y1 = ((region[3] * sy).ceil() as isize).clamp(y0 as isize, (h as isize) - 18) as usize;
+
+    let lum = |x: usize, y: usize| -> f32 {
+        let i = (y * w + x) * 4;
+        let r = base.rgba[i] as f32;
+        let g = base.rgba[i + 1] as f32;
+        let b = base.rgba[i + 2] as f32;
+        r * 0.299 + g * 0.587 + b * 0.114
+    };
+
+    let mut cands: Vec<(f32, usize, usize)> = Vec::new();
+    for by in y0..y1 {
+        for bx in x0..x1 {
+            let mut best: Option<(f32, usize, usize)> = None;
+            for sz in [15usize, 14] {
+                if bx + sz + 2 > w || by + sz + 2 > h {
+                    continue;
+                }
+                let span = (sz - 2) as f32;
+                let inner_span = (sz - 4) as f32;
+                let (mut top_b, mut bot_b, mut lef_b, mut rig_b) = (0.0f32, 0.0, 0.0, 0.0);
+                let mut border_min = 255.0f32;
+                for i in 1..sz - 1 {
+                    let t = lum(bx + i, by);
+                    let b = lum(bx + i, by + sz - 1);
+                    let l = lum(bx, by + i);
+                    let r = lum(bx + sz - 1, by + i);
+                    top_b += t;
+                    bot_b += b;
+                    lef_b += l;
+                    rig_b += r;
+                    border_min = border_min.min(t).min(b).min(l).min(r);
+                }
+                if border_min < 120.0 {
+                    continue;
+                }
+                top_b /= span;
+                bot_b /= span;
+                lef_b /= span;
+                rig_b /= span;
+                if top_b.min(bot_b).min(lef_b).min(rig_b) < 155.0 {
+                    continue;
+                }
+
+                let (mut top_in, mut bot_in, mut lef_in, mut rig_in) = (0.0f32, 0.0, 0.0, 0.0);
+                for i in 2..sz - 2 {
+                    top_in += lum(bx + i, by + 1).min(lum(bx + i, by + 2));
+                    bot_in += lum(bx + i, by + sz - 2).min(lum(bx + i, by + sz - 3));
+                    lef_in += lum(bx + 1, by + i).min(lum(bx + 2, by + i));
+                    rig_in += lum(bx + sz - 2, by + i).min(lum(bx + sz - 3, by + i));
+                }
+                top_in /= inner_span;
+                bot_in /= inner_span;
+                lef_in /= inner_span;
+                rig_in /= inner_span;
+                let in_diffs = [top_b - top_in, bot_b - bot_in, lef_b - lef_in, rig_b - rig_in];
+                if in_diffs.into_iter().fold(f32::MAX, f32::min) < 12.0 {
+                    continue;
+                }
+
+                let (mut top_out, mut bot_out, mut lef_out, mut rig_out) = (0.0f32, 0.0, 0.0, 0.0);
+                for i in 1..sz - 1 {
+                    top_out += lum(bx + i, by - 1).min(lum(bx + i, by - 2));
+                    lef_out += lum(bx - 1, by + i).min(lum(bx - 2, by + i));
+                    bot_out += lum(bx + i, by + sz).min(lum(bx + i, by + sz + 1));
+                    rig_out += lum(bx + sz, by + i).min(lum(bx + sz + 1, by + i));
+                }
+                top_out /= span;
+                lef_out /= span;
+                bot_out /= span;
+                rig_out /= span;
+                let out_diffs = [top_b - top_out, bot_b - bot_out, lef_b - lef_out, rig_b - rig_out];
+                if out_diffs.into_iter().fold(f32::MAX, f32::min) < 12.0 {
+                    continue;
+                }
+                let score: f32 = in_diffs.into_iter().sum::<f32>() + out_diffs.into_iter().sum::<f32>();
+                if best.is_none_or(|b| score > b.0) {
+                    best = Some((score, bx, by));
+                }
+            }
+            if let Some(hit) = best {
+                cands.push(hit);
+            }
+        }
+    }
+
+    cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut kept: Vec<(usize, usize)> = Vec::new();
+    for &(_, bx, by) in &cands {
+        if kept.iter().all(|&(kx, ky)| bx.abs_diff(kx) > 12 || by.abs_diff(ky) > 12) {
+            kept.push((bx, by));
+        }
+    }
+    kept.sort_by_key(|&(bx, by)| (bx, by));
+
+    let inv_x = 1.0 / sx;
+    let inv_y = 1.0 / sy;
+    let mut cols: Vec<Vec<(f32, f32)>> = Vec::new();
+    for (bx, by) in kept {
+        let pt = (bx as f32 * inv_x, by as f32 * inv_y);
+        if let Some(last) = cols.last_mut().filter(|c| (pt.0 - c[0].0).abs() <= 6.0) {
+            last.push(pt);
+        } else {
+            cols.push(vec![pt]);
+        }
+    }
+    for col in &mut cols {
+        col.sort_by(|a, b| a.1.total_cmp(&b.1));
+    }
+    cols
+}
+
+/// 从扁平 `configBase.png` 推导角色配音勾选框的绘制坐标与点击矩形（按版式角色顺序排列）。
+pub fn derive_flat_voice_rows(
+    base: &Image,
+    layout: crate::config::ConfigLayout,
+) -> Option<crate::config::FlatVoiceRows> {
+    use crate::config::ConfigLayout;
+    let region = match layout {
+        ConfigLayout::Hd => [555.0, 415.0, 810.0, 600.0],
+        ConfigLayout::Standard => [655.0, 360.0, 900.0, 540.0],
+        ConfigLayout::Classic => [550.0, 355.0, 795.0, 548.0],
+        ConfigLayout::Subdir => return None,
+    };
+    let cols = flat_voice_checkboxes(base, region);
+    let total: usize = cols.iter().map(Vec::len).sum();
+    if total < 2 {
+        return None;
+    }
+
+    // 计算统一行高步长，用于生成紧致且不越界（不碰到 OK/CANCEL）的点击热区。
+    let mut min_dy = f32::MAX;
+    for col in &cols {
+        for pair in col.windows(2) {
+            let dy = pair[1].1 - pair[0].1;
+            if dy > 8.0 && dy < min_dy {
+                min_dy = dy;
+            }
+        }
+    }
+    let step = if min_dy.is_finite() { min_dy } else { 32.0 };
+    let half_pad = ((step - 15.0) * 0.5).clamp(2.0, 11.0);
+
+    // 按各版式原程序角色表顺序重排 (col_idx, row_idx)：
+    // - HD：列优先（先左列自上而下，再右列自上而下）；
+    // - Standard：行优先（每行从左到右）；
+    // - Classic：两列等长按行优先（ef latter 5+5），左列比右列多 1 时先左前 m 项、再右 m 项、末项为左列底项（ef first 4+3）。
+    let mut indices: Vec<(usize, usize)> = Vec::with_capacity(total);
+    match layout {
+        ConfigLayout::Hd => {
+            for (ci, col) in cols.iter().enumerate() {
+                for ri in 0..col.len() {
+                    indices.push((ci, ri));
+                }
+            }
+        }
+        ConfigLayout::Standard => {
+            let max_rows = cols.iter().map(Vec::len).max().unwrap_or(0);
+            for ri in 0..max_rows {
+                for (ci, col) in cols.iter().enumerate() {
+                    if ri < col.len() {
+                        indices.push((ci, ri));
+                    }
+                }
+            }
+        }
+        ConfigLayout::Classic => {
+            if cols.len() == 2 && cols[0].len() == cols[1].len() + 1 {
+                let m = cols[1].len();
+                for ri in 0..m {
+                    indices.push((0, ri));
+                }
+                for ri in 0..m {
+                    indices.push((1, ri));
+                }
+                indices.push((0, m));
+            } else {
+                let max_rows = cols.iter().map(Vec::len).max().unwrap_or(0);
+                for ri in 0..max_rows {
+                    for (ci, col) in cols.iter().enumerate() {
+                        if ri < col.len() {
+                            indices.push((ci, ri));
+                        }
+                    }
+                }
+            }
+        }
+        ConfigLayout::Subdir => return None,
+    }
+
+    let mut checks = Vec::with_capacity(indices.len());
+    let mut hits = Vec::with_capacity(indices.len());
+    for (ci, ri) in indices {
+        let (bx, by) = cols[ci][ri];
+        checks.push((bx - 1.0, by - 12.0));
+        let x0 = (bx - 4.0).max(region[0]);
+        let x1 = if ci + 1 < cols.len() {
+            (cols[ci + 1][0].0 - 4.0).max(x0 + 24.0)
+        } else {
+            region[2]
+        };
+        let y0 = (by - half_pad).max(region[1]);
+        let y1 = (by + 15.0 + half_pad).min(region[3]);
+        hits.push([x0, y0, x1, y1]);
+    }
+    Some(crate::config::FlatVoiceRows { checks, hits })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1041,6 +1378,172 @@ mod tests {
         assert!(close(board_col.slots[0].0, [20.0, 20.0, 140.0, 220.0]));
         assert!(close(board_col.slots[1].0, [160.0, 20.0, 280.0, 220.0]));
         assert!(close(board_col.slots[2].0, [300.0, 20.0, 420.0, 220.0]));
+    }
+
+    /// 合成一张左暗右亮、上暗下亮的渐变底图。
+    fn gradient(w: u32, h: u32) -> Image {
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                // 亮度最大约 140，确保比亮框（240）暗很多，又不会因为过暗把投影当成边框。
+                let rise = (x * 55 / w.max(1)) + (y * 55 / h.max(1));
+                let base = (20 + rise).min(140) as u8;
+                let i = ((y * w + x) * 4) as usize;
+                rgba[i..i + 4].copy_from_slice(&[base.saturating_sub(8), base, base.saturating_sub(4), 255]);
+            }
+        }
+        Image { w, h, logical_w: w as f32, logical_h: h as f32, offsets: [0; 4], rgba }
+    }
+
+    /// 画一个 15x15 亮细框，外带 1 像素暗投影（框内为底色）。
+    fn voice_frame(img: &mut Image, bx: u32, by: u32) {
+        const FRAME: [u8; 4] = [242, 242, 238, 255];
+        const SHADOW: [u8; 4] = [8, 8, 8, 255];
+        paint(img, [bx - 1, by - 1, bx + 16, by + 16], SHADOW);
+        paint(img, [bx, by, bx + 15, by + 1], FRAME);
+        paint(img, [bx, by + 14, bx + 15, by + 15], FRAME);
+        paint(img, [bx, by, bx + 1, by + 15], FRAME);
+        paint(img, [bx + 14, by, bx + 15, by + 15], FRAME);
+    }
+
+    fn voice_checks(rows: &[(u32, u32)]) -> Vec<(f32, f32)> {
+        rows.iter().map(|&(bx, by)| (bx as f32 - 1.0, by as f32 - 12.0)).collect()
+    }
+
+    #[test]
+    fn voice_prefix_table_is_read_from_the_executable_and_derived_without_one() {
+        // 12 项角色键（sak..etc），与设置页底图上的 12 个勾选框一一对应。
+        const KEYS: [&str; 12] = [
+            "sak", "hot", "rit", "mio", "sio", "ryk", "rei", "yui", "aka", "nna", "rin", "etc",
+        ];
+        // 真实风格：文件名形如 `sak-C00-0001.ogg`，部分带目录与 `,音量,声像`。
+        let voice_entries: Vec<String> = KEYS
+            .iter()
+            .enumerate()
+            .map(|(i, k)| match i % 3 {
+                0 => format!("{k}-C{i:02}-0001.ogg"),
+                1 => format!("voice\\{k}-C{i:02}-0001,80,10"),
+                _ => format!("{k}_C{i:02}_0001.ogg"),
+            })
+            .collect();
+        // 字符串倒序存放，指针表仍按 KEYS 顺序，确保读出的是表序而不是存放顺序。
+        let exe = tiny_pe(|sec, va| {
+            let mut at = std::collections::HashMap::new();
+            for k in KEYS.iter().rev() {
+                let start = va + sec.len() as u32;
+                sec.extend_from_slice(k.as_bytes());
+                sec.push(0);
+                while sec.len() % 4 != 0 {
+                    sec.push(0);
+                }
+                at.insert(*k, start);
+            }
+            for k in KEYS {
+                sec.extend_from_slice(&at[k].to_le_bytes());
+            }
+        });
+        let prefixes: std::collections::HashSet<String> = KEYS.iter().map(|k| k.to_string()).collect();
+        let table = voice_prefix_table(&exe, &prefixes).expect("exe 里的 12 项角色配音前缀表");
+        assert_eq!(table, KEYS.iter().map(|k| k.to_string()).collect::<Vec<_>>());
+        // 传入真实风格 entries 时仍精准读出 12 项，顺序与 PE 表一致。
+        assert_eq!(derive_voice_keys(&[exe], &voice_entries), table);
+
+        // 无 PE：按 voice_entries 频次排序，并在末尾附 `etc`。
+        let mut entries: Vec<String> = Vec::new();
+        for i in 0..3 {
+            entries.push(format!("sak-A{i:02}-0001.ogg"));
+        }
+        for i in 0..2 {
+            entries.push(format!("hot-C{i:02}-0001,80,10"));
+            entries.push(format!("voice\\ryk-B{i:02}-0001.ogg"));
+        }
+        entries.push("etc-01".to_string());
+        entries.push("etc-02".to_string());
+        let derived = derive_voice_keys(&[], &entries);
+        assert_eq!(derived, ["sak", "hot", "ryk", "etc"].map(String::from).to_vec(), "按频次推导并附 etc");
+        assert!(derive_voice_keys(&[], &[]).is_empty(), "无 exe 也无条目时交给调用方兜底");
+    }
+
+    #[test]
+    fn flat_voice_rows_are_derived_from_twelve_bright_frames_on_a_gradient() {
+        let mut img = gradient(1280, 720);
+        let (left, right) = (562u32, 700u32);
+        let mut expected = Vec::new();
+        for row in 0..6 {
+            let by = 415 + 28 * row;
+            voice_frame(&mut img, left, by);
+            voice_frame(&mut img, right, by);
+            expected.push((left, by));
+        }
+        for row in 0..6 {
+            expected.push((right, 415 + 28 * row));
+        }
+        let rows = derive_flat_voice_rows(&img, crate::config::ConfigLayout::Hd).expect("12 项角色配音开关");
+        assert_eq!(rows.checks.len(), 12, "{:?}", rows.checks);
+        assert_eq!(rows.hits.len(), 12);
+        // 列优先：先左列自上而下，再右列自上而下；勾选标记落在方框左上角偏 (1, 12)。
+        assert_eq!(rows.checks, voice_checks(&expected));
+        for i in [0usize, 5, 6, 11] {
+            let (bx, by) = expected[i];
+            let want = crate::config::voice_cmd(i);
+            assert_eq!(rows.hit(bx as f32 + 7.0, by as f32 + 7.0), want, "第 {i} 项");
+            assert!(rows.table_cmd_replaced(want.unwrap()));
+        }
+        // 热区不得越过 y=600（HD 版 OK/CANCEL 从 594 开始）。
+        assert!(rows.hits.iter().all(|r| r[3] <= 600.0), "{:?}", rows.hits);
+        assert_eq!(rows.hit(700.0, 600.0), None);
+        assert_eq!(crate::config::hit_layout(crate::config::ConfigLayout::Hd, 700.0, 600.0), Some(101));
+    }
+
+    #[test]
+    fn flat_voice_rows_handle_five_seven_and_eight_item_layouts() {
+        use crate::config::ConfigLayout;
+        // HD：左列 4 项 + 右列 1 项。
+        let mut img = gradient(1280, 720);
+        let mut frames = Vec::new();
+        for row in 0..4 {
+            voice_frame(&mut img, 562, 415 + 28 * row);
+            frames.push((562, 415 + 28 * row));
+        }
+        voice_frame(&mut img, 700, 415);
+        frames.push((700, 415));
+        let rows = derive_flat_voice_rows(&img, ConfigLayout::Hd).expect("5 项角色配音开关");
+        assert_eq!(rows.checks, voice_checks(&frames));
+        assert_eq!(rows.hit(569.0, 506.0), crate::config::voice_cmd(3), "左列末项");
+        assert_eq!(rows.hit(707.0, 422.0), crate::config::voice_cmd(4), "右列唯一项");
+
+        // Classic（800x600）：左列 4 项 + 右列 3 项，末项为左列底项。
+        let mut img = gradient(800, 600);
+        let mut frames = Vec::new();
+        for row in 0..4 {
+            voice_frame(&mut img, 562, 360 + 30 * row);
+            frames.push((562, 360 + 30 * row));
+        }
+        for row in 0..3 {
+            voice_frame(&mut img, 690, 360 + 30 * row);
+            frames.push((690, 360 + 30 * row));
+        }
+        let rows = derive_flat_voice_rows(&img, ConfigLayout::Classic).expect("7 项角色配音开关");
+        let order = [0usize, 1, 2, 4, 5, 6, 3];
+        let want: Vec<(f32, f32)> = order.iter().map(|&i| voice_checks(&frames)[i]).collect();
+        assert_eq!(rows.checks, want, "左前 3 + 右 3 + 左第 4 项");
+        // 第 6 项是左列底项，第 3 项是右列首项。
+        assert_eq!(rows.hit(569.0, 457.0), crate::config::voice_cmd(6));
+        assert_eq!(rows.hit(697.0, 367.0), crate::config::voice_cmd(3));
+
+        // Standard（1024x640）：8 项两列，按行优先排序。
+        let mut img = gradient(1024, 640);
+        let mut frames = Vec::new();
+        for row in 0..4 {
+            voice_frame(&mut img, 670, 370 + 30 * row);
+            voice_frame(&mut img, 790, 370 + 30 * row);
+            frames.push((670, 370 + 30 * row));
+            frames.push((790, 370 + 30 * row));
+        }
+        let rows = derive_flat_voice_rows(&img, ConfigLayout::Standard).expect("8 项角色配音开关");
+        assert_eq!(rows.checks, voice_checks(&frames), "行优先：每行从左到右");
+        assert_eq!(rows.hit(677.0, 377.0), crate::config::voice_cmd(0));
+        assert_eq!(rows.hit(797.0, 467.0), crate::config::voice_cmd(7));
     }
 
     /// 用真实的 genesis 素材核对：通用推导与原先手写的作品表（取自 exe 数据段）一致。

@@ -21,7 +21,7 @@
 | 路线选择 / `ask` 确认页 | 无此页 | 原生（`topmenu\SelectRoute*` + `ask*`，PE/脚本通用推导） | — |
 | 存读档页 | 原生 | 原生（`saveload\`） | — |
 | 通用确认框 | 宿主弹窗 | 原生（`dlg\dyn*`） | 扁平界面族游戏无独立 `dlg\dyn*` 弹窗素材 |
-| 设置页 | 原生（`configBase.png`） | 原生（`config\`，按底图自动推导滑轨/勾选/角色项，含 H 场景音效） | 魔女爱丽丝 12 角色语音当前仍按 5 项 HD 坐标表绘制（见限制） |
+| 设置页 | 原生（`configBase.png`，通用推导勾选框坐标、点击区、PE/`voice.paz` 角色静音映射与任意项持久化） | 原生（`config\`，按底图自动推导滑轨/勾选/角色项，含 H 场景音效与角色静音映射） | — |
 | 侧边菜单 / 右键菜单 | 原生（有 `rclick` 素材时） | 原生（`sidemenu\`、`rclick\`；切入设置/存读档时自动收起） | 无右键底图素材的作品改走屏上快捷栏 |
 | 回看（Backlog） | 原生 / 宿主列表 | 原生列表式（`backlog\`） | 早期扁平作品无独立回看底图时走宿主文本回看 |
 | MEMORIES 总入口 | 原生（夏空 / 魔女爱丽丝 / eden\*） | 原生（`memories\`，无叠层遮盖） | `ef` 两部缺少独立鉴赏入口底图，走宿主回退 |
@@ -39,6 +39,7 @@
 - 逆向 `sppl1_en.exe` / `sppl2_en.exe` 的 PAZ 密钥与口令（两章共用，`.data` 取负密钥 + `.chm` 文件名 RC4 加密口令），按通用方式收录进 `paz_schemes.rs`。
 - 实测核实两章均为**官方中文版**（正文全简体中文，自带 `plugin/sppl_font.font` Noto Sans SC Medium，OFL 1.1）。运行时自动加载 `plugin/*.font`（设置页去掉目录前缀防止折行）；同时支持西文按词换行与中日文按字换行。
 - 补齐 `.char seq` 连号帧动画、`\p` 句内断点、脚本漏换行容错（`.wait 100.transition ...` / `.char pos ...char keep ...`）、空 `.playSE` 按原程序忽略、`topMenu1..3.png` 标题图探测。
+- 通用补齐扁平与子目录设置页角色配音推导：从 `configBase.png` 边缘对比度检测全部勾选框并按版式顺序生成点击区，从 PE 指针表（无 PE 时回退 `voice.paz` 前缀频次）推导角色语音键并支持未知前缀归入 `etc` 静音，以及 `settings.tsv` 任意数量角色键持久化（不再局限于 5 项或 10 项）。
 
 ### 3. TRINOLINE: GENESIS 与子目录原生界面族
 - 全面支持子目录原生界面族（前奏诗、序曲与 GENESIS 共同受益）：`saveload\`、`dlg\dyn*`、`sidemenu\`、`rclick\`、`memories\`（含 CG/音乐/回想与叠层修复）、`topmenu\SelectRoute` + `ask` 页、`backlog\`、`config\`（含 H 场景音效 `volumeHSE`/`muteHSE`）。
@@ -74,7 +75,6 @@
 - Windows 桌面端图层视频的实际画面（只有编译和单测）。
 - 浏览器端不支持挂载分卷。
 - 样本以外的 Minori 作品，即使密钥已收录。
-- `ef - the latter tale.` 标题中间阶段（原程序按 `pre001`、`ef_321_01`、`ef_415_01`、`ef_609_01` 切 `title1`～`title4`，宿主在通关前保持 `title1.png`）；单角色语音静音过滤目前仅覆盖部分早期作品前缀。
-- 《魔女爱丽丝 STORY #01 / #02》1280×720 扁平设置页底图包含 12 项角色配音，当前扁平 HD 坐标表按 5 项绘制（其余设置项与滑块均正常）。
+- `ef - the latter tale.` 标题中间阶段（原程序按 `pre001`、`ef_321_01`、`ef_415_01`、`ef_609_01` 切 `title1`～`title4`，宿主在通关前保持 `title1.png`）。
 - 《永不落幕的前奏诗 序曲》汉化版设置页底图的三行音量标错（“角色语音 / 效果音 / H场景效果音”）。引擎按日文原版底图接为 BGM / 语音 / 音效，这是汉化素材的问题，不按作品打补丁。
 - 《TRINOLINE: GENESIS》测试样本为覆盖式民间汉化硬盘版，目录内无日文原版封包，无法切回日文；`.effect WScrollST` 已通过单测与覆盖验证，未单独在 MuMu 截实景图。
