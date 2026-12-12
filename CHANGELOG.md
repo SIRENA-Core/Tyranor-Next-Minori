@@ -1,27 +1,41 @@
 # 变更记录
 
-## 未发布
+## 0.4.0（versionCode 4）
 
-ef 两部作品的兼容摸底（`dev/ef-compat`）。MuMu x86_64 上做过启动与核心流程摸底，TYN（origin/main 构建）扫描识别为 Minori 且能启动；latter tale 汉化包读不开、部分特效指令未实现等问题还在，**不算已验证样本**：
+新增五部作品的完整兼容与原生化支持（`ef - the first tale.`、`ef - the latter tale.`、《魔女爱丽丝 STORY #01 / #02》官方中文版、`TRINOLINE: GENESIS`），累计已验证样本增至 9 部；全部 9 部作品 14 组脚本（含双语版本）指令静态覆盖回归均为 **0 未实现、0 部分实现**。
 
-- 脚本里用 Tab 分隔参数的指令行（如 `.stage\t* bg.png 0 0`、`.message\t100\t\t\t文本`）按空格分隔处理。此前 ef - the latter tale 的原版脚本约 3.7 万条指令因此落入未识别。
-- 收录 `ef - the first tale` 的封包方案。它不在 GARbro 库里，密钥和口令来自游戏自带 exe 的密钥表。
-- 原生简体中文版：根目录脚本本身是 GBK 时按中文版处理；名字以 `_cn` 结尾、内含同名 PAZ 的一级子目录（如 `r18_cn`）作附加内容覆盖层；脚本里的 `[e]` / `[j]` 行前缀取 `[e]` 一侧。
-- 画布尺寸按游戏自带的整屏界面素材决定；800x600 的作品（ef 两部）不再拉伸，标题、设置、存读档、消息窗和游戏内菜单按 800x600 版式摆放，宿主自绘的回退界面缩放到画面内。
-- 修复 800x600 作品设置页勾选错位、CANCEL 点不到。
-- 音乐鉴赏回退界面的标题不再与第一行曲目重叠。
-- 「影片鉴赏」在没有 `memOp.sc` 的作品里改用 `movie.sc` 播片头，不再假定有 `op.avi`。
-- 新作品进「已验证样本」前，须先在 TYN 里确认能识别、能启动（见 `AGENTS.md` 与 `docs/validation.md`）。
+### 封包、汉化与排版
 
-ef - the latter tale 汉化版（`dev/ef-latter-cn`）：
+- 收录 `ef - the first tale.` 与《魔女爱丽丝 STORY #01 / #02》（官方中文版共用 `sppl_en`）PAZ 密钥方案（基于游戏自带可执行文件分析，非 GARbro 库收录）。
+- 支持引擎原生编号补丁包 `{group}1..9.paz` / `{group}1..9_cn.paz`、明文 PAZ（含流式影片包）、4 KiB 分块 RC4 外层整文件加密、原生中文版与 `*_cn` 附加子目录（如 `r18_cn`）、以及 `.inc` 脚本包含文件解密（如 `recall.inc`）。
+- 运行时自动加载游戏目录自带 `plugin/*.font` 字体（如《魔女爱丽丝 STORY #01 / #02》自带的 `sppl_font.font`），支持西文按词换行与中日文按字换行。
 
-- 支持引擎原生的编号补丁包 `{group}1.paz`…`{group}9.paz`，以及它们的汉化版 `{group}1_cn.paz`…`{group}9_cn.paz`。都按条目覆盖，编号大的优先，顺序依据原版程序读索引的方式。
-- 新增明文 PAZ 方案（头部、索引、数据都不加密），按索引结构自动识别；明文影片包流式播放。
-- 新增外层整文件加密（按 4 KiB 分块的 RC4）的自动识别与透明解密，口令收在方案表里，按解出的头部判断，不按作品名。
-- latter tale 有汉化包时默认进汉化版，选 `ja` 回到日文原版。汉化程序自带的 `EF_Chinese_B.ta`（改名的黑体字体）不读取，用宿主内置中文字体。
-- `auto` 模式下某个汉化封包打不开时记 WARN 跳过；显式 `zh-CN` 或 `MINORI_STRICT=1` 时仍报错。
-- 姓名框只排一行：800x600 字幕条的姓名框窄，三个字的名字原来会折成两行。
-- 800x600 设置页底图没有 FONT 区的上下箭头时（latter tale 汉化底图换成了 STAFF 名单），不画字体预览，也不响应箭头点击。
+### 演出、视频与舞台特效
+
+- 支持 Tab 分隔指令行、`.movie2` 带独立音轨影片、`.char seq` 连号帧动画、`\p` 句内断点、脚本漏换行容错与无参 `.playSE` 原程序忽略语义，以及 `@stage` 六参数与子目录图层路径。
+- 补齐 `.screen`、`.overlay`、`.frame`（含取景框计时）、`.cutin`、`.effect Cutin / Snow / SnowH / Snow2H / WScroll2 / WScrollST`、`.shakeScreen O`、`.rotateFG`。
+- 新增 `_sc`（滤色）/ `_ml`（正片叠底）/ `_ad`（加法）单 Pass wgpu 硬件混合管线，并在存档中持久化 `host_ActiveChars` 以在读档后恢复胶片噪点与活跃立绘。
+- 新增 `ef - the first tale.` 初版（`[j]`）与优化演出（`[e]`）切换，以及通用结局标记通关判断。
+
+### 原生界面升级
+
+- 按游戏自带整屏素材自动决定画布尺寸，补齐 800×600 画布版式（标题、设置、存读档、消息窗、游戏内菜单与宿主回退缩放）与统一 CG 缩略图识别。
+- 全面原生化子目录界面族（前奏诗、序曲与 `TRINOLINE: GENESIS` 共同受益）：`saveload\`、`dlg\dyn*`、`sidemenu\`、`rclick\`、`memories\`（修复叠层并补齐 CG / 音乐 / 回想）、`topmenu\SelectRoute` + `ask` 页、`backlog\` 列表式回看、`config\`（含 H 场景音效 `volumeHSE`/`muteHSE`）；路线选择与场景回想走 PE / 脚本通用自动推导。
+- 通用补齐扁平与子目录设置页角色配音开关：从 `configBase.png` 边缘对比度检测全部勾选框与动态点击区，从 PE 指针表（无 PE 时回退 `voice.paz` 前缀频次）推导角色键并在剧情与回看播放时实际静音（未知前缀归入 `etc`），`settings.tsv` 升级为任意数量角色键持久化（支持 5 / 7 / 8 / 10 / 12 及更多项，向后兼容旧键值）。
+
+### 已验证范围（MuMu Android 15 / `x86_64`，均未完整通关）
+
+- 全部 9 部样本均已在 TYN（`origin/main`）扫描识别为 Minori 且无多余或漏识条目，并实测拉起进入游戏；新增 5 部均已完成核心界面与功能实测，旧作（`eden*`、夏空、前奏诗、序曲、`ef` 两作）回归无退化。
+- 样本列表与版本标注均已同步至 `README.md`，并新增 CI 校验确保「版本」列非空与发售日升序。
+
+### 已知限制与未验证
+
+- `arm64-v8a` 真机未实测；9 部样本均未完整通关；无真实 PAZ v0 游戏。
+- `ef` 两部的 Memories / CG / 音乐鉴赏仍使用宿主回退界面（缺独立原生底图）；`latter tale` 通关前标题未按中途进度切换 `title2`～`title4`。
+- `TRINOLINE: GENESIS` 测试样本为覆盖式民间汉化硬盘版（无日文原版封包可切回）；`.effect WScrollST` 经单元测试与覆盖验证，未单独在模拟器截实景图。
+- 《永不落幕的前奏诗 序曲》汉化版设置页三行音量标错属汉化素材问题，引擎仍按日文原版底图映射为 BGM / 语音 / 音效。
+
+完整验收明细见 [验收记录](https://github.com/SIRENA-Core/Tyranor-Next-Minori/blob/v0.4.0/docs/validation.md)。
 
 ## 0.3.0（versionCode 3）
 

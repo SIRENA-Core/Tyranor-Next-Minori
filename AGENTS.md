@@ -25,7 +25,7 @@
 | LOCALE | 主 App 界面语言（BCP 47），只用于宿主提示文案，与游戏语言无关 |
 | PROFILE | `auto`（默认）或具体配置标识；不以作品白名单拒绝未知标识 |
 | LANGUAGE | `auto` / `ja` / `zh-CN`；标准协议下由 `SETTINGS_JSON.gameLanguage` 提供 |
-| minSdk / versionCode / versionName | 30 / 3 / `0.3.0` |
+| minSdk / versionCode / versionName | 30 / 4 / `0.4.0` |
 
 - 标准协议存在时只读标准键，不读旧键；无任何标准键时走纯旧参数路径，行为与 versionCode 2 一致。只有协议版本、`ENGINE`、`GAME_DIR` 与身份不符才拒绝启动；`SETTINGS_JSON` 坏 JSON、字段类型/范围不对，以及 `GAME_ID` / `GAME_NAME` / `LOCALE` 缺失或非法，只记日志并按空值处理。
 - `SETTINGS_JSON` 只改出现且有效的项，缺省项保留宿主现值；速度按 `100 - x` 反向映射，指定音量时同时解除对应静音；超出 0..100 的整数夹到范围内，类型错误忽略并记日志；无 `gameLanguage` 按 `auto`。
