@@ -1095,10 +1095,8 @@ impl Vfs {
         frame: usize,
     ) -> Option<(String, f32, f32, f32, f32)> {
         let f = ani.frames.get(frame)?;
-        let (density_x, density_y) = self
-            .image(png_name)
-            .map(|image| image.density())
-            .unwrap_or((1.0, 1.0));
+        let base = self.image(png_name)?;
+        let (density_x, density_y) = base.density();
         let key = format!(
             "~anif:{}#{}", png_name.strip_suffix(".png").unwrap_or(png_name)
             .to_ascii_lowercase(), frame
@@ -1109,7 +1107,9 @@ impl Vfs {
                 h: f.h as u32,
                 logical_w: f.w as f32 / density_x.max(1e-6),
                 logical_h: f.h as f32 / density_y.max(1e-6),
-                offsets: [0; 4],
+                // 差分沿用立绘渐变的行坐标，计入差分下方被裁掉的像素。
+                offsets: [0, 0, 0, base.offsets[3] + (base.logical_h
+                    - (f.y as f32 + f.h as f32) / density_y).round() as i32],
                 rgba: f.rgba.clone(),
             });
             let cost = image_cost(&key, &img);

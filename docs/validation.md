@@ -24,7 +24,7 @@
 ## 自动检查（当前分支）
 
 - `python tools/check-samples-order.py`：9 部样本按年份与发售日升序、且每行「版本」列非空校验通过。
-- `cargo test --workspace --locked`：全 workspace 单测通过（含 `eden-engine` 93 项，覆盖合成路线/回想通用推导、角色配音底图检测与 PE/无 PE 推导、12 项及超过 10 项持久化、`EngineHost` 单角色静音与 `etc` 拦截、`WScrollST`、`_sc/_ml/_ad` 混合管线、`host_ActiveChars` 读档恢复与各格式/VM 测试）。
+- `cargo test --workspace --locked`：全 workspace 213 项单测通过（覆盖合成路线/回想通用推导、角色配音底图检测与 PE/无 PE 推导、12 项及超过 10 项持久化、`EngineHost` 单角色静音与 `etc` 拦截、`WScrollST`、`_sc/_ml/_ad` 混合管线、`host_ActiveChars` 读档恢复、离屏 `StageFade` 合成、语音分块口型状态机、眨眼双眨眼节奏、`.transition` 100 Hz 定时公式与各格式/VM 测试）。
 - Java `MinoriProfileTest` 与 `MinoriLaunchRequestTest` 契约测试通过。
 - `eden`（Windows）、`eden-web`（WASM `wasm32-unknown-unknown`）、Android `x86_64` 原生库与并存测试 APK 构建通过；双 ABI 由 CI 验证。
 - `minori-probe coverage`：全部 9 部样本、14 组脚本（含双语版本）均为 0 未实现、0 部分实现，详见 [开发状态](development-status.md#指令静态覆盖回归minori-probe-coverage)。
@@ -64,6 +64,7 @@
 - **永不落幕的前奏诗 序曲**（BugBug 附录日文原版与 `cn*.paz` 汉化）：标题、设置、剧情与汉化存读档实测通过；三行音量游标与日文原版底图一致。
 - **TRINOLINE: GENESIS**（覆盖式民间汉化硬盘版）：MuMu 实测原生标题、原生路线选择（`SelectRoute`）、`askRoute` / `askContinue` 确认页、实时与读档恢复胶片噪点（`filmnoise_ani_ml.png` 正片叠底透出底图、`host_ActiveChars` 读档后保持）、`dlg\dyn*` 存档确认框、原生读档缩略图、快捷栏、原生设置页（四行音量含 H 场景音效 + 八角色语音）、原生列表式回看、原生右键菜单（切入读档/设置时收起不叠层）、无叠层原生 MEMORIES、原生 CG / 音乐、`askRecall` 与原生 8 格回想（含 `recall.inc` 解密播放）均正常。
 - **魔女爱丽丝 STORY #02**（官方中文版）：MuMu 实测原生标题、简体中文正文、`plugin/sppl_font.font` 加载、快捷栏、原生存档、原生设置页（通用推导出全部 12 项角色配音，实测首项 `sak` / 中项 `hig` / 末项 `etc` 点击取消、12 项 `settings.tsv` 完整落盘与冷重启恢复；实时语音静音由共用 `EngineHost` 路径与单测覆盖）、原生回忆入口、原生 CG 鉴赏、原生音乐鉴赏均正常。
+- **立绘动画与过渡专项抽检（`0.4.1`）**：MuMu Android 15 / `x86_64` 并存测试包实测；《永不落幕的前奏诗》在 120 Hz 与 60 Hz 手机布局下对比原版参考，交叉淡化（2%～98% 约 517 ms，无背景透脸）、三态口型（约 93 ms 步进）与双眨眼节奏（400 ms / 1000 ms 间隔）一致且与刷新率无关；全部 9 部已验证样本均完成手机（1920×1080）与平板（1920×1200）双布局抽检无回归（部分早期或无 `.ani` 补丁的画面按原版无局部口眼动画）。
 
 ## 启动协议与设置下发（versionCode 3）
 

@@ -349,6 +349,9 @@ impl AudioBackend for CpalAudio {
     fn voice_level(&self) -> f32 {
         self.shared.voice_level()
     }
+    fn voice_lip_sample(&self) -> Option<(u64, u32)> {
+        Some(self.shared.voice_lip_sample())
+    }
     fn spectrum(&self, out: &mut [f32]) {
         self.shared.spectrum(out)
     }
