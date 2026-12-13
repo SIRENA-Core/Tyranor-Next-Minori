@@ -95,6 +95,11 @@ pub trait AudioBackend {
     fn bgm_playing(&self) -> bool;
     fn voice_playing(&self) -> bool;
     fn voice_level(&self) -> f32;
+    /// 返回最新语音分块序号与 16-bit PCM 平均绝对振幅（`0..=32768`），与原程序 `CSoundClip` 一致。
+    /// 未提供分块统计的后端返回 `None`，由引擎回退到 `voice_level()` 定时采样。
+    fn voice_lip_sample(&self) -> Option<(u64, u32)> {
+        None
+    }
     fn spectrum(&self, out: &mut [f32]);
 }
 #[derive(Default)]

@@ -145,6 +145,30 @@ struct TextureEntry {
     bytes: u64,
     last_used: u64,
 }
+struct StageTarget {
+    view: wgpu::TextureView,
+    bind: wgpu::BindGroup,
+    size: wgpu::Extent3d,
+}
+#[derive(Clone)]
+pub(crate) struct StageFade {
+    layers: std::ops::Range<usize>,
+    progress: f32,
+}
+impl StageFade {
+    /// 逐层淡入会让新背景透过立绘。保留图层自身的不透明度，只对合成结果淡入。
+    pub(crate) fn compose<T>(
+        sprites: &mut Vec<SpriteDraw>,
+        progress: f32,
+        has_stands: bool,
+        push: impl FnOnce(&mut Vec<SpriteDraw>, f32) -> T,
+    ) -> (T, Option<Self>) {
+        let start = sprites.len();
+        let result = push(sprites, if has_stands { 1.0 } else { progress });
+        let fade = has_stands.then_some(Self { layers: start..sprites.len(), progress });
+        (result, fade)
+    }
+}
 struct EffectTexture {
     texture: wgpu::Texture,
     bind: wgpu::BindGroup,
@@ -175,6 +199,7 @@ pub struct FrameDraw {
     pub(crate) layer_movies: Vec<(String, MovieFrame)>,
     /// 整屏绕画面中心的旋转角（弧度），用于 `.shakeScreen O`。
     pub rotation: f32,
+    pub(crate) stage_fade: Option<StageFade>,
     pub(crate) fg_rotation: Option<(std::ops::Range<usize>, crate::stage_fx::FgRotation)>,
 }
 #[derive(Clone)]
@@ -295,6 +320,7 @@ pub struct Renderer {
     progress_tex: wgpu::Texture,
     progress_view: wgpu::TextureView,
     progress_bind: Option<wgpu::BindGroup>,
+    stage_target: Option<StageTarget>,
     effect_texture: Option<EffectTexture>,
     movie_texture: Option<MovieTexture>,
     layer_movie_textures: HashMap<String, MovieTexture>,
@@ -715,6 +741,7 @@ impl Renderer {
             progress_tex,
             progress_view,
             progress_bind: None,
+            stage_target: None,
             effect_texture: None,
             movie_texture: None,
             layer_movie_textures: HashMap::new(),
@@ -1835,6 +1862,90 @@ impl Renderer {
         }
         Ok(png_bytes)
     }
+    fn draw_sprites(
+        &self,
+        rpass: &mut wgpu::RenderPass<'_>,
+        sprites: &[(std::ops::Range<usize>, String)],
+    ) {
+        rpass.set_pipeline(&self.sprite_pipe);
+        let mut active_blend = Some(SpriteBlend::Normal);
+        for (range, name) in sprites {
+            if let Some(movie_key) = name.strip_prefix(crate::layer_video::LAYER_MOVIE_PREFIX) {
+                if let Some(texture) = self.layer_movie_textures.get(movie_key) {
+                    match &texture.kind {
+                        MovieTextureKind::Nv12 { bind, .. } => {
+                            rpass.set_pipeline(match texture.matrix {
+                                MovieColorMatrix::Bt601Limited => &self.movie_nv12_pipe_601,
+                                MovieColorMatrix::Bt709Limited => &self.movie_nv12_pipe_709,
+                            });
+                            rpass.set_bind_group(0, bind, &[]);
+                        }
+                        MovieTextureKind::Bgra8 { bind, .. }
+                        | MovieTextureKind::Rgba8 { bind, .. }
+                        | MovieTextureKind::External { bind, .. } => {
+                            rpass.set_pipeline(&self.movie_bgra_pipe);
+                            rpass.set_bind_group(0, bind, &[]);
+                        }
+                    }
+                    rpass.draw(range.start as u32..range.end as u32, 0..1);
+                    active_blend = None;
+                }
+                continue;
+            }
+            let blend = sprite_blend(name);
+            if active_blend != Some(blend) {
+                rpass.set_pipeline(match blend {
+                    SpriteBlend::Normal => &self.sprite_pipe,
+                    SpriteBlend::Screen => &self.sprite_screen_pipe,
+                    SpriteBlend::Multiply => &self.sprite_multiply_pipe,
+                    SpriteBlend::Additive => &self.sprite_add_pipe,
+                });
+                active_blend = Some(blend);
+            }
+            if let Some(t) = self.textures.get(name) {
+                rpass.set_bind_group(0, &t.bind, &[]);
+                rpass.draw(range.start as u32..range.end as u32, 0..1);
+            }
+        }
+    }
+
+    fn ensure_stage_target(&mut self, vp: &Viewport) {
+        let size = wgpu::Extent3d {
+            width: vp.phys_w,
+            height: vp.phys_h,
+            depth_or_array_layers: 1,
+        };
+        if self.stage_target.as_ref().is_some_and(|target| target.size == size) {
+            return;
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("stage-fade"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("stage-fade"),
+            layout: &self.tex_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+            ],
+        });
+        self.stage_target = Some(StageTarget { view, bind, size });
+    }
+
     fn submit_to(
         &mut self,
         vp: &Viewport,
@@ -1931,6 +2042,19 @@ impl Renderer {
             let end = movie_range.as_ref().map_or(verts.len(), |r| r.start);
             rotate_ndc(vp, &mut verts[..end], draw.rotation);
         }
+        // 震屏和旋转已经作用于舞台顶点，合成时按物理像素一对一采样。
+        let composite = draw.stage_fade.as_ref().map(|fade| {
+            self.ensure_stage_target(vp);
+            let start = verts.len() as u32;
+            let (w, h) = (vp.phys_w as f32, vp.phys_h as f32);
+            verts.extend(Self::quad_verts(
+                &Viewport::with_logical(vp.phys_w, vp.phys_h, w, h),
+                [0.0, 0.0, w, h],
+                [0.0, 0.0, 1.0, 1.0],
+                [fade.progress; 4],
+            ));
+            (fade, start..verts.len() as u32)
+        });
         let mut pinned: std::collections::HashSet<String> = sprite_ranges
             .iter()
             .map(|(_, name)| name.clone())
@@ -2040,6 +2164,27 @@ impl Renderer {
                     label: Some("frame"),
                 },
             );
+        if let Some(fade) = &draw.stage_fade {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("stage-fade"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.stage_target.as_ref().unwrap().view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            let (x, y, w, h) = vp.scissor();
+            pass.set_scissor_rect(x, y, w.max(1), h.max(1));
+            pass.set_vertex_buffer(0, self.vertex_buffer.as_ref().unwrap().slice(..));
+            self.draw_sprites(&mut pass, &sprite_ranges[fade.layers.clone()]);
+        }
         {
             let mut rpass = enc
                 .begin_render_pass(
@@ -2064,45 +2209,15 @@ impl Renderer {
             let (sx, sy, sw, sh) = vp.scissor();
             rpass.set_scissor_rect(sx, sy, sw.max(1), sh.max(1));
             rpass.set_vertex_buffer(0, self.vertex_buffer.as_ref().unwrap().slice(..));
-            rpass.set_pipeline(&self.sprite_pipe);
-            let mut active_blend = Some(SpriteBlend::Normal);
-            for (range, name) in sprite_ranges.iter().take(base_sprite_count) {
-                if let Some(movie_key) = name.strip_prefix(crate::layer_video::LAYER_MOVIE_PREFIX) {
-                    if let Some(texture) = self.layer_movie_textures.get(movie_key) {
-                        match &texture.kind {
-                            MovieTextureKind::Nv12 { bind, .. } => {
-                                rpass.set_pipeline(match texture.matrix {
-                                    MovieColorMatrix::Bt601Limited => &self.movie_nv12_pipe_601,
-                                    MovieColorMatrix::Bt709Limited => &self.movie_nv12_pipe_709,
-                                });
-                                rpass.set_bind_group(0, bind, &[]);
-                            }
-                            MovieTextureKind::Bgra8 { bind, .. }
-                            | MovieTextureKind::Rgba8 { bind, .. }
-                            | MovieTextureKind::External { bind, .. } => {
-                                rpass.set_pipeline(&self.movie_bgra_pipe);
-                                rpass.set_bind_group(0, bind, &[]);
-                            }
-                        }
-                        rpass.draw(range.start as u32..range.end as u32, 0..1);
-                        active_blend = None;
-                    }
-                    continue;
-                }
-                let blend = sprite_blend(name);
-                if active_blend != Some(blend) {
-                    rpass.set_pipeline(match blend {
-                        SpriteBlend::Normal => &self.sprite_pipe,
-                        SpriteBlend::Screen => &self.sprite_screen_pipe,
-                        SpriteBlend::Multiply => &self.sprite_multiply_pipe,
-                        SpriteBlend::Additive => &self.sprite_add_pipe,
-                    });
-                    active_blend = Some(blend);
-                }
-                if let Some(t) = self.textures.get(name) {
-                    rpass.set_bind_group(0, &t.bind, &[]);
-                    rpass.draw(range.start as u32..range.end as u32, 0..1);
-                }
+            let base = &sprite_ranges[..base_sprite_count];
+            if let Some((fade, quad)) = composite {
+                self.draw_sprites(&mut rpass, &base[..fade.layers.start]);
+                rpass.set_pipeline(&self.sprite_pipe);
+                rpass.set_bind_group(0, &self.stage_target.as_ref().unwrap().bind, &[]);
+                rpass.draw(quad, 0..1);
+                self.draw_sprites(&mut rpass, &base[fade.layers.end..]);
+            } else {
+                self.draw_sprites(&mut rpass, base);
             }
             if let (Some(range), Some(bind)) = (
                 mask_range,
@@ -2186,7 +2301,33 @@ impl Renderer {
 
 #[cfg(test)]
 mod blend_tests {
-    use super::{sprite_blend, SpriteBlend};
+    use super::{sprite_blend, SpriteBlend, SpriteDraw, StageFade};
+
+    #[test]
+    fn stand_fade_groups_only_the_new_stage_and_preserves_layer_opacity() {
+        let mut sprites = vec![SpriteDraw::full("old")];
+        let (_, fade) = StageFade::compose(&mut sprites, 0.5, true, |sprites, opacity| {
+            for (name, alpha) in [("bg", 1.0), ("stand", 1.0), ("overlay", 0.3)] {
+                let mut sprite = SpriteDraw::full(name);
+                sprite.color = [alpha * opacity; 4];
+                sprites.push(sprite);
+            }
+        });
+        sprites.push(SpriteDraw::full("panel"));
+        let fade = fade.unwrap();
+        assert_eq!(fade.layers, 1..4);
+        assert_eq!(fade.progress, 0.5);
+        assert_eq!(sprites[1].color, [1.0; 4]);
+        assert_eq!(sprites[2].color, [1.0; 4]);
+        assert_eq!(sprites[3].color, [0.3; 4]);
+    }
+
+    #[test]
+    fn background_only_fade_keeps_direct_blending() {
+        let (opacity, fade) = StageFade::compose(&mut Vec::new(), 0.4, false, |_, a| a);
+        assert!(fade.is_none());
+        assert_eq!(opacity, 0.4);
+    }
 
     #[test]
     fn detects_blend_mode_from_resource_suffix_ignoring_case_and_fx() {

@@ -17,7 +17,7 @@ use crate::platform::api::{
     ScreenMode, WindowGeometry,
 };
 use crate::render::gpu::{
-    EffectSpriteDraw, FrameDraw, MaskTransitionDraw, Renderer, SpriteDraw,
+    EffectSpriteDraw, FrameDraw, MaskTransitionDraw, Renderer, SpriteDraw, StageFade,
 };
 use crate::render::text::{
     layout_ex, layout_name, speaker_display_for_panel, GlyphQuad, TextBox, MSG_BOX_BAR, MSG_BOX_FULL,
@@ -256,7 +256,7 @@ pub struct Engine {
     pub rclicks_at: Vec<std::time::Duration>,
     pub hovers_at: Vec<(std::time::Duration, f32, f32)>,
     pub save_at: Option<(std::time::Duration, PathBuf)>,
-    cg_ani: Option<Rc<eden_formats::Ani>>,
+    stand_anims: std::collections::BTreeMap<String, Option<crate::scene::CgAnim>>,
     shake_snapshot: Option<ShakeSnapshot>,
     progress: std::collections::BTreeMap<String, String>,
     /// 结局标记（见 `completion`），第一次需要时扫一遍脚本得出。
@@ -447,7 +447,7 @@ impl Engine {
             Rc::clone(&storage),
         )
         .with_voice_keys(Rc::clone(&voice_keys));
-        progress.entry("EYE_SEQ_DEFAULT".into()).or_insert_with(|| "3".into());
+        progress.entry("EYE_SEQ_DEFAULT".into()).or_insert_with(|| "2".into());
         let mut vm = Vm::new(
             host,
             &entry_script,
@@ -507,7 +507,7 @@ impl Engine {
             rclicks_at: Vec::new(),
             hovers_at: Vec::new(),
             save_at: None,
-            cg_ani: None,
+            stand_anims: Default::default(),
             shake_snapshot: None,
             progress,
             ending_flags: std::cell::OnceCell::new(),
@@ -1259,49 +1259,84 @@ impl Engine {
         }
     }
     fn tick_cg_anim(&mut self) {
-        let (bg_name, need_build) = {
-            let s = self.scene.borrow();
-            let name = s
-                .bg
-                .as_ref()
-                .map(|b| crate::image_fx::base_name(&b.name).to_ascii_lowercase());
-            (name.clone(), name.is_some() && s.cg_anim.is_none())
+        use crate::scene::{
+            normalize_speaker_name, CgAnim, MOUTH_STEP_TICKS,
         };
-        if need_build {
-            let name = bg_name.unwrap();
-            let ani = self.native_vfs.as_ref().and_then(|vfs| vfs.ani(&name));
-            let anim = ani
-                .as_ref()
-                .and_then(|ani| {
-                    let mut chars: Vec<String> = Vec::new();
-                    for f in &ani.frames {
-                        if let Some(nm) = f.label.split(' ').next() {
-                            if nm != f.label && !chars.iter().any(|c| c == nm) {
-                                chars.push(nm.to_string());
-                            }
-                        }
-                    }
-                    (!chars.is_empty()).then(|| crate::scene::CgAnim::new(&name, chars))
-                });
-            self.scene.borrow_mut().cg_anim = anim;
-            self.cg_ani = ani;
+        let Some(vfs) = &self.native_vfs else { return };
+        let mut scene = self.scene.borrow_mut();
+        if self.settings.borrow().animation == 0 {
+            scene.cg_anim = None;
+            self.stand_anims.clear();
+            return;
         }
-        let (voice, speaker) = {
-            let s = self.scene.borrow();
-            let v = s
-                .message
-                .as_ref()
-                .map(|m| (m.voice.is_some(), 0u32))
-                .unwrap_or((false, 0));
-            (v, s.message.as_ref().and_then(|m| m.speaker.clone()))
+        if scene.active_tr.is_some() {
+            return;
+        }
+        let seq = self.vm.as_ref()
+            .and_then(|vm| vm.globals().get("EYE_SEQ_DEFAULT"))
+            .and_then(|value| value.parse().ok()).unwrap_or(2);
+        let load = |name: &str| {
+            let base = crate::image_fx::base_name(name);
+            CgAnim::from_ani(base, vfs.ani(base)?.as_ref(), seq)
         };
-        let (has_voice, _) = voice;
-        let level = (self.audio.borrow().voice_level() * 1000.0) as u32;
-        let voice = (has_voice, level);
-        if self.settings.borrow().animation != 0 {
-            if let Some(anim) = &mut self.scene.borrow_mut().cg_anim {
-                anim.tick(speaker.as_deref(), voice);
+        if scene.cg_anim.is_none() {
+            scene.cg_anim = scene.bg.as_ref().and_then(|bg| load(&bg.name));
+        }
+        let stands = scene.visible_stands();
+        self.stand_anims.retain(|key, _| stands.iter().any(|s| s.resource == *key));
+        for stand in stands {
+            if stand.visible && stand.movie.is_none() && !stand.resource.is_empty() {
+                self.stand_anims.entry(stand.resource).or_insert_with_key(|key| load(key));
             }
+        }
+        let msg = scene.message.as_ref();
+        let mut speaker = msg
+            .and_then(|m| m.speaker.as_deref())
+            .map(normalize_speaker_name)
+            .filter(|s| !s.is_empty());
+        let voice = msg.and_then(|m| m.voice.as_deref());
+        let exact = speaker.as_deref().is_some_and(|spk| {
+            scene.cg_anim.iter().chain(self.stand_anims.values().flatten())
+                .any(|anim| anim.chars.iter().any(|c| c.matches_speaker(spk)))
+        });
+        if let Some(voice) = voice.filter(|_| !exact) {
+            let mut candidates = self.stand_anims.values().flatten()
+                .filter(|anim| anim.matches_voice(voice));
+            if let Some(anim) = candidates.next() {
+                if candidates.next().is_none() {
+                    speaker = Some(anim.chars[0].name.clone());
+                }
+            } else if speaker.is_some() {
+                // 汉化版单人 CG（如 `ev*.png`，文件名不含角色英文名）且整屏仅有一名带口型帧的角色时，兜底匹配该角色；
+                // 带 `st_` 前缀的立绘若语音前缀不匹配则不误张嘴，避免场外角色说话牵动画面中沉默人物。
+                let mut mouth_actors = scene
+                    .cg_anim
+                    .iter()
+                    .chain(self.stand_anims.values().flatten())
+                    .flat_map(|anim| {
+                        let is_st = anim
+                            .png
+                            .rsplit(['/', '\\'])
+                            .next()
+                            .is_some_and(|s| s.starts_with("st_"));
+                        anim.chars
+                            .iter()
+                            .filter(|c| c.has_mouth())
+                            .map(move |c| (is_st, c.name.as_str()))
+                    });
+                if let (Some((false, actor)), None) = (mouth_actors.next(), mouth_actors.next()) {
+                    speaker = Some(actor.to_owned());
+                }
+            }
+        }
+        let audio = self.audio.borrow();
+        let playing = voice.is_some() && audio.voice_playing();
+        let lip_sample = audio.voice_lip_sample();
+        let fallback_level = (audio.voice_level() * 32768.0).round().clamp(0.0, 32768.0) as u32;
+        for anim in scene.cg_anim.iter_mut().chain(self.stand_anims.values_mut().flatten()) {
+            let (lip_seq, lip_level) = lip_sample
+                .unwrap_or_else(|| (anim.tick / MOUTH_STEP_TICKS + 1, fallback_level));
+            anim.tick(speaker.as_deref(), (playing, lip_seq, lip_level));
         }
     }
     fn to_title(&mut self) {
@@ -4223,6 +4258,7 @@ impl Engine {
         mask_tr: &mut Option<MaskTransitionDraw>,
         effects: &mut Vec<EffectSpriteDraw>,
         layer_movies: &mut Vec<(String, crate::video::MovieFrame)>,
+        stage_fade: &mut Option<StageFade>,
         fg_rotation: &mut Option<(std::ops::Range<usize>, crate::stage_fx::FgRotation)>,
     ) {
         // 列表式回看叠在当前画面上，不回放旧画面，也不画消息框。
@@ -4236,14 +4272,7 @@ impl Engine {
         let backlog_active = self.backlog.is_some() && !list_backlog;
         let panel_hidden = self.message_panel_hidden || list_backlog;
         let alpha = scene.transition_alpha();
-        let cur_stage = crate::scene::StageLayers {
-            bg: scene.bg.clone(),
-            stands: scene.visible_stands(),
-            fg_layers: scene.fg_layers.clone(),
-            fg_prefix: scene.fg_prefix.clone(),
-            fg_x: scene.fg_x,
-            fg_y: scene.fg_y,
-        };
+        let cur_stage = scene.stage_snapshot();
         if let Some(prev) = &scene.prev_stage {
             self.push_stage_layers(prev, 1.0, sprites, layer_movies, false, None);
             if let Some(tr) = &scene.active_tr {
@@ -4261,7 +4290,20 @@ impl Engine {
                         progress: alpha,
                     });
                 } else {
-                    let range = self.push_stage_layers(&cur_stage, alpha, sprites, layer_movies, false, Some(&scene));
+                    let (range, fade) = StageFade::compose(
+                        sprites,
+                        alpha,
+                        !cur_stage.stands.is_empty()
+                            || !prev.stands.is_empty()
+                            || !cur_stage.fg_layers.is_empty()
+                            || cur_stage.fg_prefix.is_some(),
+                        |sprites, opacity| {
+                            self.push_stage_layers(
+                                &cur_stage, opacity, sprites, layer_movies, false, Some(&scene),
+                            )
+                        },
+                    );
+                    *stage_fade = fade;
                     *fg_rotation = scene.rotation.clone().map(|r| (range, r));
                 }
             }
@@ -4686,6 +4728,7 @@ impl Engine {
         let mut sprites2: Vec<SpriteDraw> = Vec::new();
         let mut glyphs2: Vec<GlyphQuad> = Vec::new();
         let mut effects: Vec<EffectSpriteDraw> = Vec::new();
+        let mut stage_fade = None;
         let mut fg_rotation = None;
         let mut layer_movies: Vec<(String, crate::video::MovieFrame)> = Vec::new();
         let mut mask_tr: Option<MaskTransitionDraw> = None;
@@ -4705,6 +4748,7 @@ impl Engine {
                     &mut mask_tr,
                     &mut effects,
                     &mut layer_movies,
+                    &mut stage_fade,
                     &mut fg_rotation,
                 )
             }
@@ -6012,6 +6056,7 @@ impl Engine {
                     &mut mask_tr,
                     &mut effects,
                     &mut layer_movies,
+                    &mut stage_fade,
                     &mut fg_rotation,
                 );
                 if self.scene.borrow().movie.is_some() {
@@ -6144,6 +6189,7 @@ impl Engine {
                 movie: self.movie.borrow().current_frame(),
                 layer_movies,
                 rotation: 0.0,
+                stage_fade,
                 fg_rotation,
             },
             mask_tr,
@@ -6305,8 +6351,9 @@ impl Engine {
                 sprites.push(sprite);
             }
             if draw_cg_anim {
-                let scene = self.scene.borrow();
-                self.push_cg_patches(&scene, sprites);
+                if let Some(anim) = scene.and_then(|s| s.cg_anim.as_ref()) {
+                    self.push_face_patches(anim, sprites);
+                }
             }
         } else if let Some(far_name) = walk.and_then(|w| w.bg_far.as_deref()) {
             let bg = crate::scene::BgSlot { name: far_name.to_owned(), win_x: 0, win_y: 0 };
@@ -6365,6 +6412,7 @@ impl Engine {
                 continue;
             };
             let [ol, or, _ot, ob] = img.offsets;
+            let first = sprites.len();
             if ol == 0 && or == 0 && ob == 0 && stand.x == 0 && stand.y_off == 0 && img.logical_w >= lw {
                 let (tw, th) = img.logical_size();
                 let sx = bg_x.clamp(0.0, (tw - lw).max(0.0));
@@ -6393,6 +6441,11 @@ impl Engine {
                     uv: [0.0, 0.0, 1.0, 1.0],
                     color: [sa; 4],
                 });
+            }
+            if draw_cg_anim && sprites.len() == first + 1 {
+                if let Some(Some(anim)) = self.stand_anims.get(&stand.resource) {
+                    self.push_face_patches(anim, sprites);
+                }
             }
         }
         if let Some(overlay) = walk.and_then(|w| w.overlay.as_deref()) {
@@ -6460,49 +6513,42 @@ impl Engine {
         }
         fg_start..sprites.len()
     }
-    fn push_cg_patches(&self, scene: &Scene, sprites: &mut Vec<SpriteDraw>) {
-        let (Some(bg), Some(anim), Some(ani)) = (&scene.bg, &scene.cg_anim, &self.cg_ani)
-        else {
-            return;
-        };
-        let (lw, lh) = (self.logical_w, self.logical_h);
-        let (tw, th) = self
-            .resources
-            .request_image(&bg.name)
-            .ready()
-            .map(|i| i.logical_size())
-            .unwrap_or((lw, lh));
-        let win_x = (bg.win_x as f32).clamp(0.0, (tw - lw).max(0.0));
-        let win_y = (bg.win_y as f32).clamp(0.0, (th - lh).max(0.0));
-        let push_patch = |sprites: &mut Vec<SpriteDraw>, label: &str| {
-            let Some(idx) = ani.frames.iter().position(|f| f.label == label) else {
+    fn push_face_patches(&self, anim: &crate::scene::CgAnim, sprites: &mut Vec<SpriteDraw>) {
+        let Some(vfs) = &self.native_vfs else { return };
+        let Some(parent) = sprites.last() else { return };
+        let Some(img) = self.resources.request_image(&parent.image).ready() else { return };
+        let Some(ani) = vfs.ani(&anim.png) else { return };
+        let [u, v, uw, vh] = parent.uv;
+        let [x, y, w, h] = parent.rect;
+        let color = parent.color;
+        let fx = crate::image_fx::split(&parent.image).map(|(_, fx)| fx);
+        let sx = w / (uw * img.logical_w);
+        let sy = h / (vh * img.logical_h);
+        let mut push = |idx: usize| {
+            let Some((key, px, py, pw, ph)) = vfs.ani_frame_image(&anim.png, &ani, idx) else {
                 return;
             };
-            let Some((key, frame_x, frame_y, w, h)) = self
-                .native_vfs
-                .as_ref()
-                .and_then(|vfs| vfs.ani_frame_image(&anim.png, ani, idx)) else {
-                return;
-            };
-            let x = frame_x - win_x;
-            let y = frame_y - win_y;
-            if x + w <= 0.0 || x >= lw || y + h <= 0.0 || y >= lh {
-                return;
-            }
-            sprites
-                .push(SpriteDraw {
-                    image: key,
-                    rect: [x, y, w, h],
-                    uv: [0.0, 0.0, 1.0, 1.0],
-                    color: [1.0; 4],
-                });
+            sprites.push(SpriteDraw {
+                image: fx.as_ref().map_or_else(|| key.clone(), |f| crate::image_fx::decorate(&key, f)),
+                rect: [
+                    x + (px - u * img.logical_w) * sx,
+                    y + (py - v * img.logical_h) * sy,
+                    pw * sx, ph * sy,
+                ],
+                uv: [0.0, 0.0, 1.0, 1.0],
+                color,
+            });
         };
         for c in &anim.chars {
-            let eye = crate::scene::EYE_WORDS[c.eye.state.clamp(0, 2) as usize];
-            push_patch(sprites, &format!("{} {eye}", c.name));
+            if c.eye.state != 0 {
+                if let Some(idx) = c.eye_frames.get(c.eye.state as usize).copied().flatten() {
+                    push(idx);
+                }
+            }
             if c.mouth.state != 0 {
-                let m = crate::scene::MOUTH_WORDS[c.mouth.state as usize];
-                push_patch(sprites, &format!("{} {m}", c.name));
+                if let Some(idx) = c.mouth_frames.get(c.mouth.state as usize).copied().flatten() {
+                    push(idx);
+                }
             }
         }
     }

@@ -232,10 +232,15 @@ pub enum LoaderCmd {
     Stop { slot: usize },
 }
 const TAP_LEN: usize = 2048;
+/// 原程序 `CSoundClip` 语音分块大小：`0x2000` 字节 = 4096 个 16-bit 单声道样本 @ 44100 Hz（约 92.88 ms）。
+const VOICE_LIP_SRC_SAMPLES: u64 = 4096;
+const VOICE_LIP_SRC_RATE: u64 = 44_100;
 pub struct MixerShared {
     slots: Mutex<[SlotCtl; SLOTS]>,
     tap: Mutex<VecDeque<f32>>,
     voice_peak: AtomicU32,
+    /// 高 32 位为单调递增的语音块序号 `seq`，低 32 位为 16-bit PCM 平均绝对振幅（`0..=32768`）。
+    voice_lip: AtomicU64,
     alive: [AtomicBool; SLOTS],
     next_generation: AtomicU64,
     pub device_rate: u32,
@@ -254,6 +259,7 @@ impl MixerShared {
             slots: Mutex::new(std::array::from_fn(|_| mk())),
             tap: Mutex::new(VecDeque::with_capacity(TAP_LEN)),
             voice_peak: AtomicU32::new(0),
+            voice_lip: AtomicU64::new(0),
             alive: std::array::from_fn(|_| AtomicBool::new(false)),
             next_generation: AtomicU64::new(1),
             device_rate,
@@ -311,6 +317,9 @@ impl MixerShared {
                 });
             s.kind = kind;
             s.stopping = false;
+        }
+        if matches!(kind, SlotKind::Voice) {
+            self.reset_voice_lip();
         }
         self.alive[slot].store(true, Ordering::Release);
         let _ = tx
@@ -433,6 +442,30 @@ impl MixerShared {
     pub fn voice_level(&self) -> f32 {
         f32::from_bits(self.voice_peak.load(Ordering::Relaxed))
     }
+    pub fn voice_lip_sample(&self) -> (u64, u32) {
+        let packed = self.voice_lip.load(Ordering::Relaxed);
+        (packed >> 32, packed as u32)
+    }
+    fn store_voice_lip(&self, level: u32) {
+        let _ = self.voice_lip.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |packed| {
+                let next_seq = (packed >> 32).wrapping_add(1).max(1);
+                Some((next_seq << 32) | u64::from(level))
+            },
+        );
+    }
+    fn reset_voice_lip(&self) {
+        self.store_voice_lip(0);
+    }
+    fn publish_voice_lip(&self, sum: f64, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let avg = ((sum / count as f64) * 32768.0).round().clamp(0.0, 32768.0) as u32;
+        self.store_voice_lip(avg);
+    }
     pub fn spectrum(&self, out: &mut [f32]) {
         const N: usize = 512;
         out.fill(0.0);
@@ -485,6 +518,9 @@ impl MixerShared {
         }
         let mut tap = self.tap.lock().unwrap();
         let mut voice_peak_peak = 0.0f32;
+        let voice_window = ((u64::from(self.device_rate) * VOICE_LIP_SRC_SAMPLES)
+            / VOICE_LIP_SRC_RATE)
+            .max(1) as usize;
         for frame in data.chunks_mut(2) {
             let (mut l, mut r) = (0.0f32, 0.0f32);
             let mut bgm_mono = 0.0f32;
@@ -516,15 +552,21 @@ impl MixerShared {
                         continue;
                     }
                 }
-                let rs = &mut resamp.0[s];
+                let rs = &mut resamp.slots[s];
                 if rs.generation != pipe.generation {
                     rs.pos = 0.0;
                     rs.prev = [0.0; 2];
                     rs.cur = [0.0; 2];
                     rs.generation = pipe.generation;
+                    if matches!(ctl.kind, SlotKind::Voice) {
+                        resamp.voice_sum = 0.0;
+                        resamp.voice_count = 0;
+                        resamp.voice_gen = pipe.generation;
+                    }
                 }
                 let ratio = pipe.src_rate as f64 / self.device_rate as f64;
                 rs.pos += ratio;
+                let mut hit_eof = false;
                 while rs.pos >= 1.0 {
                     rs.pos -= 1.0;
                     rs.prev = rs.cur;
@@ -537,6 +579,7 @@ impl MixerShared {
                     } else if pipe.eof {
                         rs.cur = [0.0, 0.0];
                         self.alive[s].store(false, Ordering::Release);
+                        hit_eof = true;
                         break;
                     } else {
                         rs.pos = 0.0;
@@ -546,14 +589,29 @@ impl MixerShared {
                 let t = rs.pos as f32;
                 let (gl, gr) = pan_gains(ctl.pan);
                 let g = volume_gain(ctl.volume);
-                let sl = (rs.prev[0] + (rs.cur[0] - rs.prev[0]) * t) * g * gl;
-                let sr = (rs.prev[1] + (rs.cur[1] - rs.prev[1]) * t) * g * gr;
+                let left = rs.prev[0] + (rs.cur[0] - rs.prev[0]) * t;
+                let right = rs.prev[1] + (rs.cur[1] - rs.prev[1]) * t;
+                let sl = left * g * gl;
+                let sr = right * g * gr;
                 l += sl;
                 r += sr;
                 match ctl.kind {
                     SlotKind::Bgm => bgm_mono += (sl + sr) * 0.5,
                     SlotKind::Voice => {
-                        voice_peak_peak = voice_peak_peak.max(sl.abs()).max(sr.abs());
+                        voice_peak_peak = voice_peak_peak.max(left.abs()).max(right.abs());
+                        if resamp.voice_gen == pipe.generation {
+                            resamp.voice_sum += f64::from(left.abs() + right.abs()) * 0.5;
+                            resamp.voice_count += 1;
+                            if resamp.voice_count >= voice_window {
+                                self.publish_voice_lip(resamp.voice_sum, resamp.voice_count);
+                                resamp.voice_sum = 0.0;
+                                resamp.voice_count = 0;
+                            } else if hit_eof && resamp.voice_count > 0 {
+                                self.publish_voice_lip(resamp.voice_sum, resamp.voice_count);
+                                resamp.voice_sum = 0.0;
+                                resamp.voice_count = 0;
+                            }
+                        }
                     }
                     SlotKind::Other | SlotKind::Aux => {}
                 }
@@ -567,7 +625,7 @@ impl MixerShared {
         }
         let prev = f32::from_bits(self.voice_peak.load(Ordering::Relaxed));
         let decay = 0.5f32
-            .powf(data.len() as f32 / 2.0 / (0.3 * self.device_rate as f32));
+            .powf(data.len() as f32 / 2.0 / (0.025 * self.device_rate as f32));
         let next = voice_peak_peak.max(prev * decay).min(1.0);
         self.voice_peak.store(next.to_bits(), Ordering::Relaxed);
     }
@@ -588,10 +646,20 @@ impl Resamp {
         }
     }
 }
-pub struct ResampBank(pub [Resamp; SLOTS]);
+pub struct ResampBank {
+    slots: [Resamp; SLOTS],
+    voice_sum: f64,
+    voice_count: usize,
+    voice_gen: u64,
+}
 impl ResampBank {
     pub fn new() -> Self {
-        ResampBank(std::array::from_fn(|_| Resamp::new()))
+        ResampBank {
+            slots: std::array::from_fn(|_| Resamp::new()),
+            voice_sum: 0.0,
+            voice_count: 0,
+            voice_gen: 0,
+        }
     }
 }
 pub fn loader_loop(rx: std::sync::mpsc::Receiver<LoaderCmd>, shared: Arc<MixerShared>) {
@@ -842,6 +910,71 @@ fn fft(re: &mut [f32; 512], im: &mut [f32; 512]) {
             i += len;
         }
         len <<= 1;
+    }
+}
+
+#[cfg(test)]
+mod lip_sample_tests {
+    use super::*;
+
+    #[test]
+    fn voice_lip_window_matches_native_93ms_mean_abs_independent_of_volume() {
+        for device_rate in [44_100u32, 48_000u32] {
+            let shared = MixerShared::new(device_rate);
+            let mut bank = ResampBank::new();
+            let pipe = Arc::new(Mutex::new(Pipe {
+                buf: VecDeque::new(),
+                src_rate: 44_100,
+                eof: false,
+                loop_: false,
+                generation: 1,
+                frames_read: 0,
+            }));
+            {
+                let mut p = pipe.lock().unwrap();
+                // 第一段严格 4096 样本（~92.88 ms @ 44.1 kHz）恒定 0.25 振幅，第二段恒定 0.5 振幅
+                for _ in 0..VOICE_LIP_SRC_SAMPLES {
+                    p.buf.push_back(0.25);
+                    p.buf.push_back(-0.25);
+                }
+                for _ in 0..(VOICE_LIP_SRC_SAMPLES + 256) {
+                    p.buf.push_back(0.5);
+                    p.buf.push_back(-0.5);
+                }
+                p.eof = true;
+            }
+            {
+                let mut slots = shared.slots.lock().unwrap();
+                slots[0].pipe = Some(Arc::clone(&pipe));
+                slots[0].kind = SlotKind::Voice;
+                slots[0].volume = 0; // 静音/低音量时原程序仍按原始解码 PCM 驱动口型
+            }
+            shared.alive[0].store(true, Ordering::Release);
+
+            let win = ((u64::from(device_rate) * VOICE_LIP_SRC_SAMPLES) / VOICE_LIP_SRC_RATE)
+                as usize;
+            let mut out = vec![0.0f32; (win - 10) * 2];
+            shared.mix(&mut bank, &mut out);
+            assert_eq!(shared.voice_lip_sample().0, 0, "未满 93ms 窗口不应提前更新");
+
+            let mut out2 = vec![0.0f32; 20 * 2];
+            shared.mix(&mut bank, &mut out2);
+            let (seq1, lvl1) = shared.voice_lip_sample();
+            assert_eq!(seq1, 1);
+            assert!(
+                (lvl1 as i32 - 8192).abs() <= 64,
+                "device_rate={device_rate}, lvl1={lvl1}"
+            );
+
+            let mut out3 = vec![0.0f32; win * 2];
+            shared.mix(&mut bank, &mut out3);
+            let (seq2, lvl2) = shared.voice_lip_sample();
+            assert_eq!(seq2, 2);
+            assert!(
+                (lvl2 as i32 - 16384).abs() <= 64,
+                "device_rate={device_rate}, lvl2={lvl2}"
+            );
+        }
     }
 }
 

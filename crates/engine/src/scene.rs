@@ -352,12 +352,16 @@ pub const EYE_SEQ: [&[(i16, u16)]; 6] = [
         (0, 75),
         (-1, 0),
     ],
-    &[(0, 3), (1, 3), (2, 3), (1, 3), (-1, 0)],
+    &[(0, 30), (1, 30), (2, 30), (1, 30), (-1, 0)],
 ];
 pub const EYE_OPEN_RAND_MOD: u32 = 500;
 pub const EYE_OPEN_RAND_BASE: u32 = 50;
 pub const EYE_WORDS: [&str; 3] = ["開き目", "中目", "閉じ目"];
 pub const MOUTH_WORDS: [&str; 3] = ["閉じ口", "中口", "開き口"];
+/// 原程序 `0x40cf40` 口型阈值：16-bit PCM 块平均绝对振幅 >= `0x320`（800 / 32768）。
+pub const MOUTH_LEVEL_THRESHOLD: u32 = 0x320;
+/// 语音停止或后端无分块序号时，按 100 Hz 时钟约每 90 ms 推进一步（用于 `2 -> 1 -> 0` 平滑闭口）。
+pub const MOUTH_STEP_TICKS: u64 = 9;
 #[derive(Debug, Clone, PartialEq)]
 pub struct EyeWalker {
     pub seq_sel: usize,
@@ -394,7 +398,8 @@ impl EyeWalker {
             }
             self.state = s;
             self.countdown = t as i32;
-            if s == 0 && self.seq_sel < 5 {
+            // 原程序 `0x40c999`：仅在序列首项（`seq_idx == 0`）叠加随机等待，保留后续双眨眼间隔。
+            if self.seq_idx == 0 && self.seq_sel < 5 {
                 self.countdown
                     += (rand_u32() % EYE_OPEN_RAND_MOD + EYE_OPEN_RAND_BASE) as i32;
             }
@@ -409,6 +414,7 @@ pub struct MouthState {
     pub state: u8,
     last_seq: u64,
     prev_level: u32,
+    idle_ticks: u64,
 }
 impl Default for MouthState {
     fn default() -> Self {
@@ -421,41 +427,73 @@ impl MouthState {
             state: 0,
             last_seq: 0,
             prev_level: 0,
+            idle_ticks: 0,
         }
     }
+    /// 复刻原程序 `0x40cf40` 的相邻语音块强度比较状态机（`level` 为 16-bit PCM 平均绝对振幅 `0..=32768`）。
+    /// 语音停止时按约 90 ms 步进 `2 -> 1 -> 0` 平滑闭口，不随刷新率加速，也不卡在半开状态。
     pub fn tick(&mut self, seq: u64, playing: bool, level: u32) -> Option<u8> {
+        if !playing {
+            if self.state == 0 {
+                self.prev_level = 0;
+                self.idle_ticks = 0;
+                return None;
+            }
+            self.idle_ticks += 1;
+            if self.idle_ticks < MOUTH_STEP_TICKS {
+                return None;
+            }
+            self.idle_ticks = 0;
+            let next = if self.state == 2 { 1 } else { 0 };
+            self.state = next;
+            if next == 0 {
+                self.prev_level = 0;
+            }
+            return Some(next);
+        }
+        self.idle_ticks = 0;
         if self.last_seq == seq {
             return None;
         }
         self.last_seq = seq;
-        let next = if playing && level >= 0x320 {
+        let next = if level >= MOUTH_LEVEL_THRESHOLD {
             if level > self.prev_level {
-                Some(if self.state != 0 { 2 } else { 1 })
-            } else if self.state == 1 && level < self.prev_level / 2 {
-                Some(0)
+                if self.state != 0 { 2 } else { 1 }
+            } else if self.state == 1 {
+                if level < (self.prev_level >> 1) { 0 } else { 1 }
             } else {
-                None
+                1
             }
-        } else if self.state != 2 {
-            Some(0)
+        } else if self.state == 2 {
+            1
         } else {
-            None
+            0
         };
         self.prev_level = level;
-        match next {
-            Some(s) => {
-                self.state = s;
-                Some(s)
-            }
-            None => None,
+        if self.state == next {
+            return None;
         }
+        self.state = next;
+        Some(next)
     }
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct CgCharAnim {
     pub name: String,
+    pub canonical_name: String,
     pub eye: EyeWalker,
     pub mouth: MouthState,
+    pub eye_frames: [Option<usize>; 3],
+    pub mouth_frames: [Option<usize>; 3],
+}
+impl CgCharAnim {
+    pub fn has_mouth(&self) -> bool {
+        self.mouth_frames[1].is_some() || self.mouth_frames[2].is_some()
+    }
+    pub fn matches_speaker(&self, normalized_speaker: &str) -> bool {
+        !normalized_speaker.is_empty()
+            && (self.canonical_name == normalized_speaker || self.name == normalized_speaker)
+    }
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct CgAnim {
@@ -469,29 +507,126 @@ impl CgAnim {
             png: png.to_ascii_lowercase(),
             chars: char_names
                 .into_iter()
-                .map(|name| CgCharAnim {
-                    name,
-                    eye: EyeWalker::new(2),
-                    mouth: MouthState::new(),
+                .map(|name| {
+                    let canonical_name = normalize_ani_actor(&name);
+                    CgCharAnim {
+                        name,
+                        canonical_name,
+                        eye: EyeWalker::new(2),
+                        mouth: MouthState::new(),
+                        eye_frames: [None; 3],
+                        mouth_frames: [None; 3],
+                    }
                 })
                 .collect(),
             tick: 0,
         }
     }
-    pub fn tick(&mut self, speaker: Option<&str>, voice: (bool, u32)) {
+    pub fn from_ani(png: &str, ani: &eden_formats::Ani, seq: usize) -> Option<Self> {
+        let default_seq = seq.min(EYE_SEQ.len() - 1);
+        let mut chars: Vec<CgCharAnim> = Vec::new();
+        for (idx, frame) in ani.frames.iter().enumerate() {
+            let Some((raw_name, part, seq_override)) = parse_ani_frame_label(&frame.label) else {
+                continue;
+            };
+            let pos = if let Some(p) = chars.iter().position(|c| c.name == raw_name) {
+                p
+            } else {
+                chars.push(CgCharAnim {
+                    name: raw_name.to_owned(),
+                    canonical_name: normalize_ani_actor(raw_name),
+                    eye: EyeWalker::new(seq_override.unwrap_or(default_seq)),
+                    mouth: MouthState::new(),
+                    eye_frames: [None; 3],
+                    mouth_frames: [None; 3],
+                });
+                chars.len() - 1
+            };
+            let entry = &mut chars[pos];
+            if let Some(sel) = seq_override {
+                entry.eye = EyeWalker::new(sel);
+            }
+            if let Some(eye_idx) = EYE_WORDS.iter().position(|&w| w == part) {
+                entry.eye_frames[eye_idx].get_or_insert(idx);
+            } else if let Some(mouth_idx) = MOUTH_WORDS.iter().position(|&w| w == part) {
+                entry.mouth_frames[mouth_idx].get_or_insert(idx);
+            }
+        }
+        if chars.is_empty() {
+            return None;
+        }
+        Some(CgAnim {
+            png: png.to_ascii_lowercase(),
+            chars,
+            tick: 0,
+        })
+    }
+
+    pub fn tick(&mut self, speaker: Option<&str>, voice: (bool, u64, u32)) {
         self.tick += 1;
-        let spk = speaker
-            .map(|s| s.trim_matches(['@', '#']).replace(['　', ' ', '\t'], ""))
-            .unwrap_or_default();
+        let (playing, seq, level) = voice;
         for c in &mut self.chars {
             c.eye.tick();
-            if !spk.is_empty() && c.name == spk {
-                c.mouth.tick(self.tick, voice.0, voice.1);
-            } else if c.mouth.state != 0 {
-                c.mouth.state = 0;
+            let speaking = playing && speaker.is_some_and(|s| c.matches_speaker(s));
+            c.mouth.tick(seq, speaking, if speaking { level } else { 0 });
+        }
+    }
+
+    /// 汉化脚本可能改写说话人名，按语音前缀与立绘文件名 `st_<name>`（首字母相同且为有序子序列）唯一匹配。
+    pub(crate) fn matches_voice(&self, voice: &str) -> bool {
+        let Some((key, _)) = voice.split_once(['-', '_']) else { return false };
+        let Some(stem) = self.png.rsplit(['/', '\\']).next().and_then(|s| s.strip_prefix("st_"))
+            else { return false };
+        let name = &stem[..stem.bytes().take_while(u8::is_ascii_alphabetic).count()];
+        if key.len() < 3 || self.chars.len() != 1 || name.is_empty() {
+            return false;
+        }
+        let key = key.to_ascii_lowercase();
+        let mut kb = key.bytes();
+        let mut nb = name.bytes();
+        let (Some(first_k), Some(first_n)) = (kb.next(), nb.next()) else { return false };
+        if first_k != first_n {
+            return false;
+        }
+        kb.all(|kc| nb.any(|nc| nc == kc))
+    }
+}
+fn parse_ani_frame_label(label: &str) -> Option<(&str, &str, Option<usize>)> {
+    let trimmed = label.trim();
+    let (head, tail) = trimmed.rsplit_once(' ')?;
+    if EYE_WORDS.contains(&tail) || MOUTH_WORDS.contains(&tail) {
+        return Some((head, tail, None));
+    }
+    let seq_override = tail.parse::<usize>().ok().filter(|&n| n < EYE_SEQ.len())?;
+    let (name, part) = head.rsplit_once(' ')?;
+    if EYE_WORDS.contains(&part) || MOUTH_WORDS.contains(&part) {
+        Some((name, part, Some(seq_override)))
+    } else {
+        None
+    }
+}
+/// 原程序 `0x43ad90`：剥离 `.ani` 角色名前导小写/`$` 标记、尾部 `<...>` 与空白。
+pub(crate) fn normalize_ani_actor(name: &str) -> String {
+    let mut s = name;
+    if s.len() > 1 {
+        if let Some(first) = s.as_bytes().first().copied() {
+            if first.is_ascii_lowercase() || first == b'$' {
+                s = &s[1..];
             }
         }
     }
+    if s.ends_with('>') {
+        if let Some(pos) = s.find('<') {
+            s = &s[..pos];
+        }
+    }
+    s.replace(['　', ' ', '\t'], "")
+}
+/// 原程序 `0x43b1fd`：截取 `=` 前段，并剥离 `@`/`#`/`*` 与空白。
+pub(crate) fn normalize_speaker_name(speaker: &str) -> String {
+    let head = speaker.split('=').next().unwrap_or(speaker);
+    head.trim_matches(['@', '#', '*'])
+        .replace(['　', ' ', '\t'], "")
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct MovieRequest {
@@ -1003,18 +1138,7 @@ impl Scene {
     ) {
         self.finish_scroll();
         self.cg_anim = None;
-        let old_stage = StageLayers {
-            bg: self.bg.clone(),
-            stands: self.visible_stands(),
-            fg_layers: self.fg_layers.clone(),
-            fg_prefix: self.fg_prefix.clone(),
-            fg_x: self.fg_x,
-            fg_y: self.fg_y,
-        };
-        let old_has_content = old_stage.bg.is_some()
-            || !old_stage.stands.is_empty()
-            || !old_stage.fg_layers.is_empty()
-            || old_stage.fg_prefix.is_some();
+        let old_stage = self.stage_snapshot();
         let pending = std::mem::take(&mut self.pending_chars);
         let mut new_active = std::collections::BTreeMap::new();
         for (id, pc) in pending {
@@ -1036,12 +1160,42 @@ impl Scene {
         stands.sort_by_key(|s| s.z);
         self.active_chars = new_active;
         self.named_layers.commit();
-        let changed = old_stage.bg != new_bg
-            || old_stage.stands != Self::combined_stands(&stands, &self.named_layers.visible)
-            || old_stage.fg_layers != fg_layers
-            || old_stage.fg_prefix != fg_prefix;
+        self.bg = new_bg;
+        self.stands = stands;
+        self.fg_layers = fg_layers;
+        self.fg_prefix = fg_prefix;
+        self.rotation = None;
+        self.fg_x = 0;
+        self.fg_y = 0;
+        self.begin_transition(old_stage, false);
+    }
+
+    pub(crate) fn stage_snapshot(&self) -> StageLayers {
+        StageLayers {
+            bg: self.bg.clone(),
+            stands: self.visible_stands(),
+            fg_layers: self.fg_layers.clone(),
+            fg_prefix: self.fg_prefix.clone(),
+            fg_x: self.fg_x,
+            fg_y: self.fg_y,
+        }
+    }
+
+    fn begin_transition(&mut self, old_stage: StageLayers, named_update: bool) {
+        let stands_changed = old_stage.stands != self.visible_stands();
+        if named_update && !stands_changed {
+            return;
+        }
+        let changed = stands_changed
+            || old_stage.bg != self.bg
+            || old_stage.fg_layers != self.fg_layers
+            || old_stage.fg_prefix != self.fg_prefix;
+        let old_has_content = old_stage.bg.is_some()
+            || !old_stage.stands.is_empty()
+            || !old_stage.fg_layers.is_empty()
+            || old_stage.fg_prefix.is_some();
         if self.tr.frames > 0 && old_has_content && changed {
-            let duration_ticks = transition_duration_ticks(self.tr.frames);
+            let duration_ticks = transition_duration_ticks(self.tr.kind, self.tr.frames);
             self.prev_bg = old_stage.bg.clone();
             self.prev_stage = Some(old_stage);
             self.active_tr = Some(ActiveTr {
@@ -1057,14 +1211,8 @@ impl Scene {
             self.prev_stage = None;
             self.active_tr = None;
         }
-        self.bg = new_bg;
-        self.stands = stands;
-        self.fg_layers = fg_layers;
-        self.fg_prefix = fg_prefix;
-        self.rotation = None;
-        self.fg_x = 0;
-        self.fg_y = 0;
     }
+
     fn combined_stands(base: &[SceneStand], named: &[SceneStand]) -> Vec<SceneStand> {
         let mut stands: Vec<_> = base.iter().chain(named).cloned().collect();
         stands.sort_by_key(|stand| stand.z);
@@ -1152,7 +1300,12 @@ impl Scene {
                 self.named_layers.pending.clear();
                 self.layer_anims.retain(|a| !matches!(a.target, LayerTarget::Named(_)));
             }
-            Update => self.named_layers.commit(),
+            Update => {
+                // @update 与 .stage 都会提交脚本预设的立绘。动画逐帧提交仍直接用 commit。
+                let old_stage = self.stage_snapshot();
+                self.named_layers.commit();
+                self.begin_transition(old_stage, true);
+            }
         }
     }
 
@@ -1873,10 +2026,17 @@ impl Scene {
             .unwrap_or((0.0, 0.0, false, 0.0))
     }
 }
-fn transition_duration_ticks(frames: u32) -> u32 {
-    // Musica `.transition <kind> <mask> <frames>` 的第 3 参数越大过渡越慢（如 5/10 快速切换、30 正常、60 慢淡入）。
-    // 按 60Hz tick 计帧，并设 180 帧（3 秒）上限避免异常大数值长时间阻塞。
-    frames.clamp(1, 180)
+/// 原程序 `.transition <kind> <mask> <speed>` 计时公式（100 Hz 舞台时钟，`yorino.exe` `0x43df8b`）：
+/// 每 tick 进度 `progress = elapsed_ticks * speed / 10`；
+/// `kind == 0`（交叉淡化）满值 256（`0x43ca5f`）→ `ceil(2560 / speed)` ticks；
+/// `kind == 1`（遮罩过渡）满值 512（`0x43cd1d`）→ `ceil(5120 / speed)` ticks。
+/// 例如 `T 0 40` 为 64 ticks（640 ms）、`T 0 30` 为 86 ticks（860 ms）、`T 0 900` 为 3 ticks（30 ms）。
+fn transition_duration_ticks(kind: i64, speed: u32) -> u32 {
+    if speed == 0 {
+        return 0;
+    }
+    let target: u64 = if kind == 1 { 5120 } else { 2560 };
+    target.div_ceil(u64::from(speed)).clamp(1, 600) as u32
 }
 fn rand_u32() -> u32 {
     use std::cell::Cell;
@@ -2004,14 +2164,134 @@ mod compat_scene_tests {
     use eden_formats::script::NamedLayerCommand;
 
     #[test]
-    fn transition_duration_follows_frame_count_semantics() {
-        assert_eq!(transition_duration_ticks(0), 1);
-        assert_eq!(transition_duration_ticks(5), 5);
-        assert_eq!(transition_duration_ticks(30), 30);
-        assert_eq!(transition_duration_ticks(60), 60);
-        assert_eq!(transition_duration_ticks(900), 180);
-        assert!(transition_duration_ticks(5) < transition_duration_ticks(30));
-        assert!(transition_duration_ticks(30) < transition_duration_ticks(60));
+    fn transition_duration_follows_native_speed_formula() {
+        assert_eq!(transition_duration_ticks(0, 0), 0);
+        assert_eq!(transition_duration_ticks(0, 40), 64);
+        assert_eq!(transition_duration_ticks(0, 30), 86);
+        assert_eq!(transition_duration_ticks(0, 60), 43);
+        assert_eq!(transition_duration_ticks(0, 10), 256);
+        assert_eq!(transition_duration_ticks(0, 5), 512);
+        assert_eq!(transition_duration_ticks(0, 256), 10);
+        assert_eq!(transition_duration_ticks(0, 900), 3);
+        assert_eq!(transition_duration_ticks(0, 1), 600);
+        assert_eq!(transition_duration_ticks(1, 40), 128);
+        assert!(transition_duration_ticks(0, 60) < transition_duration_ticks(0, 30));
+        assert!(transition_duration_ticks(0, 30) < transition_duration_ticks(0, 10));
+    }
+
+    #[test]
+    fn face_animation_follows_native_adjacent_level_comparison_and_graceful_close() {
+        let mut anim = CgAnim::new("scene.png", vec!["a真響<smile>".into(), "B".into()]);
+        // seq=1: level 2000 > 0 -> state 0->1
+        anim.tick(Some("真響"), (true, 1, 2000));
+        assert_eq!(anim.chars[0].mouth.state, 1);
+        assert_eq!(anim.chars[1].mouth.state, 0);
+        // 相同 seq 不重复触发
+        anim.tick(Some("真響"), (true, 1, 5000));
+        assert_eq!(anim.chars[0].mouth.state, 1);
+        // seq=2: level 4000 > 2000 -> state 1->2
+        anim.tick(Some("真響"), (true, 2, 4000));
+        assert_eq!(anim.chars[0].mouth.state, 2);
+        // seq=3: level 3000 <= 4000 -> state 2->1
+        anim.tick(Some("真響"), (true, 3, 3000));
+        assert_eq!(anim.chars[0].mouth.state, 1);
+        // seq=4: level 1000 < 3000/2 -> state 1->0
+        anim.tick(Some("真響"), (true, 4, 1000));
+        assert_eq!(anim.chars[0].mouth.state, 0);
+        // 再次张到大口后停语音，按 MOUTH_STEP_TICKS 平滑 2->1->0 闭口
+        anim.tick(Some("真響"), (true, 5, 2000));
+        anim.tick(Some("真響"), (true, 6, 4000));
+        assert_eq!(anim.chars[0].mouth.state, 2);
+        for _ in 0..MOUTH_STEP_TICKS {
+            anim.tick(Some("真響"), (false, 6, 0));
+        }
+        assert_eq!(anim.chars[0].mouth.state, 1);
+        for _ in 0..MOUTH_STEP_TICKS {
+            anim.tick(Some("真響"), (false, 6, 0));
+        }
+        assert_eq!(anim.chars[0].mouth.state, 0);
+    }
+
+    #[test]
+    fn voice_alias_matches_subsequence_and_blink_keeps_exact_double_blink_timing() {
+        let mut anim = CgAnim::new("st_mayura01a05_00l.png", vec!["真響".into()]);
+        assert!(anim.matches_voice("myr-K02-0019"));
+        assert!(!anim.matches_voice("mak-K02-0003"));
+        let anim_tok = CgAnim::new("st_touka01a.png", vec!["燈花".into()]);
+        assert!(anim_tok.matches_voice("tok-A01-0001"));
+        anim.chars.push(anim.chars[0].clone());
+        assert!(!anim.matches_voice("myr-K02-0019"));
+
+        // 验证 EYE_SEQ[2] 眨眼时长与双眨眼间隔（仅首项加随机，后续严格 10/20/10/100/10/20/10 ticks）
+        let mut eye = EyeWalker::new(2);
+        let mut events = Vec::new();
+        for t in 1..=900 {
+            if let Some(st) = eye.tick() {
+                events.push((t, st));
+                if events.len() == 9 {
+                    break;
+                }
+            }
+        }
+        let states: Vec<i16> = events.iter().map(|&(_, s)| s).collect();
+        assert_eq!(states, [0, 1, 2, 1, 0, 1, 2, 1, 0]);
+        // 首次眨眼：中目 100ms、闭目 200ms、中目 100ms，总 400ms
+        assert_eq!(events[2].0 - events[1].0, 10);
+        assert_eq!(events[3].0 - events[2].0, 20);
+        assert_eq!(events[4].0 - events[3].0, 10);
+        // 双眨眼间隔：严格 100 ticks (1000 ms)
+        assert_eq!(events[5].0 - events[4].0, 100);
+        assert_eq!(events[6].0 - events[5].0, 10);
+        assert_eq!(events[7].0 - events[6].0, 20);
+        assert_eq!(events[8].0 - events[7].0, 10);
+    }
+
+    #[test]
+    fn stand_and_background_transitions_use_unified_native_speed_timing() {
+        let mut scene = Scene::default();
+        scene.stage("room.png", 0, 0);
+        scene.set_transition(0, None, 40);
+        for file in [Some("open.png"), Some("smile.png"), None] {
+            if let Some(name) = file {
+                scene.char_load(1, name);
+            }
+            scene.stage("room.png", 0, 0);
+            assert_eq!(scene.active_tr.as_ref().unwrap().spec.frames, 64);
+            scene.finish_transition();
+        }
+        scene.stage("street.png", 0, 0);
+        assert_eq!(scene.active_tr.as_ref().unwrap().spec.frames, 64);
+    }
+
+    #[test]
+    fn named_update_crossfades_a_batch_and_keeps_the_previous_expression() {
+        use NamedLayerCommand::*;
+        let mut scene = Scene::default();
+        scene.named_layer(&Define {
+            name: "actor".into(), z: 10, position: [100, 0], keep_x: false,
+        });
+        let load = |file: &str| Load { name: "actor".into(), file: file.into(), position: None };
+        scene.named_layer(&load("old.png"));
+        scene.named_layer(&Update);
+        scene.set_transition(0, None, 256); // 2560 / 256 = 10 ticks
+        scene.named_layer(&load("new.png"));
+        scene.named_layer(&Update);
+        assert_eq!(scene.prev_stage.as_ref().unwrap().stands[0].resource, "old.png");
+        assert_eq!(scene.visible_stands()[0].resource, "new.png");
+        for _ in 0..5 {
+            scene.tick();
+        }
+        scene.named_layer(&Update);
+        assert_eq!(scene.transition_alpha(), 0.5);
+        for _ in 0..5 {
+            scene.tick();
+        }
+        assert!(scene.prev_stage.is_none());
+        scene.set_transition(0, None, 0);
+        scene.named_layer(&FinishAll);
+        scene.named_layer(&Update);
+        assert!(scene.active_tr.is_none());
+        assert!(scene.visible_stands().is_empty());
     }
 
     #[test]
