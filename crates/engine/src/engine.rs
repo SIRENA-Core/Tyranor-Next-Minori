@@ -1955,7 +1955,11 @@ impl Engine {
         }
     }
     fn default_title_hits(&self) -> [[f32; 4]; 6] {
-        if self.is_hd_ui() { TITLE_HIT_HD } else { TITLE_HIT }
+        match self.ui_family() {
+            UiFamily::Classic => TITLE_HIT_CLASSIC,
+            _ if self.is_hd_ui() => TITLE_HIT_HD,
+            _ => TITLE_HIT,
+        }
     }
     /// 800x600 标题底图。有 `title1..5.png` 阶段图的作品（其 `topmenu.png` 是体验版遗留图）
     /// 通关后用带 Memories 的 `title5.png`，之前用 `title1.png`；
@@ -6387,7 +6391,7 @@ impl Engine {
         if let Some(bg) = &stage.bg {
             let sprite = self.bg_sprite_alpha(bg, alpha);
             if let Some(walk) = walk {
-                push_wrapped(sprites, sprite, walk.far);
+                push_wrapped(sprites, sprite, walk.uv_offset(walk.far));
             } else {
                 sprites.push(sprite);
             }
@@ -6399,7 +6403,8 @@ impl Engine {
         } else if let Some(far_name) = walk.and_then(|w| w.bg_far.as_deref()) {
             let bg = crate::scene::BgSlot { name: far_name.to_owned(), win_x: 0, win_y: 0 };
             let sprite = self.bg_sprite_alpha(&bg, alpha);
-            push_wrapped(sprites, sprite, walk.unwrap().far);
+            let walk = walk.unwrap();
+            push_wrapped(sprites, sprite, walk.uv_offset(walk.far));
         }
         let (bg_x, bg_y) = stage.bg.as_ref().map(|b| (b.win_x as f32, b.win_y as f32)).unwrap_or((0.0, 0.0));
         for stand in &stage.stands {
@@ -6467,7 +6472,7 @@ impl Engine {
                 if let Some(walk) = walk.filter(|w| w.bg_near.as_ref().is_none_or(|near| {
                     crate::image_fx::base_name(&stand.resource).eq_ignore_ascii_case(near)
                 })) {
-                    push_wrapped(sprites, sprite, walk.near);
+                    push_wrapped(sprites, sprite, walk.uv_offset(walk.near));
                 } else {
                     sprites.push(sprite);
                 }

@@ -602,6 +602,10 @@ impl WalkScroll {
             }
         }
     }
+    /// GENESIS 0x435dc1/0x435e21 moves the destination. UVs move oppositely.
+    pub fn uv_offset(&self, displacement: i64) -> i64 {
+        if self.st_mode { -displacement } else { displacement }
+    }
     pub fn same_motion(&self, other: &Self) -> bool {
         self.st_mode == other.st_mode && self.speed == other.speed
             && self.period == other.period && self.ratio == other.ratio
@@ -794,6 +798,7 @@ mod tests {
         }
         // 20 ticks × 0.8 px/tick = 16 px, far = 16/4 = 4
         assert_eq!((w.near, w.far), (16, 4));
+        assert_eq!((w.uv_offset(w.near), w.uv_offset(w.far)), (-16, -4));
         assert_eq!(w.char_sway_y(Some(3.5)), 5.0);
         let mut restored = WalkScroll::restore(&ron::to_string(&w).unwrap()).unwrap();
         restored.tick();
