@@ -326,17 +326,12 @@ impl Host for EngineHost {
                         })
                 }).unwrap_or_default();
                 let mut scene = self.scene.borrow_mut();
-                // Reissuing the same walk while swapping facial layers must
-                // not rewind the scenery underneath the transition.
-                let previous = scene.walk.take();
-                scene.end_effect();
                 if let [period, speed, ..] = e.ints.as_slice() {
                     let mut walk = WalkScroll::new(arg_i(period), arg_i(speed));
                     walk.set_sync(scene.wscroll2_ratio, table);
-                    scene.walk = Some(previous.filter(|old| {
-                        scene.prev_stage.as_ref().is_some_and(|prev| prev.bg == scene.bg)
-                            && old.same_motion(&walk)
-                    }).unwrap_or(walk));
+                    scene.start_walk(walk);
+                } else {
+                    scene.end_effect();
                 }
             }
             "WScrollST" => {

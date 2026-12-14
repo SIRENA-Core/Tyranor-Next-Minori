@@ -906,6 +906,7 @@ pub struct Scene {
     pub active_chars: std::collections::BTreeMap<i64, SceneStand>,
     pub(crate) layer_anims: Vec<LayerMoveAnim>,
     pub walk: Option<crate::stage_fx::WalkScroll>,
+    resume_walk: bool,
     pub rotation: Option<crate::stage_fx::FgRotation>,
     pub tr: TrSpec,
     pub active_tr: Option<ActiveTr>,
@@ -958,6 +959,7 @@ impl Default for Scene {
             active_chars: std::collections::BTreeMap::new(),
             layer_anims: Vec::new(),
             walk: None,
+            resume_walk: false,
             rotation: None,
             tr: TrSpec {
                 kind: 0,
@@ -1160,6 +1162,8 @@ impl Scene {
         stands.sort_by_key(|s| s.z);
         self.active_chars = new_active;
         self.named_layers.commit();
+        // The VM may only reissue WScroll2 after finish_transition drops prev_stage.
+        self.resume_walk = self.walk.is_some() && self.bg.is_some() && self.bg == new_bg;
         self.bg = new_bg;
         self.stands = stands;
         self.fg_layers = fg_layers;
@@ -1653,7 +1657,13 @@ impl Scene {
             cutin.fadeout();
         }
     }
+    pub(crate) fn start_walk(&mut self, next: crate::stage_fx::WalkScroll) {
+        let previous = self.walk.take().filter(|w| self.resume_walk && w.same_motion(&next));
+        self.end_effect();
+        self.walk = Some(previous.unwrap_or(next));
+    }
     pub fn end_effect(&mut self) {
+        self.resume_walk = false;
         self.cross_fade = None;
         self.firefly = None;
         self.walk = None;
@@ -2111,6 +2121,27 @@ mod compat_scene_tests {
             scene.tick();
             assert!(scene.shake.is_none());
         }
+    }
+
+    #[test]
+    fn reissued_walk_after_dissolve_keeps_only_same_background_and_motion() {
+        use crate::stage_fx::WalkScroll;
+        let mut scene = super::Scene::default();
+        scene.stage("road.png", 0, 0);
+        scene.start_walk(WalkScroll::new(60, -8));
+        scene.set_transition(0, None, 40);
+        scene.stage_layers(scene.bg.clone(), vec![], vec!["face.png".into()], None);
+        for _ in 0..100 { scene.tick(); }
+        assert!(scene.prev_stage.is_none());
+        scene.start_walk(WalkScroll::new(60, -8));
+        assert_eq!(scene.walk.as_ref().unwrap().near, -80);
+        scene.stage("road.png", 0, 0);
+        scene.start_walk(WalkScroll::new(60, 8));
+        assert_eq!(scene.walk.as_ref().unwrap().near, 0);
+        for _ in 0..100 { scene.tick(); }
+        scene.stage("street.png", 0, 0);
+        scene.start_walk(WalkScroll::new(60, 8));
+        assert_eq!(scene.walk.as_ref().unwrap().near, 0);
     }
 
     #[test]
