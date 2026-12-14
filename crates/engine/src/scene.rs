@@ -1170,6 +1170,16 @@ impl Scene {
         self.begin_transition(old_stage, false);
     }
 
+    /// Both sides of a dissolve are drawn until the previous stage is released.
+    pub(crate) fn clip_in_transition(&self, key: &str) -> bool {
+        self.prev_stage.as_ref().is_some_and(|old| {
+            old.fg_layers.iter().any(|name| name == key)
+                || old.fg_prefix.as_deref() == Some(key)
+                || old.bg.as_ref().is_some_and(|bg| bg.name == key)
+                || old.stands.iter().any(|s| s.visible && s.movie.is_none() && s.resource == key)
+        })
+    }
+
     pub(crate) fn stage_snapshot(&self) -> StageLayers {
         StageLayers {
             bg: self.bg.clone(),
@@ -2104,6 +2114,18 @@ mod compat_scene_tests {
     }
 
     #[test]
+    fn outgoing_clip_survives_only_until_dissolve_finishes() {
+        let mut scene = super::Scene::default();
+        scene.fg_layers.push("outgoing.png".into());
+        scene.set_transition(0, None, 40);
+        scene.stage("next.png", 0, 0);
+        assert!(scene.clip_in_transition("outgoing.png"));
+        assert!(!scene.clip_in_transition("unrelated.png"));
+        for _ in 0..64 { scene.tick(); }
+        assert!(!scene.clip_in_transition("outgoing.png"));
+    }
+
+    #[test]
     fn cutin_fadeout_skips_hold_without_interrupting_entry() {
         for fade_during_entry in [true, false] {
             let mut scene = super::Scene::default();
@@ -2125,6 +2147,23 @@ mod compat_scene_tests {
             assert_eq!(scene.pending_sounds, ["slide.wav"]);
             assert!(scene.effect_cutin.is_none());
         }
+    }
+
+    #[test]
+    fn rebuild_preserves_mask_for_the_next_transition() {
+        let mut vars = std::collections::BTreeMap::from([
+            ("stage_BGFilename".into(), "old.png".into()),
+            ("tr_Method".into(), "1".into()),
+            ("tr_Param".into(), "40".into()),
+            ("tr_Mask".into(), "pattern.png".into()),
+        ]);
+        let mut scene = super::Scene::rebuild_from_system(&vars);
+        scene.stage("new.png", 0, 0);
+        let spec = scene.active_tr.unwrap().spec;
+        assert_eq!((spec.kind, spec.frames), (1, 128));
+        assert_eq!(spec.mask.as_deref(), Some("pattern.png"));
+        vars.insert("tr_Mask".into(), "*".into());
+        assert!(super::Scene::rebuild_from_system(&vars).tr.mask.is_none());
     }
 
     #[test]

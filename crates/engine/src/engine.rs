@@ -1274,7 +1274,9 @@ impl Engine {
         let layers = scene.fg_layers.iter().chain(scene.fg_prefix.iter())
             .chain(scene.bg.iter().map(|b| &b.name))
             .chain(stands.iter().filter(|s| s.visible && s.movie.is_none()).map(|s| &s.resource));
-        self.stage_clips.retain(|name, _| layers.clone().any(|key| key == name));
+        self.stage_clips.retain(|name, _| {
+            layers.clone().any(|key| key == name) || scene.clip_in_transition(name)
+        });
         for clip in self.stage_clips.values_mut().flatten() {
             clip.1 = clip.1.wrapping_add(1);
         }
