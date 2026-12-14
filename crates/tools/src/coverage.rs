@@ -445,9 +445,9 @@ fn classify_node(kind: &NodeKind) -> Option<(String, SupportStatus, String, Opti
         }
         NodeKind::ScrollXf(s) => Some((
             "scrollXF".into(),
-            if s.mode == 0 { SupportStatus::Implemented } else { SupportStatus::Partial },
+            if matches!(s.mode, 0..=2) { SupportStatus::Implemented } else { SupportStatus::Partial },
             format!("mode={}", s.mode),
-            (s.mode != 0).then(|| format!("mode={}", s.mode)),
+            (!matches!(s.mode, 0..=2)).then(|| format!("mode={}", s.mode)),
         )),
         NodeKind::ShakeScreen(s) => {
             let mode = s.mode.to_string();

@@ -658,6 +658,7 @@ pub enum ScrollAnim {
         fg_y0: i64,
         fg_x1: i64,
         fg_y1: i64,
+        mode: i64,
         ticks: u32,
         t: u32,
     },
@@ -1521,7 +1522,8 @@ impl Scene {
         }
     }
     pub fn scroll_xf(&mut self, s: &eden_formats::script::ScrollXf) {
-        let ticks = (s.duration.max(10) / 10) as u32;
+        // Perseus 0x402a3c, 0x40292f, 0x454664: duration is in 100 Hz ticks.
+        let ticks = s.duration.clamp(1, u32::MAX as i64) as u32;
         self.set_win(Some(s.bg_x0), Some(s.bg_y0));
         self.fg_x = s.fg_x0;
         self.fg_y = s.fg_y0;
@@ -1534,7 +1536,8 @@ impl Scene {
             fg_y0: s.fg_y0,
             fg_x1: s.fg_x1,
             fg_y1: s.fg_y1,
-            ticks: ticks.max(1),
+            mode: s.mode,
+            ticks,
             t: 0,
         });
     }
@@ -1847,6 +1850,7 @@ impl Scene {
                     fg_y0,
                     fg_x1,
                     fg_y1,
+                    mode,
                     ticks,
                     ..
                 } => {
@@ -1856,14 +1860,18 @@ impl Scene {
                         self.fg_y = fg_y1;
                         None
                     } else {
-                        let frac = next_t as f64 / ticks as f64;
-                        let bx = bg_x0 + ((bg_x1 - bg_x0) as f64 * frac).round() as i64;
-                        let by = bg_y0 + ((bg_y1 - bg_y0) as f64 * frac).round() as i64;
-                        let fx = fg_x0 + ((fg_x1 - fg_x0) as f64 * frac).round() as i64;
-                        let fy = fg_y0 + ((fg_y1 - fg_y0) as f64 * frac).round() as i64;
-                        self.set_win(Some(bx), Some(by));
-                        self.fg_x = fx;
-                        self.fg_y = fy;
+                        // 0x434dec..0x434e27: apply the same easing on both
+                        // planes, then truncate the absolute position (0x4cd075).
+                        let p = next_t as f64 / ticks as f64;
+                        let frac = match mode {
+                            1 => p * p,
+                            2 => 2.0 * p - p * p,
+                            _ => p,
+                        };
+                        let at = |a: i64, b: i64| (a as f64 + (b as f64 - a as f64) * frac) as i64;
+                        self.set_win(Some(at(bg_x0, bg_x1)), Some(at(bg_y0, bg_y1)));
+                        self.fg_x = at(fg_x0, fg_x1);
+                        self.fg_y = at(fg_y0, fg_y1);
                         Some(ScrollAnim::Xf {
                             bg_x0,
                             bg_y0,
@@ -1873,6 +1881,7 @@ impl Scene {
                             fg_y0,
                             fg_x1,
                             fg_y1,
+                            mode,
                             ticks,
                             t: next_t,
                         })
@@ -2120,6 +2129,25 @@ mod compat_scene_tests {
             assert!(scene.shake.is_some());
             scene.tick();
             assert!(scene.shake.is_none());
+        }
+    }
+
+    #[test]
+    fn scroll_xf_uses_native_ticks_and_eases_both_planes() {
+        for (mode, x, y) in [(0, 50, 860), (1, 25, 1207), (2, 75, 512)] {
+            let mut scene = super::Scene::default();
+            scene.stage("bg.png", 0, 0);
+            scene.scroll_xf(&eden_formats::script::ScrollXf {
+                bg_x0: 0, bg_y0: 1555, bg_x1: 100, bg_y1: 165,
+                fg_x0: 0, fg_y0: 1555, fg_x1: 100, fg_y1: 165,
+                duration: 700, mode,
+            });
+            for _ in 0..350 { scene.tick(); }
+            assert_eq!(scene.win(), (x, y));
+            assert_eq!((scene.fg_x, scene.fg_y), (x, y));
+            for _ in 0..350 { scene.tick(); }
+            assert_eq!(scene.win(), (100, 165));
+            assert!(scene.scroll.is_none());
         }
     }
 
