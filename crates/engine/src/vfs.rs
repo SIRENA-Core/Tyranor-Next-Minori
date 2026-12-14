@@ -122,6 +122,13 @@ fn canonical_relative_path(path: &Path) -> anyhow::Result<String> {
     }
     Ok(parts.join("/"))
 }
+fn sqz_frame_key(name: &str, frame: usize) -> Option<String> {
+    // Keep the resource suffix: the renderer selects the blend pipeline from it.
+    let name = canonical_resource_name(name)?;
+    let stem = name.strip_suffix(".sqz").or_else(|| name.strip_suffix(".png"))?;
+    Some(format!("~sqz/{frame}/{stem}.png"))
+}
+
 pub(crate) fn canonical_resource_name(name: &str) -> Option<String> {
     let name = name.replace('\\', "/");
     let mut parts = Vec::new();
@@ -1032,6 +1039,37 @@ impl Vfs {
         }
         img
     }
+    /// PNG is the static fallback even when a companion SQZ exists.
+    pub(crate) fn sqz(&self, name: &str) -> Option<eden_formats::sqz::Sqz> {
+        let key = canonical_resource_name(name)?;
+        let stem = key.strip_suffix(".png").or_else(|| key.strip_suffix(".sqz"))?;
+        let file = format!("{stem}.sqz");
+        for group in ["st", "bg", "sys"] {
+            if self.has_override_entry(group, &key) && !self.has_override_entry(group, &file) {
+                return None;
+            }
+            if let Some(bytes) = self.read_resource(group, &file) {
+                return eden_formats::sqz::Sqz::parse(bytes)
+                    .map_err(|err| log::warn!("{file}: {err}")).ok();
+            }
+        }
+        None
+    }
+
+    pub(crate) fn sqz_image(&self, name: &str, clip: &eden_formats::sqz::Sqz, frame: usize) -> Option<String> {
+        let key = sqz_frame_key(name, frame)?;
+        if self.images.borrow_mut().get(&key).is_none() {
+            let rgba = clip.decode_frame(frame)
+                .map_err(|err| log::warn!("{name}: {err}")).ok()?;
+            self.store_image(&key, Rc::new(Image {
+                w: clip.width, h: clip.height, rgba,
+                logical_w: clip.width as f32, logical_h: clip.height as f32,
+                offsets: [0; 4],
+            }));
+        }
+        Some(key)
+    }
+
     pub fn ani(&self, png_name: &str) -> Option<Rc<Ani>> {
         let key = canonical_resource_name(png_name)?;
         let ani_key = format!(
@@ -1276,6 +1314,16 @@ pub fn composite_ani(img: &mut Image, ani: &Ani, frame: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{is_native_chinese_sample, overlay_dir, patch_paths, translation_paths, ByteLru};
+
+    #[test]
+    fn animation_cache_keys_preserve_blend_modes() {
+        use crate::render::gpu::sprite_blend;
+        for name in ["ray_ad.png", "noise_ml.png", "light_sc.png", "hair.png"] {
+            let key = super::sqz_frame_key(name, 3).unwrap();
+            assert_eq!(sprite_blend(&key), sprite_blend(name));
+            assert_ne!(key, super::sqz_frame_key(name, 4).unwrap());
+        }
+    }
 
     #[test]
     fn native_chinese_sample_needs_many_gb_pairs_and_few_other_bytes() {

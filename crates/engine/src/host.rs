@@ -315,10 +315,28 @@ impl Host for EngineHost {
             }
             "Cutin" => self.effect_cutin(e),
             "WScroll2" => {
+                use crate::resource::{ResourceGroup, ResourceState};
+                use crate::stage_fx::WalkScroll;
+                let spec = e.name2.as_ref().map(ToString::to_string).unwrap_or_default();
+                let table = spec.strip_prefix("sync:").and_then(|file| {
+                    [ResourceGroup::St, ResourceGroup::Sys, ResourceGroup::Bg].into_iter()
+                        .find_map(|g| match self.resources.request_bytes(g, file.trim()) {
+                            ResourceState::Ready(bytes) => Some(WalkScroll::parse_sway_table(&bytes)),
+                            _ => None,
+                        })
+                }).unwrap_or_default();
                 let mut scene = self.scene.borrow_mut();
+                // Reissuing the same walk while swapping facial layers must
+                // not rewind the scenery underneath the transition.
+                let previous = scene.walk.take();
                 scene.end_effect();
                 if let [period, speed, ..] = e.ints.as_slice() {
-                    scene.walk = Some(crate::stage_fx::WalkScroll::new(arg_i(period), arg_i(speed)));
+                    let mut walk = WalkScroll::new(arg_i(period), arg_i(speed));
+                    walk.set_sync(scene.wscroll2_ratio, table);
+                    scene.walk = Some(previous.filter(|old| {
+                        scene.prev_stage.as_ref().is_some_and(|prev| prev.bg == scene.bg)
+                            && old.same_motion(&walk)
+                    }).unwrap_or(walk));
                 }
             }
             "WScrollST" => {

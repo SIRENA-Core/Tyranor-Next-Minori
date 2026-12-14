@@ -256,6 +256,8 @@ pub struct Engine {
     pub rclicks_at: Vec<std::time::Duration>,
     pub hovers_at: Vec<(std::time::Duration, f32, f32)>,
     pub save_at: Option<(std::time::Duration, PathBuf)>,
+    // Only active layers retain compressed clips. Decoded frames use the VFS byte LRU.
+    stage_clips: std::collections::BTreeMap<String, Option<(eden_formats::sqz::Sqz, u64)>>,
     stand_anims: std::collections::BTreeMap<String, Option<crate::scene::CgAnim>>,
     shake_snapshot: Option<ShakeSnapshot>,
     progress: std::collections::BTreeMap<String, String>,
@@ -507,6 +509,7 @@ impl Engine {
             rclicks_at: Vec::new(),
             hovers_at: Vec::new(),
             save_at: None,
+            stage_clips: Default::default(),
             stand_anims: Default::default(),
             shake_snapshot: None,
             progress,
@@ -698,11 +701,8 @@ impl Engine {
     pub fn advance_time(&mut self, delta: Duration) {
         self.scheduler.advance(delta);
         let mut guard = 0u32;
-        while self.scheduler.consume_one() {
+        while guard < 16 && self.scheduler.consume_one() {
             guard += 1;
-            if guard > 16 {
-                break;
-            }
             self.tick();
         }
     }
@@ -1266,8 +1266,23 @@ impl Engine {
         let mut scene = self.scene.borrow_mut();
         if self.settings.borrow().animation == 0 {
             scene.cg_anim = None;
+            self.stage_clips.clear();
             self.stand_anims.clear();
             return;
+        }
+        let stands = scene.visible_stands();
+        let layers = scene.fg_layers.iter().chain(scene.fg_prefix.iter())
+            .chain(scene.bg.iter().map(|b| &b.name))
+            .chain(stands.iter().filter(|s| s.visible && s.movie.is_none()).map(|s| &s.resource));
+        self.stage_clips.retain(|name, _| layers.clone().any(|key| key == name));
+        for clip in self.stage_clips.values_mut().flatten() {
+            clip.1 = clip.1.wrapping_add(1);
+        }
+        for key in layers {
+            if !self.stage_clips.contains_key(key) {
+                let clip = vfs.sqz(crate::image_fx::base_name(key));
+                self.stage_clips.insert(key.clone(), clip.map(|clip| (clip, 0)));
+            }
         }
         if scene.active_tr.is_some() {
             return;
@@ -1282,8 +1297,11 @@ impl Engine {
         if scene.cg_anim.is_none() {
             scene.cg_anim = scene.bg.as_ref().and_then(|bg| load(&bg.name));
         }
-        let stands = scene.visible_stands();
-        self.stand_anims.retain(|key, _| stands.iter().any(|s| s.resource == *key));
+        self.stand_anims.retain(|key, _| stands.iter().any(|s| s.resource == *key)
+            || scene.fg_layers.contains(key));
+        for key in &scene.fg_layers {
+            self.stand_anims.entry(key.clone()).or_insert_with_key(|name| load(name));
+        }
         for stand in stands {
             if stand.visible && stand.movie.is_none() && !stand.resource.is_empty() {
                 self.stand_anims.entry(stand.resource).or_insert_with_key(|key| load(key));
@@ -3966,8 +3984,16 @@ impl Engine {
         }
         body.variables.retain(|(key, _)| {
             key != crate::scene::NamedLayers::SAVE_KEY
+                && key != crate::stage_fx::WalkScroll::SAVE_KEY
+                && key != "tr_Mask"
                 && key != crate::scene::Scene::ACTIVE_CHARS_SAVE_KEY
         });
+        if let Some(walk) = &scene.walk {
+            body.variables.push((crate::stage_fx::WalkScroll::SAVE_KEY.into(), ron::to_string(walk)?));
+        }
+        if let Some(mask) = &scene.tr.mask {
+            body.variables.push(("tr_Mask".into(), mask.clone()));
+        }
         if !scene.named_layers.is_empty() {
             body.variables.push((crate::scene::NamedLayers::SAVE_KEY.into(), ron::to_string(&scene.named_layers)?));
         }
@@ -4066,6 +4092,9 @@ impl Engine {
             .ok_or_else(|| anyhow::anyhow!("存档缺 script_Filename"))?;
         self.restart_vm(&script);
         self.layer_videos.clear(&mut *self.audio.borrow_mut());
+        self.audio.borrow_mut().stop_voice();
+        self.stage_clips.clear();
+        self.stand_anims.clear();
         let (snapshot, pc) = {
             let Some(vm) = &mut self.vm else { unreachable!() };
             vm.restore_save(&file.body);
@@ -4077,7 +4106,6 @@ impl Engine {
             let _ = vm.step();
             (vm.system_snapshot(), vm.pc())
         };
-        self.audio.borrow_mut().stop_voice();
         self.restore_saved_loop_audio(&snapshot);
         self.phase = Phase::Game;
         self.backlog = None;
@@ -4274,7 +4302,8 @@ impl Engine {
         let alpha = scene.transition_alpha();
         let cur_stage = scene.stage_snapshot();
         if let Some(prev) = &scene.prev_stage {
-            self.push_stage_layers(prev, 1.0, sprites, layer_movies, false, None);
+            let same_walk = scene.walk.is_some() && prev.bg == cur_stage.bg;
+            self.push_stage_layers(prev, 1.0, sprites, layer_movies, false, same_walk.then_some(&scene));
             if let Some(tr) = &scene.active_tr {
                 if tr.spec.kind == 1
                     && tr.spec.mask.is_some()
@@ -6340,9 +6369,21 @@ impl Engine {
         draw_cg_anim: bool,
         scene: Option<&Scene>,
     ) -> std::ops::Range<usize> {
+        let stage_start = sprites.len();
         let walk = scene.and_then(|s| s.walk.as_ref());
+        let current_clip = |name: &str| {
+            let (clip, ticks) = self.stage_clips.get(name)?.as_ref()?;
+            Some((clip, clip.frame_at(*ticks, eden_vm::Scheduler::DEFAULT_TPS)))
+        };
+        let sync_frame = stage.fg_layers.iter()
+            .find_map(|name| current_clip(name).map(|(_, i)| i));
         let rotating = scene.is_some_and(|s| s.rotation.is_some());
         let (lw, lh) = (self.logical_w, self.logical_h);
+        let stand_frame = stage.stands.iter().find_map(|stand| {
+            if !walk?.matches_char(&stand.resource) { return None; }
+            let (clip, ticks) = self.stage_clips.get(&stand.resource)?.as_ref()?;
+            Some(clip.position_at(*ticks, eden_vm::Scheduler::DEFAULT_TPS))
+        });
         if let Some(bg) = &stage.bg {
             let sprite = self.bg_sprite_alpha(bg, alpha);
             if let Some(walk) = walk {
@@ -6423,7 +6464,9 @@ impl Engine {
                     uv: [sx / tw, sy / th, lw.min(tw) / tw, lh.min(th) / th],
                     color: [sa; 4],
                 };
-                if let Some(walk) = walk {
+                if let Some(walk) = walk.filter(|w| w.bg_near.as_ref().is_none_or(|near| {
+                    crate::image_fx::base_name(&stand.resource).eq_ignore_ascii_case(near)
+                })) {
                     push_wrapped(sprites, sprite, walk.near);
                 } else {
                     sprites.push(sprite);
@@ -6433,7 +6476,7 @@ impl Engine {
                 let draw_x = stand.x as f32 - full_w * 0.5 + ol as f32;
                 let sway_y = walk
                     .filter(|w| w.matches_char(&stand.resource))
-                    .map_or(0.0, |w| w.char_sway_y());
+                    .map_or(0.0, |w| w.char_sway_y(stand_frame));
                 let draw_y = lh + stand.y_off as f32 - ob as f32 - img.logical_h + sway_y;
                 sprites.push(SpriteDraw {
                     image: stand.resource.clone(),
@@ -6472,7 +6515,7 @@ impl Engine {
                 });
             } else if tw >= lw && th >= lh {
                 let (sx, sy) = if let Some(walk) = walk {
-                    ((walk.sway() * (tw-lw)).trunc(), (walk.sway() * (th-lh)).trunc())
+                    ((walk.sway() * (tw-lw)).trunc(), walk.foreground_y(th - lh, sync_frame))
                 } else {
                     ((stage.fg_x as f32).clamp(0.0, tw-lw), (stage.fg_y as f32).clamp(0.0, th-lh))
                 };
@@ -6497,6 +6540,11 @@ impl Engine {
                     color: [alpha; 4],
                 });
             }
+            if draw_cg_anim {
+                if let Some(Some(anim)) = self.stand_anims.get(name) {
+                    self.push_face_patches(anim, sprites);
+                }
+            }
         }
         if let Some(prefix) = &stage.fg_prefix {
             if let Some(img) = self.resources.request_image(prefix).ready() {
@@ -6509,6 +6557,18 @@ impl Engine {
                     uv: [sx / tw, sy / th, lw.min(tw) / tw, lh.min(th) / th],
                     color: [alpha; 4],
                 });
+            }
+        }
+        if let Some(vfs) = &self.native_vfs {
+            for sprite in &mut sprites[stage_start..] {
+                let Some((clip, index)) = current_clip(&sprite.image) else { continue };
+                let base = crate::image_fx::base_name(&sprite.image);
+                if let Some(key) = vfs.sqz_image(base, clip, index) {
+                    sprite.image = match crate::image_fx::split(&sprite.image) {
+                        Some((_, fx)) => crate::image_fx::decorate(&key, &fx),
+                        None => key,
+                    };
+                }
             }
         }
         fg_start..sprites.len()

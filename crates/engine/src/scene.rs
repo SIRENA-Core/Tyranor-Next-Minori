@@ -48,14 +48,14 @@ impl FrameSeq {
     pub fn resource(&self) -> String {
         format!("{}{:04}{}", self.prefix, self.frame + 1, self.ext)
     }
-    /// 前进一个 60 Hz 场景帧；换帧时返回新文件名。
+    /// 前进一个 VM 时钟单位；换帧时返回新文件名。
     pub fn tick(&mut self) -> Option<String> {
         if !self.playing {
             return None;
         }
-        self.elapsed_ms += 1000.0 / 60.0;
+        self.elapsed_ms += 1000.0 / eden_vm::Scheduler::DEFAULT_TPS as f64;
         let period = 1000.0 / self.fps.max(1) as f64;
-        let steps = (self.elapsed_ms / period).floor();
+        let steps = (self.elapsed_ms / period + 1e-9).floor();
         if steps < 1.0 {
             return None;
         }
@@ -1987,10 +1987,17 @@ impl Scene {
         }
         s.set_transition(
             g("tr_Method").parse().unwrap_or(0),
-            None,
+            system.get("tr_Mask").filter(|v| !v.is_empty() && *v != "*").cloned(),
             g("tr_Param").parse().unwrap_or(0),
         );
         s.panel_mode = g("panel_Mode").parse().unwrap_or(0);
+        if let Some(value) = system.get(crate::stage_fx::WalkScroll::SAVE_KEY) {
+            if let Some(walk) = crate::stage_fx::WalkScroll::restore(value) {
+                s.walk = Some(walk);
+            } else {
+                log::warn!("存档卷轴状态无效");
+            }
+        }
         if let Some(value) = system.get(NamedLayers::SAVE_KEY) {
             match ron::from_str(value) {
                 Ok(layers) => s.named_layers = layers,
@@ -2036,7 +2043,7 @@ fn transition_duration_ticks(kind: i64, speed: u32) -> u32 {
         return 0;
     }
     let target: u64 = if kind == 1 { 5120 } else { 2560 };
-    target.div_ceil(u64::from(speed)).clamp(1, 600) as u32
+    target.div_ceil(u64::from(speed)) as u32
 }
 fn rand_u32() -> u32 {
     use std::cell::Cell;
@@ -2173,7 +2180,7 @@ mod compat_scene_tests {
         assert_eq!(transition_duration_ticks(0, 5), 512);
         assert_eq!(transition_duration_ticks(0, 256), 10);
         assert_eq!(transition_duration_ticks(0, 900), 3);
-        assert_eq!(transition_duration_ticks(0, 1), 600);
+        assert_eq!(transition_duration_ticks(0, 1), 2560);
         assert_eq!(transition_duration_ticks(1, 40), 128);
         assert!(transition_duration_ticks(0, 60) < transition_duration_ticks(0, 30));
         assert!(transition_duration_ticks(0, 30) < transition_duration_ticks(0, 10));
@@ -2433,11 +2440,19 @@ mod pause_and_seq_tests {
         assert!(m.done());
     }
     #[test]
+    fn frame_seq_matches_script_fps_after_one_second() {
+        for fps in [12, 24, 30, 60] {
+            let mut seq = FrameSeq::from_resource("x0001.png", 100, fps).unwrap();
+            for _ in 0..100 { seq.tick(); }
+            assert_eq!(seq.frame, fps);
+        }
+    }
+    #[test]
     fn frame_seq_loops_numbered_frames() {
         let mut seq = FrameSeq::from_resource("petal\\petal_0001.png", 3, 30).unwrap();
         assert_eq!(seq.resource(), "petal\\petal_0001.png");
         let mut names = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..14 {
             if let Some(n) = seq.tick() {
                 names.push(n);
             }
@@ -2451,6 +2466,8 @@ mod pause_and_seq_tests {
         scene.char_load(-1, "petal\\petal_0001.png");
         scene.char_seq(-1, true, 4, 60);
         scene.stage_layers(None, Vec::new(), Vec::new(), None);
+        scene.tick();
+        assert_eq!(scene.active_chars[&1].resource, "petal\\petal_0001.png");
         scene.tick();
         assert_eq!(scene.active_chars[&1].resource, "petal\\petal_0002.png");
         assert!(scene.stands.iter().any(|s| s.resource == "petal\\petal_0002.png"));
