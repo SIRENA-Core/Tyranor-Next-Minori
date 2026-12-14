@@ -48,14 +48,14 @@ impl FrameSeq {
     pub fn resource(&self) -> String {
         format!("{}{:04}{}", self.prefix, self.frame + 1, self.ext)
     }
-    /// 前进一个 60 Hz 场景帧；换帧时返回新文件名。
+    /// 前进一个 VM 时钟单位；换帧时返回新文件名。
     pub fn tick(&mut self) -> Option<String> {
         if !self.playing {
             return None;
         }
-        self.elapsed_ms += 1000.0 / 60.0;
+        self.elapsed_ms += 1000.0 / eden_vm::Scheduler::DEFAULT_TPS as f64;
         let period = 1000.0 / self.fps.max(1) as f64;
-        let steps = (self.elapsed_ms / period).floor();
+        let steps = (self.elapsed_ms / period + 1e-9).floor();
         if steps < 1.0 {
             return None;
         }
@@ -658,6 +658,7 @@ pub enum ScrollAnim {
         fg_y0: i64,
         fg_x1: i64,
         fg_y1: i64,
+        mode: i64,
         ticks: u32,
         t: u32,
     },
@@ -906,6 +907,7 @@ pub struct Scene {
     pub active_chars: std::collections::BTreeMap<i64, SceneStand>,
     pub(crate) layer_anims: Vec<LayerMoveAnim>,
     pub walk: Option<crate::stage_fx::WalkScroll>,
+    resume_walk: bool,
     pub rotation: Option<crate::stage_fx::FgRotation>,
     pub tr: TrSpec,
     pub active_tr: Option<ActiveTr>,
@@ -958,6 +960,7 @@ impl Default for Scene {
             active_chars: std::collections::BTreeMap::new(),
             layer_anims: Vec::new(),
             walk: None,
+            resume_walk: false,
             rotation: None,
             tr: TrSpec {
                 kind: 0,
@@ -1160,6 +1163,8 @@ impl Scene {
         stands.sort_by_key(|s| s.z);
         self.active_chars = new_active;
         self.named_layers.commit();
+        // The VM may only reissue WScroll2 after finish_transition drops prev_stage.
+        self.resume_walk = self.walk.is_some() && self.bg.is_some() && self.bg == new_bg;
         self.bg = new_bg;
         self.stands = stands;
         self.fg_layers = fg_layers;
@@ -1168,6 +1173,16 @@ impl Scene {
         self.fg_x = 0;
         self.fg_y = 0;
         self.begin_transition(old_stage, false);
+    }
+
+    /// Both sides of a dissolve are drawn until the previous stage is released.
+    pub(crate) fn clip_in_transition(&self, key: &str) -> bool {
+        self.prev_stage.as_ref().is_some_and(|old| {
+            old.fg_layers.iter().any(|name| name == key)
+                || old.fg_prefix.as_deref() == Some(key)
+                || old.bg.as_ref().is_some_and(|bg| bg.name == key)
+                || old.stands.iter().any(|s| s.visible && s.movie.is_none() && s.resource == key)
+        })
     }
 
     pub(crate) fn stage_snapshot(&self) -> StageLayers {
@@ -1507,7 +1522,8 @@ impl Scene {
         }
     }
     pub fn scroll_xf(&mut self, s: &eden_formats::script::ScrollXf) {
-        let ticks = (s.duration.max(10) / 10) as u32;
+        // Perseus 0x402a3c, 0x40292f, 0x454664: duration is in 100 Hz ticks.
+        let ticks = s.duration.clamp(1, u32::MAX as i64) as u32;
         self.set_win(Some(s.bg_x0), Some(s.bg_y0));
         self.fg_x = s.fg_x0;
         self.fg_y = s.fg_y0;
@@ -1520,7 +1536,8 @@ impl Scene {
             fg_y0: s.fg_y0,
             fg_x1: s.fg_x1,
             fg_y1: s.fg_y1,
-            ticks: ticks.max(1),
+            mode: s.mode,
+            ticks,
             t: 0,
         });
     }
@@ -1643,7 +1660,13 @@ impl Scene {
             cutin.fadeout();
         }
     }
+    pub(crate) fn start_walk(&mut self, next: crate::stage_fx::WalkScroll) {
+        let previous = self.walk.take().filter(|w| self.resume_walk && w.same_motion(&next));
+        self.end_effect();
+        self.walk = Some(previous.unwrap_or(next));
+    }
     pub fn end_effect(&mut self) {
+        self.resume_walk = false;
         self.cross_fade = None;
         self.firefly = None;
         self.walk = None;
@@ -1827,6 +1850,7 @@ impl Scene {
                     fg_y0,
                     fg_x1,
                     fg_y1,
+                    mode,
                     ticks,
                     ..
                 } => {
@@ -1836,14 +1860,18 @@ impl Scene {
                         self.fg_y = fg_y1;
                         None
                     } else {
-                        let frac = next_t as f64 / ticks as f64;
-                        let bx = bg_x0 + ((bg_x1 - bg_x0) as f64 * frac).round() as i64;
-                        let by = bg_y0 + ((bg_y1 - bg_y0) as f64 * frac).round() as i64;
-                        let fx = fg_x0 + ((fg_x1 - fg_x0) as f64 * frac).round() as i64;
-                        let fy = fg_y0 + ((fg_y1 - fg_y0) as f64 * frac).round() as i64;
-                        self.set_win(Some(bx), Some(by));
-                        self.fg_x = fx;
-                        self.fg_y = fy;
+                        // 0x434dec..0x434e27: apply the same easing on both
+                        // planes, then truncate the absolute position (0x4cd075).
+                        let p = next_t as f64 / ticks as f64;
+                        let frac = match mode {
+                            1 => p * p,
+                            2 => 2.0 * p - p * p,
+                            _ => p,
+                        };
+                        let at = |a: i64, b: i64| (a as f64 + (b as f64 - a as f64) * frac) as i64;
+                        self.set_win(Some(at(bg_x0, bg_x1)), Some(at(bg_y0, bg_y1)));
+                        self.fg_x = at(fg_x0, fg_x1);
+                        self.fg_y = at(fg_y0, fg_y1);
                         Some(ScrollAnim::Xf {
                             bg_x0,
                             bg_y0,
@@ -1853,6 +1881,7 @@ impl Scene {
                             fg_y0,
                             fg_x1,
                             fg_y1,
+                            mode,
                             ticks,
                             t: next_t,
                         })
@@ -1987,10 +2016,17 @@ impl Scene {
         }
         s.set_transition(
             g("tr_Method").parse().unwrap_or(0),
-            None,
+            system.get("tr_Mask").filter(|v| !v.is_empty() && *v != "*").cloned(),
             g("tr_Param").parse().unwrap_or(0),
         );
         s.panel_mode = g("panel_Mode").parse().unwrap_or(0);
+        if let Some(value) = system.get(crate::stage_fx::WalkScroll::SAVE_KEY) {
+            if let Some(walk) = crate::stage_fx::WalkScroll::restore(value) {
+                s.walk = Some(walk);
+            } else {
+                log::warn!("存档卷轴状态无效");
+            }
+        }
         if let Some(value) = system.get(NamedLayers::SAVE_KEY) {
             match ron::from_str(value) {
                 Ok(layers) => s.named_layers = layers,
@@ -2036,7 +2072,7 @@ fn transition_duration_ticks(kind: i64, speed: u32) -> u32 {
         return 0;
     }
     let target: u64 = if kind == 1 { 5120 } else { 2560 };
-    target.div_ceil(u64::from(speed)).clamp(1, 600) as u32
+    target.div_ceil(u64::from(speed)) as u32
 }
 fn rand_u32() -> u32 {
     use std::cell::Cell;
@@ -2097,6 +2133,58 @@ mod compat_scene_tests {
     }
 
     #[test]
+    fn scroll_xf_uses_native_ticks_and_eases_both_planes() {
+        for (mode, x, y) in [(0, 50, 860), (1, 25, 1207), (2, 75, 512)] {
+            let mut scene = super::Scene::default();
+            scene.stage("bg.png", 0, 0);
+            scene.scroll_xf(&eden_formats::script::ScrollXf {
+                bg_x0: 0, bg_y0: 1555, bg_x1: 100, bg_y1: 165,
+                fg_x0: 0, fg_y0: 1555, fg_x1: 100, fg_y1: 165,
+                duration: 700, mode,
+            });
+            for _ in 0..350 { scene.tick(); }
+            assert_eq!(scene.win(), (x, y));
+            assert_eq!((scene.fg_x, scene.fg_y), (x, y));
+            for _ in 0..350 { scene.tick(); }
+            assert_eq!(scene.win(), (100, 165));
+            assert!(scene.scroll.is_none());
+        }
+    }
+
+    #[test]
+    fn reissued_walk_after_dissolve_keeps_only_same_background_and_motion() {
+        use crate::stage_fx::WalkScroll;
+        let mut scene = super::Scene::default();
+        scene.stage("road.png", 0, 0);
+        scene.start_walk(WalkScroll::new(60, -8));
+        scene.set_transition(0, None, 40);
+        scene.stage_layers(scene.bg.clone(), vec![], vec!["face.png".into()], None);
+        for _ in 0..100 { scene.tick(); }
+        assert!(scene.prev_stage.is_none());
+        scene.start_walk(WalkScroll::new(60, -8));
+        assert_eq!(scene.walk.as_ref().unwrap().near, -80);
+        scene.stage("road.png", 0, 0);
+        scene.start_walk(WalkScroll::new(60, 8));
+        assert_eq!(scene.walk.as_ref().unwrap().near, 0);
+        for _ in 0..100 { scene.tick(); }
+        scene.stage("street.png", 0, 0);
+        scene.start_walk(WalkScroll::new(60, 8));
+        assert_eq!(scene.walk.as_ref().unwrap().near, 0);
+    }
+
+    #[test]
+    fn outgoing_clip_survives_only_until_dissolve_finishes() {
+        let mut scene = super::Scene::default();
+        scene.fg_layers.push("outgoing.png".into());
+        scene.set_transition(0, None, 40);
+        scene.stage("next.png", 0, 0);
+        assert!(scene.clip_in_transition("outgoing.png"));
+        assert!(!scene.clip_in_transition("unrelated.png"));
+        for _ in 0..64 { scene.tick(); }
+        assert!(!scene.clip_in_transition("outgoing.png"));
+    }
+
+    #[test]
     fn cutin_fadeout_skips_hold_without_interrupting_entry() {
         for fade_during_entry in [true, false] {
             let mut scene = super::Scene::default();
@@ -2118,6 +2206,23 @@ mod compat_scene_tests {
             assert_eq!(scene.pending_sounds, ["slide.wav"]);
             assert!(scene.effect_cutin.is_none());
         }
+    }
+
+    #[test]
+    fn rebuild_preserves_mask_for_the_next_transition() {
+        let mut vars = std::collections::BTreeMap::from([
+            ("stage_BGFilename".into(), "old.png".into()),
+            ("tr_Method".into(), "1".into()),
+            ("tr_Param".into(), "40".into()),
+            ("tr_Mask".into(), "pattern.png".into()),
+        ]);
+        let mut scene = super::Scene::rebuild_from_system(&vars);
+        scene.stage("new.png", 0, 0);
+        let spec = scene.active_tr.unwrap().spec;
+        assert_eq!((spec.kind, spec.frames), (1, 128));
+        assert_eq!(spec.mask.as_deref(), Some("pattern.png"));
+        vars.insert("tr_Mask".into(), "*".into());
+        assert!(super::Scene::rebuild_from_system(&vars).tr.mask.is_none());
     }
 
     #[test]
@@ -2173,7 +2278,7 @@ mod compat_scene_tests {
         assert_eq!(transition_duration_ticks(0, 5), 512);
         assert_eq!(transition_duration_ticks(0, 256), 10);
         assert_eq!(transition_duration_ticks(0, 900), 3);
-        assert_eq!(transition_duration_ticks(0, 1), 600);
+        assert_eq!(transition_duration_ticks(0, 1), 2560);
         assert_eq!(transition_duration_ticks(1, 40), 128);
         assert!(transition_duration_ticks(0, 60) < transition_duration_ticks(0, 30));
         assert!(transition_duration_ticks(0, 30) < transition_duration_ticks(0, 10));
@@ -2433,11 +2538,19 @@ mod pause_and_seq_tests {
         assert!(m.done());
     }
     #[test]
+    fn frame_seq_matches_script_fps_after_one_second() {
+        for fps in [12, 24, 30, 60] {
+            let mut seq = FrameSeq::from_resource("x0001.png", 100, fps).unwrap();
+            for _ in 0..100 { seq.tick(); }
+            assert_eq!(seq.frame, fps);
+        }
+    }
+    #[test]
     fn frame_seq_loops_numbered_frames() {
         let mut seq = FrameSeq::from_resource("petal\\petal_0001.png", 3, 30).unwrap();
         assert_eq!(seq.resource(), "petal\\petal_0001.png");
         let mut names = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..14 {
             if let Some(n) = seq.tick() {
                 names.push(n);
             }
@@ -2451,6 +2564,8 @@ mod pause_and_seq_tests {
         scene.char_load(-1, "petal\\petal_0001.png");
         scene.char_seq(-1, true, 4, 60);
         scene.stage_layers(None, Vec::new(), Vec::new(), None);
+        scene.tick();
+        assert_eq!(scene.active_chars[&1].resource, "petal\\petal_0001.png");
         scene.tick();
         assert_eq!(scene.active_chars[&1].resource, "petal\\petal_0002.png");
         assert!(scene.stands.iter().any(|s| s.resource == "petal\\petal_0002.png"));

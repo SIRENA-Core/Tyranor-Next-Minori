@@ -338,7 +338,13 @@ fn classify_node(kind: &NodeKind) -> Option<(String, SupportStatus, String, Opti
         NodeKind::Transition(t) => {
             let mask_ty = classify_arg(&t.mask);
             let shape = format!("kind={},mask={mask_ty}", t.kind);
-            Some(("transition".into(), SupportStatus::Implemented, shape, None))
+            // Other kinds currently fall back to a dissolve in the renderer.
+            let status = match t.kind {
+                Arg::Int(0 | 1) => SupportStatus::Implemented,
+                _ => SupportStatus::Partial,
+            };
+            let detail = (status == SupportStatus::Partial).then(|| shape.clone());
+            Some(("transition".into(), status, shape, detail))
         }
         NodeKind::Wait(w) => Some((
             "wait".into(),
@@ -439,9 +445,9 @@ fn classify_node(kind: &NodeKind) -> Option<(String, SupportStatus, String, Opti
         }
         NodeKind::ScrollXf(s) => Some((
             "scrollXF".into(),
-            SupportStatus::Implemented,
+            if matches!(s.mode, 0..=2) { SupportStatus::Implemented } else { SupportStatus::Partial },
             format!("mode={}", s.mode),
-            None,
+            (!matches!(s.mode, 0..=2)).then(|| format!("mode={}", s.mode)),
         )),
         NodeKind::ShakeScreen(s) => {
             let mode = s.mode.to_string();
@@ -568,6 +574,14 @@ fn classify_node(kind: &NodeKind) -> Option<(String, SupportStatus, String, Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_fallback_transitions_separately() {
+        let ir = ScriptIr::parse(".transition 0 * 40\n.transition 1 mask.png 30\n.transition 17 * 40");
+        let mut report = CoverageReport::new("test", "ja");
+        report.analyze_script("test.sc", &ir);
+        assert_eq!((report.implemented_lines, report.partial_lines), (2, 1));
+    }
 
     #[test]
     fn classifies_implemented_partial_and_unimplemented_commands() {
