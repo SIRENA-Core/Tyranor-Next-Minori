@@ -636,27 +636,21 @@ impl WalkScroll {
             .abs() as f32
     }
     /// WScrollST 角色立绘垂直偏移（像素，向下为正）。
-    /// 有偏移表（如 wscroll.txt）时按周期线性插值；否则回退到正弦摆动。
-    pub fn char_sway_y(&self, frame: Option<f64>) -> f32 {
-        if !self.st_mode {
+    /// GENESIS 0x436493..0x43659b: the next frame wraps at the clip length
+    /// before indexing the table. Missing clips use half a sine wave per period.
+    pub fn char_sway_y(&self, frame: Option<(f64, usize)>, excess: i32) -> f32 {
+        if !self.st_mode || excess <= 0 {
             return 0.0;
         }
-        let period = self.period.max(1) as f64;
-        let phase = (self.elapsed as f64 % period) / period;
-        if !self.sway_table.is_empty() {
-            let n = self.sway_table.len();
-            // genesis 0x4364f8..0x43652c: interpolate from the SQZ frame
-            // and its fractional progress. Keep the period fallback for plain PNGs.
-            let pos = frame.unwrap_or(phase * n as f64);
-            let i0 = (pos.floor() as usize) % n;
-            let i1 = (i0 + 1) % n;
-            let frac = (pos - pos.floor()) as f32;
-            let a = self.sway_table[i0] as f32;
-            let b = self.sway_table[i1] as f32;
-            return a + (b - a) * frac;
+        let n = self.sway_table.len();
+        if let Some((pos, count)) = frame.filter(|&(_, count)| n > 0 && count > 0) {
+            let i = pos.floor() as usize % count;
+            let a = self.sway_table[i % n] as f64;
+            let b = self.sway_table[((i + 1) % count) % n] as f64;
+            return (a + (b - a) * pos.fract()).trunc() as f32;
         }
-        let amp = 12.0f64;
-        ((std::f64::consts::TAU * phase).sin() * amp + amp) as f32
+        let phase = ((self.elapsed / 10) % self.period) as f64 / self.period as f64;
+        ((std::f64::consts::PI * phase).sin() * (excess / 2) as f64).trunc() as f32
     }
     pub fn matches_char(&self, resource: &str) -> bool {
         let Some(prefix) = self.char_prefix.as_deref() else {
@@ -799,12 +793,15 @@ mod tests {
         // 20 ticks × 0.8 px/tick = 16 px, far = 16/4 = 4
         assert_eq!((w.near, w.far), (16, 4));
         assert_eq!((w.uv_offset(w.near), w.uv_offset(w.far)), (-16, -4));
-        assert_eq!(w.char_sway_y(Some(3.5)), 5.0);
+        assert_eq!(w.char_sway_y(Some((3.5, 4)), 40), 5.0);
         let mut restored = WalkScroll::restore(&ron::to_string(&w).unwrap()).unwrap();
         restored.tick();
         assert_eq!((restored.near, restored.far), (16, 4));
-        // 200ms / 400ms = 0.5 -> table index 2 = 20.0
-        assert!((w.char_sway_y(None) - 20.0).abs() < 0.01);
+        assert_eq!(w.char_sway_y(Some((2.26, 3)), 40), 14.0);
+        assert_eq!(w.char_sway_y(Some((2.0, 3)), 0), 0.0);
+        assert_eq!(w.char_sway_y(None, 41), 3.0);
+        for _ in 20..200 { w.tick(); }
+        assert_eq!(w.char_sway_y(None, 41), 20.0);
     }
     #[test]
     fn rotation_wait_and_end_use_the_active_clock() {

@@ -6386,7 +6386,7 @@ impl Engine {
         let stand_frame = stage.stands.iter().find_map(|stand| {
             if !walk?.matches_char(&stand.resource) { return None; }
             let (clip, ticks) = self.stage_clips.get(&stand.resource)?.as_ref()?;
-            Some(clip.position_at(*ticks, eden_vm::Scheduler::DEFAULT_TPS))
+            Some((clip.position_at(*ticks, eden_vm::Scheduler::DEFAULT_TPS), clip.frame_count()))
         });
         if let Some(bg) = &stage.bg {
             let sprite = self.bg_sprite_alpha(bg, alpha);
@@ -6481,7 +6481,7 @@ impl Engine {
                 let draw_x = stand.x as f32 - full_w * 0.5 + ol as f32;
                 let sway_y = walk
                     .filter(|w| w.matches_char(&stand.resource))
-                    .map_or(0.0, |w| w.char_sway_y(stand_frame));
+                    .map_or(0.0, |w| w.char_sway_y(stand_frame, (img.logical_h - lh) as i32));
                 let draw_y = lh + stand.y_off as f32 - ob as f32 - img.logical_h + sway_y;
                 sprites.push(SpriteDraw {
                     image: stand.resource.clone(),
