@@ -2,7 +2,7 @@
 
 为 [`Tyranor-Next`](https://github.com/SIRENA-Core/Tyranor-Next)（下称 TYN）提供 **Minori** 引擎（PAZ 封包）的 Android 外置宿主 APK。引擎是 Rust 实现，源自 [`luoyily/ReMinori`](https://github.com/luoyily/ReMinori)。
 
-当前版本为 `0.4.1`（versionCode 5）。
+当前版本为 `0.4.2`（versionCode 6）。
 
 ## 仓库结构
 
