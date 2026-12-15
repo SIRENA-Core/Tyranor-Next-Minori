@@ -1,6 +1,6 @@
 # 本地构建与检查
 
-[按改动选择检查](../AGENTS.md#检查与交付) · [设备验收](porting-guide.md#设备验收) · [CI 配置](../.github/workflows/build.yml)
+[按改动选择检查](../AGENTS.md#6-按改动范围检查与交付) · [设备验收](porting-guide.md#4-构建检查与设备验收) · [CI 配置](../.github/workflows/build.yml)
 
 以下命令从仓库根目录在 Windows 上用 PowerShell 7 执行。按需选择命令，逐条确认退出码为 0。16 GB 内存预算下串行执行 Cargo、Gradle 和设备测试。文档检查只需 Git 和 Python 3。
 
