@@ -1,70 +1,48 @@
-# 仓库规则（AGENTS）
+# Minori 仓库规范
 
-本仓库是 Minori（eden*）引擎的 Rust 实现 **ReMinori** 的 SIRENA-Core 独立维护分支，并新增 Android 宿主层，用于被 Tyranor Next（下称 TYN）作为外置 APK 引擎拉起。
+[玩家说明](README.md) · [适配指南](docs/porting-guide.md) · [构建与检查](docs/build.md) · [实测记录](docs/validation.md)
 
-## 当前状态（先读）
+## 维护边界
 
-- Android 宿主已实现；已有 MuMu Android 15 / x86_64 的 9 部作品核心流程与界面实测，范围见 `docs/validation.md`。完整通关、真实 PAZ v0 游戏与 ARM64 真机仍待验证。
-- 标准启动协议（`PROTOCOL_VERSION=1`）与 `SETTINGS_JSON` 已在 MuMu x86_64 上用 `am start` 实测。TYN 主 App（`origin/main`）已验证 9 部样本的目录扫描识别，并实测拉起《夏空的英仙座》（含快捷栏设置下发）、`ef` 两作、《TRINOLINE: GENESIS》与《魔女爱丽丝 STORY #01 / #02》。
-- 只报告实际执行过的构建、单测与运行检查；不得把已实现或已编译等同于兼容性验证，也不得把局部通过宣传为完整兼容。
-- 新增已验证作品时，在 `README.md`「已验证样本」里写明原版发售日（YYYY-MM-DD）、三语名（中文名 / 英文名 / 日文名）与非空的「版本」列（写清官方/发行商/汉化组具体名称，未核实来源的注明“未确认”），按年分组、年份和组内日期升序插入；体验版、附录盘或海外独发章节按自己的公开发布日期排。`docs/validation.md` 的作品列用同一顺序。改完运行 `python tools/check-samples-order.py`（CI 会同时校验排序与「版本」列非空）。
-- 运行结论必须注明模拟器或真机、语言与推进范围；没有证据就写「待验证」。
-- **新作品进「已验证样本」的门槛**：先在 TYN（当前 `origin/main` 构建的包）里扫描该游戏目录，确认被识别为 Minori，再从 TYN 启动进游戏（有汉化的默认进汉化版），之后才能写进 README 样本表和 `docs/validation.md`。体验版、汉化目录和多余文件不得导致误识别或漏识别。识别失败时，在记录里写明是 TYN 的 `EngineScanner` 还是 `MinoriPazProbe` 的哪条规则没过；TYN 侧的修复走主 App 仓库，不在本仓库改。只用 `am start` 直接启动跑通的作品，只能写成「宿主可运行，TYN 识别待验证」。
+- SIRENA-Core 独立维护 [ReMinori](https://github.com/luoyily/ReMinori) 的源码分叉。直接修改本仓库源码，说明偏离原行为的依据。不再同步上游，不维护上游补丁，不向上游推送、提 PR、报 issue 或代为发布。
+- 保留原提交历史、作者、文件头版权、[NOTICE](NOTICE) 与 [AGPL-3.0 全文](LICENSE)（661 行，不得删改或换协议）。[原说明](docs/ReMinori-README.md)、[第三方声明](docs/third-party.md)、[历史审计](docs/audit-2026-12-13.md)各有适用范围，后续结论写入对应活跃专题，勿倒改历史。
+- 先核对工作区状态、任务基线与远端，保留已有改动。只改相关文件，新增平台依赖和锁文件变动须说明原因。Android 专用逻辑放在 `android/` 和 `crates/game` 的 Android 条件编译路径，保持桌面和 WASM 行为。
+- 游戏目录严格只读。不得提交游戏封包、脚本、素材、截图、录屏、存档、解包或逆向输出。测试夹具用合成数据。不提交私钥、keystore、凭据、token、`local.properties`、个人路径、用户名、设备序列号、日志、APK、AAB 或构建目录。文档用仓库相对路径，设备路径用虚构示例。
 
-## 与 TYN 的固定契约（不要擅自改）
+## 修改兼容逻辑
 
-| 项 | 值 |
+1. 记录确切发行版、语言、补丁和原版表现，先复现最早差异。优先复用已验证的数据规则。依据资源、脚本、原程序和同版运行记录确定布局、热区、时序、状态与例外，写清来源。不要凭游戏名、目录名或单个样本写通用判断。
+2. 封包解析在 `crates/formats`，挂载与汉化在 `crates/engine`。分开处理 PAZ 方案、入口推导与 TYN 识别，不建作品准入名单。遵循[中文优先级与失败规则](docs/paz-compatibility.md#汉化数据与字体)。只静态读取 PE，不执行游戏程序或加载其 DLL。
+3. 脚本解析、`crates/vm` 执行、引擎渲染和存档恢复逐层核对。新增指令同步检查 `crates/tools/src/coverage.rs` 的分类与参数形态。缺资源或未知指令的警告、近似效果和被跳过的行要单列，不能算功能通过。
+4. 标题、设置、存读档、确认、鉴赏等优先用游戏原生素材。仅在缺对应素材或独立布局时用宿主回退，逐页记录原因与差异。推导失败先查数据与算法。特定版本兜底数据集中管理，说明适用条件并覆盖有、无该数据的路径。见[界面清单](docs/development-status.md#界面原生化与回退清单)。
+5. 修改共用路径时补合成正反例，选受影响的旧作、不同布局或另一语言做回归。缺样本时记录可检查的边界和未测风险。不能用编译、覆盖数字、直接启动或调试跳转代替正常操作。
+
+## TYN 固定契约
+
+以 TYN 的《Minori 宿主启动协议》为约定，本仓库维护[宿主实现说明](docs/tyn-integration.md)。主 App 仓库只读，扫描器问题记录后交主仓库处理。不得擅改以下行为。
+
+- 包名 `com.tyranor.next.minori`，唯一导出入口 `.MinoriLaunchActivity`，显式 action `com.tyranor.next.minori.action.RUN`，无桌面入口。标准协议版本 1，ENGINE 为 `minori`。出现任一标准键即走标准分支，禁止用旧键补缺。无标准键才兼容 versionCode 2。
+- 外部输入均须校验。协议版本、引擎、目录和身份错误拒绝启动。提示语言与游戏语言独立。可选项非法按缺省处理，语言缺省 auto，其他有效设置按项合并，速度反向、数值限幅、指定音量解除对应静音。修改协议须同步专题与合成测试。
+- 维护规范路径、PAZ 头推导、eden 身份归一和旧 GAME_KEY 重算校验。仅写宿主私有 `filesDir/games/<GAME_KEY>/userdata/` 中的游戏数据。不得用 GAME_ID、显示名或语言替代存档身份。
+
+## 证据与样本
+
+- 新作品列入 README 和验收矩阵前，必须用当时 TYN `origin/main` 构建在 MuMu 扫描真实目录，确认识别为 Minori、无误识漏识，从卡片启动进游戏，有汉化时默认中文。记录实际提交和测试包。只经 Intent 跑通时写“宿主可运行，TYN 识别待验证”，不入表。
+- 按[验收记录模板](docs/porting-guide.md#验收记录模板)写明设备或模拟器、系统、语言、推进范围、证据与未测项。中文版为重点，有日文原版的同时回归。按实际适用组件核对，局部修复不改变整作等级。沿用[四级定义](README.md#已验证样本)，原项目声称和本宿主实测分开。
+- README 保持“已验证样本”标题与分年表。按原版发售日 YYYY-MM-DD 分年升序、年内升序排列，体验版、附录或海外独发章节用各自公开日期。中文名 / 英文名 / 日文名逐项核实，版本列写发行渠道、官方或发行商、汉化组和版本号，未知项注明未确认。同步验收矩阵列顺序。
+
+## 检查与交付
+
+按下表合并受影响项，命令见[构建与检查](docs/build.md)。Cargo、Gradle、设备部署必须串行，按 16 GB 总预算安排，必要时单线程。一个模拟器实例同一时间只给一个任务，结束释放。只读审查不编译、不启设备。
+
+| 范围 | 检查 |
 | --- | --- |
-| 包名 | `com.tyranor.next.minori` |
-| 入口组件 | `.MinoriLaunchActivity`（唯一 exported 组件，无 LAUNCHER 入口） |
-| action | `com.tyranor.next.minori.action.RUN` |
-| 标准 extras（versionCode ≥3） | `com.tyranor.next.extra.PROTOCOL_VERSION` / `ENGINE` / `GAME_ID` / `GAME_NAME` / `GAME_DIR` / `SETTINGS_JSON` / `LOCALE` |
-| 旧 extras（兼容 versionCode 2） | `com.tyranor.next.minori.extra.GAME_DIR` / `GAME_KEY` / `TITLE` / `PROFILE` / `LANGUAGE` |
-| PROTOCOL_VERSION | `1`；非 1 拒绝，高于 1 提示更新宿主；无任何标准键时走旧参数路径 |
-| ENGINE | 固定 `minori`，其它值拒绝启动 |
-| LOCALE | 主 App 界面语言（BCP 47），只用于宿主提示文案，与游戏语言无关 |
-| PROFILE | `auto`（默认）或具体配置标识；不以作品白名单拒绝未知标识 |
-| LANGUAGE | `auto` / `ja` / `zh-CN`；标准协议下由 `SETTINGS_JSON.gameLanguage` 提供 |
-| minSdk / versionCode / versionName | 30 / 6 / `0.4.2` |
+| 仅文档 | 核实出处、链接锚点、路径与参数，运行样本检查和 Git 差异检查，无需构建或设备 |
+| Rust、脚本、资源、存档 | workspace 测试与 Windows 构建，共享路径检查 WASM，涉及脚本或汉化再比较对应语言的探针输出 |
+| Android、启动或设置 | 双 ABI 原生库与 APK，契约相关跑两组 JVM 测试和设置单测，检查新旧参数、错误输入和后台重启 |
+| 运行效果、输入或识别 | 验证对应 APK，按指南走 TYN 和目标操作，MuMu 手机、平板分别留证。纯识别复核可复用未变的宿主 |
+| 构建与发布配置 | 对照工作流、依赖、ABI、许可资产和版本，跑受影响构建，不能靠实际发布试错 |
 
-- 标准协议存在时只读标准键，不读旧键；无任何标准键时走纯旧参数路径，行为与 versionCode 2 一致。只有协议版本、`ENGINE`、`GAME_DIR` 与身份不符才拒绝启动；`SETTINGS_JSON` 坏 JSON、字段类型/范围不对，以及 `GAME_ID` / `GAME_NAME` / `LOCALE` 缺失或非法，只记日志并按空值处理。
-- `SETTINGS_JSON` 只改出现且有效的项，缺省项保留宿主现值；速度按 `100 - x` 反向映射，指定音量时同时解除对应静音；超出 0..100 的整数夹到范围内，类型错误忽略并记日志；无 `gameLanguage` 按 `auto`。
-- `GAME_KEY = SHA-256(resolvedProfile + "\0" + canonicalPath)` 取前 12 字节，小写 hex（24 字符）。标准协议下由宿主自行推导；旧参数路径传入时用自己解析出的规范化路径重算并比对，不符即拒绝启动。
-- `auto` 先按 PAZ 头解析 `resolvedProfile`；`eden_main` / `eden_PlusMosaic` 归一为 `eden`，故 eden 旧 GAME_KEY 和目录保持不变。未知显式标识接受尝试，缺密钥/缺入口/未实现指令须明确报错；接受启动不等于实测兼容。
-- 存档与用户数据只写 `filesDir/games/<GAME_KEY>/userdata`；**不得写游戏目录**，游戏目录一律只读。
-- 详细协议与设置映射见 `docs/tyn-integration.md`。改动协议时同步本文档；主 App 仓库保持只读，以主 App 的《Minori 宿主启动协议》为上游约定，宿主侧实现与文档在本仓库同步。
+提交前看 `git status`、工作区和暂存区差异，运行 `git diff --check` 与 `git diff --cached --check`。中文提交说明写明做了什么、没做什么和验证范围。只报告实际执行结果，失败先修复或说明阻塞，未提交不称完成。
 
-## 许可与来源
-
-- 本仓库以 **AGPL-3.0** 发布，`LICENSE` 全文必须原样保留（661 行，不得删改、不得替换为其它协议）。
-- 上游 ReMinori（GitHub `luoyily/ReMinori`）的原始历史与版权声明必须保留：不重写历史、不改作者署名、不在文件头删除原版权行。
-- SIRENA-Core 独立维护本分支：**不再与上游同步，也不再以补丁形式改上游**。需要偏离上游的行为直接在本仓库实现并在此说明。
-- 不向上游仓库推送、不开 PR、不提 issue；不代为上游做任何发布动作。
-
-## 禁止入库
-
-- 游戏资源与游戏数据：`.paz`、游戏脚本、图像、音频、视频、存档和游戏截图。合成测试数据可以入库。
-- 密钥材料：签名私钥、keystore、口令、token、`local.properties` 中的凭据。
-- 本机绝对路径（含盘符的 Windows 路径、用户主目录路径）、用户名、设备序列号等个人标识；文档只写仓库相对路径。
-- 构建产物：`target/`、`android/**/build/`、`*.apk`、`*.aab`、日志。
-- 提交前自查 `git status` 与 `git diff`，确认没有上述内容。
-
-## 禁止的自动化动作
-
-- 只有用户明确授权时才可创建 Release、打 tag 和发布产物。正式发布从 `main` 手动运行 `Build and test`，传入 `release_tag`。
-- 不修改仓库可见性（public/private）或任何仓库设置。
-- 正式签名只在 GitHub Actions 的发版作业中执行。本机调试只用 debug 签名，且产物不得分发。
-
-## 资源与串行约束
-
-- `cargo` 构建、Gradle 构建、模拟器/设备部署**必须串行**，不得并行运行（三者同时跑会打满内存与 CPU，也会让设备端日志互相污染）。
-- 内存预算按 **16 GB** 规划：并发编译线程数、Gradle 堆、模拟器实例内存都算在这 16 GB 内；不确定时降到单线程。
-- 一个模拟器实例同一时间只服务一个任务；用完按需关闭，避免残留实例。
-- 只读子代理（文档、审查、取证）不跑编译、不启模拟器。
-
-## 改动纪律
-
-- 只改与任务相关的文件；不为顺手重构扩大 diff。
-- 新增平台所需的依赖和 lockfile 可直接更新，提交说明写明理由。
-- Android 宿主新增代码放在 `android/` 与 `crates/game` 的 `cfg(target_os = "android")` 分支下，桌面与 WASM 行为保持不变。
-- 提交说明用中文，写清「做了什么 / 没做什么 / 验证到哪一步」。不提交即不声称完成。
+未经明确授权不推送、提 PR、合并、打标签、创建 Release 或分发产物。不改仓库可见性或设置。正式签名只走 [main 手动发布流程](docs/build.md#发布边界)，本地仅用调试签名。
