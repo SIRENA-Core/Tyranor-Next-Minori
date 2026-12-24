@@ -8,7 +8,7 @@ import android.view.WindowManager;
 
 public final class MinoriActivity extends NativeActivity {
     // Read by the native thread after NativeActivity.onCreate starts it.
-    public String gameDir, saveDir, language, fontPath, gameProfile, settingsJson;
+    public String gameDir, saveDir, homeDir, language, fontPath, gameProfile, settingsJson;
     private Context hostUi;
     private volatile int back;
     private volatile int menu=-2;
@@ -16,6 +16,8 @@ public final class MinoriActivity extends NativeActivity {
     public volatile String saveComment="";
     @Override public void onCreate(Bundle state) {
         gameDir=getIntent().getStringExtra("gameDir"); saveDir=getIntent().getStringExtra("saveDir");
+        // 旧版留下的任务记录没有这一项。
+        homeDir=getIntent().getStringExtra("homeDir"); if(homeDir==null) homeDir=saveDir;
         language=getIntent().getStringExtra("language"); if(language==null) language="auto";
         fontPath=getIntent().getStringExtra("fontPath");
         gameProfile=getIntent().getStringExtra("gameProfile"); if(gameProfile==null) gameProfile="auto";
