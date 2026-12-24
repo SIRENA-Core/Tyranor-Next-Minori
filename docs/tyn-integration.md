@@ -70,7 +70,7 @@ Minori 外置宿主与 TYN 之间只通过 Intent 和共享存储路径通信。
 
 规则：
 
-- 在引擎读取设置之前，只改写 `userdata/settings.tsv` 和 `userdata/quickbar.tsv` 里下发且有效的键，其它行不动。
+- 在引擎读取设置之前，只改写存档目录的 `settings.tsv` 和 `quickbar.tsv` 里下发且有效的键，其它行不动。
 - 整数超出 0..100 时夹到范围内。类型不对（包括小数、字符串形式的数字）或字符串取值不认识的字段忽略并记日志。
 - 未知字段忽略。缺失、空串、坏 JSON 按空对象处理。
 - 读写设置文件失败只记日志，照常启动。
@@ -122,15 +122,29 @@ Minori 外置宿主与 TYN 之间只通过 Intent 和共享存储路径通信。
 GAME_KEY = lowercase_hex(SHA-256(resolvedProfile + NUL + canonicalPath)[0..12])
 ```
 
-UTF-8 编码，NUL 是一个零字节，取摘要前 12 字节得到 24 个字符。`resolvedProfile` 是解析后的标识，不能直接用 `auto`。游戏目录和数据不变时，版本 2 升到 3、旧参数换成标准协议都不会改变 `GAME_KEY`，已有存档照常可用；移动游戏目录会得到新的存档目录，宿主不做迁移。
+UTF-8 编码，NUL 是一个零字节，取摘要前 12 字节得到 24 个字符。`resolvedProfile` 是解析后的标识，不能直接用 `auto`。游戏目录和数据不变时，版本 2 升到 3、旧参数换成标准协议都不会改变 `GAME_KEY`。移动游戏目录会改变 `GAME_KEY`，但存档在游戏目录里，会一起带走；`GAME_KEY` 只决定宿主私有目录，用于旧档迁移和写不了时的回退。
 
 ### 目录与语言校验
 
 - 用 File.getCanonicalFile 规范化路径，要求以 `/storage/` 开头；`/sdcard/` 会解析到真实共享路径。
 - 拒绝 `Android/data/` 和 `Android/obb/` 内目录；要求目录存在且 `scr.paz` 可读。
-- 游戏目录严格只读。存档、系统进度、设置和缩略图都写 `filesDir/games/<GAME_KEY>/userdata/`。
+- 除存档目录外，游戏目录只读。存档、系统进度、设置和缩略图都写存档目录，规则见下一节。
 - eden 的 `edenNNNN.sav`、system.dat、settings.tsv 和读档方式保持不变；内部存档序列化目前仍以现有宿主实现为基础，新作原版存档互通尚未验证。
 - `gameLanguage` 选择数据来源，具体见[汉化数据与字体](paz-compatibility.md#汉化数据与字体)。日文底包默认优先可用的中文 PAZ，其次 MYS。基础脚本自身为中文时忽略 `ja`，切换语言不会生成缺失的日文数据。
+
+### 存档目录
+
+默认是 `<游戏根目录>/savedata/Minori/`，实现在 [MinoriSaveDir.java](../android/app/src/main/java/com/tyranor/next/minori/MinoriSaveDir.java)。单独一层 `Minori/` 是为了不碰 PC 原版可能放在 `savedata/` 里的文件。两级目录都不分大小写沿用已有的。影片缓存等 `HOME` 下的内容留在私有目录 `filesDir/games/<GAME_KEY>/`。
+
+| 情况 | 处理 |
+| --- | --- |
+| 私有目录有旧版 `userdata/`，还没有标记 `migrated-to-game-dir` | 只复制存档目录缺少的文件，不覆盖，旧文件保留；全部成功才写标记，之后不再复制，玩家删掉的存档不会复活 |
+| 复制失败或进程被杀 | 先写临时文件再改名，不留半截存档；失败时提示并停止启动，下次重来 |
+| 存档目录经符号链接指到游戏目录外 | 提示并拒绝启动，不回退 |
+| 游戏目录写不了 | 弹窗提示，玩家确认后改用私有目录 `fallback/`，并带上当前读得到的存档 |
+| 恢复可写 | 下次启动把 `fallback/` 合并回去再删除；同名但内容不同时用较新的一份，另一份放进 `savedata/Minori/backup/` |
+
+游戏进程还在且参数没变时只带回前台，不碰存档；需要重启时，等旧进程退出后才复制。迁移后再降级到旧版宿主，旧版只读写 `userdata/`，其中的新进度不会再次迁移。
 
 ## TYN 扫描规则
 

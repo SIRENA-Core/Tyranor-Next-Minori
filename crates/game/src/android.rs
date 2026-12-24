@@ -586,7 +586,8 @@ pub fn android_main(android: AndroidApp) {
         std::env::set_var("MINORI_LANGUAGE", language);
         std::env::set_var("MINORI_PROFILE", java.field("gameProfile")?);
         std::env::set_var("MINORI_FONT_FILE", java.field("fontPath")?);
-        std::env::set_var("HOME", &save_dir);
+        // 影片缓存等写在 HOME 下，留在宿主私有目录，不混进游戏目录的存档。
+        std::env::set_var("HOME", java.field("homeDir")?);
         std::env::set_var("VLC_DATA_PATH", "/system/usr/share");
         let mut builder = EventLoop::builder();
         builder.with_android_app(android);

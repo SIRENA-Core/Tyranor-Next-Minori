@@ -20,7 +20,7 @@
 
 - **许可与历史边界**：保留原提交历史、作者、文件头版权、[NOTICE](NOTICE) 与 [AGPL-3.0 全文](LICENSE)（661 行，不得删改或换协议）。[原说明](docs/ReMinori-README.md)、[第三方声明](docs/third-party.md)、[历史审计](docs/audit-2026-12-13.md)各有适用范围，后续结论写入对应活跃专题，勿倒改历史。
 - **改动隔离与平台兼容**：开工先核对工作区状态、任务基线与远端，保留已有改动；只改相关文件，新增平台依赖和锁文件变动须说明原因。Android 专用逻辑放在 `android/` 和 `crates/game` 的 Android 条件编译路径，保持桌面与 WASM 行为。
-- **数据与敏感物红线**：游戏目录严格只读。不得提交游戏封包、脚本、素材、截图、录屏、存档、解包或逆向输出，测试夹具一律使用合成数据。不得提交私钥、keystore、凭据、token、`local.properties`、个人路径、用户名、设备序列号、日志、APK、AAB 或构建目录。文档使用仓库相对路径，设备路径使用虚构示例。
+- **数据与敏感物红线**：除存档目录 `savedata/Minori/` 外，游戏目录只读。不得提交游戏封包、脚本、素材、截图、录屏、存档、解包或逆向输出，测试夹具一律使用合成数据。不得提交私钥、keystore、凭据、token、`local.properties`、个人路径、用户名、设备序列号、日志、APK、AAB 或构建目录。文档使用仓库相对路径，设备路径使用虚构示例。
 
 ## 2. 源码分叉与兼容改动规则
 
@@ -36,7 +36,7 @@
 
 - **Android 入口与协议版本**：包名 `com.tyranor.next.minori`，唯一导出入口 `.MinoriLaunchActivity`，显式 action `com.tyranor.next.minori.action.RUN`，严禁声明 `MAIN` / `LAUNCHER` 桌面入口；运行组件 `.MinoriActivity` 不导出、独立进程 `:game`。标准协议版本 `1`，`ENGINE` 为 `minori`；出现任一标准键即走标准分支，禁止用旧键补缺；无标准键时才兼容 `versionCode 2`。
 - **外部输入校验与设置合并**：外部输入均按不可信输入校验，协议版本、引擎、目录和身份错误拒绝启动。提示语言（`LOCALE`）与游戏语言独立。可选项非法按缺省处理，`gameLanguage` 缺省 `auto`，其余有效设置按项合并，速度按 `100 - x` 反向、数值限幅 `0..100`、指定音量解除对应静音。修改协议须同步专题文档与合成测试。
-- **身份推导与私有沙盒**：维护规范路径、PAZ 头推导、eden 身份归一和旧 `GAME_KEY` 重算校验。仅写宿主私有 `filesDir/games/<GAME_KEY>/userdata/` 中的游戏数据，不得用 `GAME_ID`、显示名或语言替代存档身份。
+- **身份推导与存档位置**：维护规范路径、PAZ 头推导、eden 身份归一和旧 `GAME_KEY` 重算校验。存档默认写 `<游戏根目录>/savedata/Minori/`，缓存、旧档迁移标记和写不了时的回退存档留在宿主私有 `filesDir/games/<GAME_KEY>/`；迁移不覆盖、不删旧档，路径不得经符号链接离开游戏目录，规则见[存档目录](docs/tyn-integration.md#存档目录)。不得用 `GAME_ID`、显示名或语言替代存档身份。
 
 ## 4. 兼容性与验收原则
 
@@ -50,7 +50,7 @@
 
 ## 5. 仓库导航
 
-- `android/`：Android 宿主工程（`app/build.gradle.kts`、`AndroidManifest.xml`、`MinoriLaunchActivity.java`、`MinoriLaunchRequest.java`）与 JVM 契约测试（`tests/MinoriProfileTest.java`、`MinoriLaunchRequestTest.java`）。
+- `android/`：Android 宿主工程（`app/build.gradle.kts`、`AndroidManifest.xml`、`MinoriLaunchActivity.java`、`MinoriLaunchRequest.java`、`MinoriSaveDir.java`）与 JVM 契约测试（`tests/MinoriProfileTest.java`、`MinoriLaunchRequestTest.java`、`MinoriSaveDirTest.java`）。
 - `crates/formats/`：PAZ（v0/v1/v2/明文/外层加密/分卷）、SQZ、脚本（含 `.inc`）与 `.ass` 字幕解析，以及 `paz_schemes.rs` 密钥方案表。
 - `crates/vm/`：脚本虚拟机、`exec/handlers/` 指令处理与等待逻辑。
 - `crates/engine/`：VFS 与汉化挂载（`vfs.rs`、`localization.rs`）、配置兜底与通用推导（`profile.rs`、`layout.rs`、`ui_derive.rs`、`completion.rs`）、舞台动画与特效（`scene.rs`、`stage_fx.rs`）、原生界面、音频及 LibVLC / 图层视频（`android_video.rs`、`layer_video.rs`）。
@@ -69,7 +69,7 @@
 | --- | --- |
 | 仅文档 | 核实出处、相对链接、标题锚点、源码路径与命令参数，运行 `python tools/check-samples-order.py`、`git diff --check` 与 `git diff --cached --check`，无需构建或设备 |
 | Rust、脚本、资源、存档 | workspace 测试与 Windows 构建，共享路径检查 WASM；涉及脚本或汉化再比较对应语言的 `minori-probe` 输出 |
-| Android、启动或设置 | 双 ABI 原生库与 APK，契约相关跑两组 JVM 测试和 `launch_settings` 单测，检查新旧参数、错误输入和后台重启 |
+| Android、启动或设置 | 双 ABI 原生库与 APK，契约相关跑三组 JVM 测试和 `launch_settings` 单测，检查新旧参数、错误输入和后台重启 |
 | 运行效果、输入或识别 | 验证对应 APK，按指南走 TYN 扫描与目标操作，MuMu 手机、平板双布局分别留证并复原；纯识别复核可复用未变的宿主 |
 | 构建与发布配置 | 对照工作流、依赖、ABI、许可资产和版本，跑受影响构建，不能靠实际发布试错 |
 

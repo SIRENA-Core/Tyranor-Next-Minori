@@ -29,12 +29,13 @@ cargo build -p eden-web --target wasm32-unknown-unknown --locked -j 2
 
 ## 启动契约测试
 
-JDK 17 的 `javac` 与 `java` 需在 PATH。测试以合成目录为输入，无需 Android SDK。保留两条测试输出，分别检查身份推导和新旧请求解析。
+JDK 17 的 `javac` 与 `java` 需在 PATH。测试以合成目录为输入，无需 Android SDK。保留三条测试输出，分别检查身份推导、新旧请求解析，以及存档目录、迁移和回退；Windows 上测不到只读目录，由 CI 的 Linux 任务补测。
 
 ```powershell
-javac -encoding UTF-8 -d target/profile-tests -sourcepath android/app/src/main/java android/tests/MinoriProfileTest.java android/tests/MinoriLaunchRequestTest.java
+javac -encoding UTF-8 -d target/profile-tests -sourcepath android/app/src/main/java android/tests/MinoriProfileTest.java android/tests/MinoriLaunchRequestTest.java android/tests/MinoriSaveDirTest.java
 java -cp target/profile-tests MinoriProfileTest target/profile-fixtures
 java -cp target/profile-tests com.tyranor.next.minori.MinoriLaunchRequestTest
+java -cp target/profile-tests MinoriSaveDirTest target/save-dir-fixtures
 ```
 
 检查设置合并还要跑 Rust 测试，见 [launch_settings.rs](../crates/game/src/launch_settings.rs)。JVM 测试不覆盖系统权限、后台进程或 TYN 扫描。

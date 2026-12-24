@@ -16,7 +16,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.MessageDigest;
 
-/** The only public entry point. Game archives stay in the directory provided by TYN. */
+/** The only public entry point. Game archives and saves stay in the directory provided by TYN. */
 public final class MinoriLaunchActivity extends Activity {
     private boolean requestedPermission;
     @Override public void onCreate(Bundle state) { super.onCreate(state); launch(); }
@@ -70,8 +70,8 @@ public final class MinoriLaunchActivity extends Activity {
             if(request.legacyKey!=null && !request.legacyKey.equals(key.toString())) {
                 throw new IllegalArgumentException(ui.getString(R.string.key_mismatch));
             }
-            File save=new File(getFilesDir(),"games/"+key+"/userdata");
-            if(!save.isDirectory() && !save.mkdirs()) throw new IllegalStateException(ui.getString(R.string.save_dir_failed));
+            File privateDir=new File(getFilesDir(),"games/"+key);
+            if(!privateDir.isDirectory() && !privateDir.mkdirs()) throw new IllegalStateException(ui.getString(R.string.save_dir_failed));
             File font=new File(getFilesDir(),"NotoSansSC-Regular-v1.ttf");
             if(!font.isFile()) {
                 File temporary=new File(getFilesDir(),"NotoSansSC-Regular.tmp");
@@ -81,23 +81,41 @@ public final class MinoriLaunchActivity extends Activity {
                 if(!temporary.renameTo(font)) throw new java.io.IOException(ui.getString(R.string.font_install_failed));
             }
             Intent game=new Intent(this,MinoriActivity.class);
-            game.putExtra("gameDir",path); game.putExtra("saveDir",save.getPath());
+            game.putExtra("gameDir",path); game.putExtra("homeDir",privateDir.getPath());
             game.putExtra("gameProfile",profile);
             game.putExtra("language",request.legacyLanguage);
             game.putExtra("settingsJson",request.settingsJson);
             game.putExtra("hostLocale",request.locale);
             game.putExtra("fontPath",font.getPath());
-            startGame(game, MinoriRunningGame.fingerprint(
-                    path, profile, request.legacyLanguage, request.settingsJson));
+            startGame(new Launch(ui, gameName, game, root, privateDir, MinoriRunningGame.fingerprint(
+                    path, profile, request.legacyLanguage, request.settingsJson)));
         } catch(Exception | LinkageError e) {
-            android.util.Log.e("TYN-Minori", "启动请求失败", e);
             String message = e instanceof MinoriLaunchRequest.InvalidRequest
                     ? ui.getString(MinoriHostUi.message(((MinoriLaunchRequest.InvalidRequest) e).reason))
                     : e.getMessage();
-            if (!gameName.isEmpty()) message = gameName + "\n\n" + message;
-            new AlertDialog.Builder(ui).setTitle(R.string.launch_failed).setMessage(message)
-                    .setPositiveButton(R.string.return_to_tyn,(d,w)->finish())
-                    .setOnCancelListener(d->finish()).show();
+            fail(ui, gameName, message, e);
+        }
+    }
+
+    private void fail(Context ui, String gameName, String message, Throwable error) {
+        android.util.Log.e("TYN-Minori", "启动请求失败", error);
+        if (!gameName.isEmpty()) message = gameName + "\n\n" + message;
+        new AlertDialog.Builder(ui).setTitle(R.string.launch_failed).setMessage(message)
+                .setPositiveButton(R.string.return_to_tyn,(d,w)->finish())
+                .setOnCancelListener(d->finish()).show();
+    }
+
+    /** A validated request; {@code saveDir} is null when saves fall back to private storage. */
+    private static final class Launch {
+        final Context ui;
+        final String gameName;
+        final Intent game;
+        final File root, privateDir;
+        final String fingerprint;
+        File saveDir;
+        Launch(Context ui, String gameName, Intent game, File root, File privateDir, String fingerprint) {
+            this.ui = ui; this.gameName = gameName; this.game = game;
+            this.root = root; this.privateDir = privateDir; this.fingerprint = fingerprint;
         }
     }
 
@@ -106,10 +124,9 @@ public final class MinoriLaunchActivity extends Activity {
      * process. Saves, read history, unlocks and settings are written as they change, and global
      * flags are flushed when the game leaves the foreground.
      */
-    private void startGame(Intent game, String fingerprint) {
-        File record = new File(getFilesDir(), "running-launch");
-        int pid = gamePid();
-        MinoriRunningGame.Action action = MinoriRunningGame.decide(pid != 0, read(record), fingerprint);
+    private void startGame(Launch launch) {
+        Intent game = launch.game;
+        MinoriRunningGame.Action action = decide(gamePid(), launch);
         android.util.Log.i("TYN-Minori", "launch action=" + action);
         if (action == MinoriRunningGame.Action.RESUME) {
             // MinoriActivity is singleTask: this only brings its task forward.
@@ -118,26 +135,72 @@ public final class MinoriLaunchActivity extends Activity {
             return;
         }
         try {
-            Files.write(record.toPath(), fingerprint.getBytes(StandardCharsets.UTF_8));
+            launch.saveDir = MinoriSaveDir.resolve(launch.root);
+        } catch (MinoriSaveDir.EscapeException e) {
+            fail(launch.ui, launch.gameName, launch.ui.getString(R.string.save_dir_escape), e);
+            return;
+        } catch (java.io.IOException | RuntimeException e) {
+            android.util.Log.w("TYN-Minori", "游戏目录不可写，存档回退到私有目录", e);
+            AlertDialog.Builder dialog = new AlertDialog.Builder(launch.ui).setMessage(R.string.save_dir_fallback)
+                    .setPositiveButton(R.string.continue_launch,(d,w)->replaceGame(launch))
+                    .setNegativeButton(R.string.return_to_tyn,(d,w)->finish())
+                    .setOnCancelListener(d->finish());
+            if (!launch.gameName.isEmpty()) dialog.setTitle(launch.gameName);
+            dialog.show();
+            return;
+        }
+        replaceGame(launch);
+    }
+
+    private MinoriRunningGame.Action decide(int pid, Launch launch) {
+        return MinoriRunningGame.decide(pid != 0, read(new File(getFilesDir(), "running-launch")), launch.fingerprint);
+    }
+
+    private void replaceGame(Launch launch) {
+        File record = new File(getFilesDir(), "running-launch");
+        int pid = gamePid();
+        try {
+            Files.write(record.toPath(), launch.fingerprint.getBytes(StandardCharsets.UTF_8));
         } catch (java.io.IOException e) {
             // The next launch cannot compare and restarts the game, which is the safe direction.
             android.util.Log.w("TYN-Minori", "无法记录本次启动参数", e);
             record.delete();
         }
         // A task left by a dead process would otherwise be recreated with its old extras.
-        game.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
-        if (action == MinoriRunningGame.Action.RESTART) android.os.Process.killProcess(pid);
-        startWhenGone(game, pid, 100);
+        launch.game.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+        if (pid != 0) android.os.Process.killProcess(pid);
+        startWhenGone(launch, pid, 100);
     }
 
-    /** Starting before the system has noticed the death could hand the intent to the old process. */
-    private void startWhenGone(Intent game, int pid, int attempts) {
+    /**
+     * Starting before the system has noticed the death could hand the intent to the old process.
+     * Saves are only copied once that process can no longer write them.
+     */
+    private void startWhenGone(Launch launch, int pid, int attempts) {
         if (isFinishing() || isDestroyed()) return;
-        if (pid != 0 && attempts > 0 && gamePid() == pid) {
-            new Handler(Looper.getMainLooper()).postDelayed(() -> startWhenGone(game, pid, attempts - 1), 30);
+        if (pid != 0 && gamePid() == pid) {
+            if (attempts > 0) {
+                new Handler(Looper.getMainLooper()).postDelayed(() -> startWhenGone(launch, pid, attempts - 1), 30);
+            } else {
+                fail(launch.ui, launch.gameName, launch.ui.getString(R.string.game_still_running), null);
+            }
             return;
         }
-        startActivity(game);
+        try {
+            File save = launch.saveDir;
+            if (save == null) {
+                save = MinoriSaveDir.prepareFallback(launch.privateDir, launch.root);
+            } else {
+                int copied = MinoriSaveDir.sync(launch.privateDir, save);
+                if (copied > 0) android.util.Log.i("TYN-Minori", "saves copied to game directory: " + copied);
+            }
+            launch.game.putExtra("saveDir", save.getPath());
+        } catch (java.io.IOException | RuntimeException e) {
+            // Starting with part of the saves would let new files shadow the ones still to be copied.
+            fail(launch.ui, launch.gameName, launch.ui.getString(R.string.save_migration_failed), e);
+            return;
+        }
+        startActivity(launch.game);
         finish();
     }
 
