@@ -36,6 +36,11 @@ pub struct ViewStand {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MessageView {
+    pub panel_resource: String,
+    pub tr_method: String,
+    pub tr_resource: String,
+    pub eff_name: String,
+    pub eff_resource: String,
     pub fg: Vec<String>,
     pub fg_x: String,
     pub fg_y: String,
@@ -65,10 +70,36 @@ pub struct MessageView {
     pub st_v: String,
     pub tr_param: String,
 }
+const VIEW_FILTERS: [(&str, &str); 12] = [
+    ("CO0","overlay_FGFilename"), ("CO1","overlay_BGFilename"), ("CO2","overlay_STFilename"),
+    ("Cs0","screen_FGFilename"), ("Cs1","screen_BGFilename"), ("Cs2","screen_STFilename"),
+    ("bgH","bgH"), ("bgS","bgS"), ("bgV","bgV"), ("stH","stH"), ("stS","stS"), ("stV","stV"),
+];
 impl MessageView {
     fn from_raw(e: &eden_formats::save::BacklogEntryRaw) -> Self {
         let g = |k: &str| e.get(k).unwrap_or("").to_string();
         MessageView {
+            panel_resource: g("CP2"),
+            tr_method: g("Ct1"),
+            tr_resource: g("Ct2"),
+            eff_name: g("Ce1"),
+            eff_resource: g("Ce2"),
+            fg: g("CT1").split([',', '+', ':']).filter(|s| !s.is_empty() && *s != "*").map(String::from).collect(),
+            fg_x: g("CT6"),
+            fg_y: g("CT7"),
+            stands: e.fields.iter().filter_map(|(key, resource)| {
+                let slot = key.strip_prefix("CT6_")?;
+                if resource.is_empty() || resource == "*" { return None; }
+                Some(ViewStand {
+                    resource: resource.clone(),
+                    x: g(&format!("CT7_{slot}")).parse().unwrap_or(0),
+                    y_off: g(&format!("CT7Y_{slot}")).parse().unwrap_or(0),
+                    z: g(&format!("CTZ_{slot}")).parse().unwrap_or_else(|_| slot.parse().unwrap_or(0)),
+                    alpha: g(&format!("CTA_{slot}")).parse().unwrap_or(255),
+                })
+            }).collect(),
+            filters: VIEW_FILTERS.iter().filter_map(|&(field,key)|
+                e.get(field).filter(|s| !s.is_empty()).map(|s| (key.into(),s.into()))).collect(),
             font_color: g("CF1"),
             font_size: g("CF2"),
             ruby_size: g("CF3"),
@@ -92,7 +123,6 @@ impl MessageView {
             st_s: g("stS"),
             st_v: g("stV"),
             tr_param: g("Ct3"),
-            ..Self::default()
         }
     }
     fn capture(system: &BTreeMap<String, String>) -> Self {
@@ -108,7 +138,11 @@ impl MessageView {
             bg: g("stage_BGFilename"),
             bg_x: g("stage_BGX"),
             bg_y: g("stage_BGY"),
-            panel_fade: "10".into(),
+            panel_fade: "0".into(),
+            filters: VIEW_FILTERS.iter().filter_map(|&(_,key)|
+                system.get(key).filter(|s| !s.is_empty()).map(|s| (key.into(),s.clone()))).collect(),
+            tr_method: g("tr_Method"),
+            tr_resource: g("tr_Mask"),
             bgm: g("bgm_Filename"),
             bgm_volume: g("bgm_Volume"),
             se1: g("se1_Filename"),
@@ -143,24 +177,36 @@ impl BacklogEntry {
     pub fn to_raw(&self) -> eden_formats::save::BacklogEntryRaw {
         let f = |k: &str, v: &str| (k.to_string(), v.to_string());
         let v = &self.view;
-        eden_formats::save::BacklogEntryRaw {
+        let mut entry = eden_formats::save::BacklogEntryRaw {
             fields: vec![
                 f("LC", "0"), f("L0", & self.no.to_string()), f("L1", & self.voice),
                 f("L2", & self.speaker), f("L3", & self.body), f("CS1", & self.script),
                 f("CS2", & self.line.to_string()), f("CS3", & self.no.to_string()),
                 f("CF1", & v.font_color), f("CF2", & v.font_size), f("CF3", & v
-                .ruby_size), f("CP1", & v.panel_mode), f("CP2", ""), f("CT1", ""),
-                f("CT2", & v.bg), f("CT3", & v.bg_x), f("CT4", & v.bg_y), f("CT5", & v
-                .panel_fade), f("CT6", "0"), f("CT7", "0"), f("Frm", ""), f("FrP", & v
+                .ruby_size), f("CP1", & v.panel_mode), f("CP2", &v.panel_resource), f("CT1", &v.fg.join(",")),
+                f("CT2", & v.bg), f("CT3", & v.bg_x), f("CT4", & v.bg_y), f("CT5", &v.stands.len().to_string()), f("CT6", &v.fg_x), f("CT7", &v.fg_y), f("Frm", ""), f("FrP", & v
                 .frame_param), f("CO0", ""), f("CO1", ""), f("CO2", ""), f("Cs0", ""),
                 f("Cs1", ""), f("Cs2", ""), f("bgH", & v.bg_h), f("bgS", & v.bg_s),
                 f("bgV", & v.bg_v), f("stH", & v.st_h), f("stS", & v.st_s), f("stV", & v
                 .st_v), f("CB1", & v.bgm), f("CB1v", & v.bgm_volume), f("CE1", & v.se1),
-                f("CE2", & v.se2), f("Ce1", ""), f("Ce2", ""), f("Ce3", & v.eff_count),
-                f("Ce4", & v.eff_speed), f("Ce5", & v.eff_param), f("Ct1", "0"), f("Ct2",
-                ""), f("Ct3", & v.tr_param),
+                f("CE2", & v.se2), f("Ce1", &v.eff_name), f("Ce2", &v.eff_resource), f("Ce3", & v.eff_count),
+                f("Ce4", & v.eff_speed), f("Ce5", & v.eff_param), f("Ct1", &v.tr_method), f("Ct2", &v.tr_resource), f("Ct3", & v.tr_param),
             ],
+        };
+        for (field,key) in VIEW_FILTERS {
+            if let Some((_,value)) = v.filters.iter().find(|(k,_)| k == key) {
+                if let Some((_,dest)) = entry.fields.iter_mut().find(|(k,_)| k == field) {
+                    dest.clone_from(value);
+                }
+            }
         }
+        for (i, stand) in v.stands.iter().enumerate() {
+            for (prefix, value) in [("CT6",stand.resource.clone()),("CT7",stand.x.to_string()),
+                ("CT7Y",stand.y_off.to_string()),("CTZ",stand.z.to_string()),("CTA",stand.alpha.to_string())] {
+                entry.fields.push((format!("{prefix}_{i}"),value));
+            }
+        }
+        entry
     }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -691,6 +737,25 @@ mod edition_and_filter_tests {
         let j = run('j', src);
         assert_eq!(j.locals().get("a").map(String::as_str), Some("2"));
         assert_eq!(j.locals().get("b"), None);
+    }
+    #[test]
+    fn backlog_stage_fields_survive_body_roundtrip() {
+        let mut vm = run('e', ".overlay fg bg st\n.message 5 v @ test");
+        let v = &mut vm.backlog[0].view;
+        v.fg = vec!["a".into(),"b".into()];
+        v.stands.push(ViewStand {resource:"x".into(),x:12,y_off:-4,z:9,alpha:80});
+        v.panel_resource="p".into();
+        v.eff_name="Firefly".into();
+        let data = eden_formats::save::parse_body(&eden_formats::save::write_body(&vm.save_data())).unwrap();
+        let saved = MessageView::from_raw(&data.backlog[0]);
+        let orig = &vm.backlog[0].view;
+        assert_eq!(saved.stands,orig.stands);
+        assert_eq!(saved.fg,orig.fg);
+        assert_eq!(saved.panel_resource,"p");
+        assert_eq!(saved.eff_name,"Firefly");
+        assert!(saved.filters.contains(&("overlay_BGFilename".into(),"bg".into())));
+        let old = MessageView::from_raw(&Default::default());
+        assert!(old.fg.is_empty() && old.stands.is_empty() && old.filters.is_empty());
     }
     #[test]
     fn filter_commands_update_save_keys_and_host_state() {

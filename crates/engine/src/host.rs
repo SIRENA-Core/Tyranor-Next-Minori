@@ -186,6 +186,32 @@ impl Host for EngineHost {
     fn message_complete(&self) -> bool {
         self.scene.borrow().message.as_ref().is_none_or(MessageState::done)
     }
+    fn capture_view(&self, view: &mut eden_vm::MessageView) {
+        let s = self.scene.borrow();
+        view.panel_resource = s.panel_override.clone().unwrap_or_default();
+        view.tr_resource = s.tr.mask.clone().unwrap_or_default();
+        view.tr_method = s.tr.kind.to_string();
+        view.fg = s.fg_prefix.iter().chain(&s.fg_layers)
+            .map(|name| crate::image_fx::base_name(name).to_owned()).collect();
+        view.fg_x = s.fg_x.to_string();
+        view.fg_y = s.fg_y.to_string();
+        view.stands = s.visible_stands().into_iter().filter(|st| st.visible)
+            .map(|st| eden_vm::ViewStand {
+                resource: crate::image_fx::base_name(&st.resource).to_owned(),
+                x: st.x, y_off: st.y_off, z: st.z, alpha: st.alpha,
+            }).collect();
+        view.panel_fade = view.stands.len().to_string();
+        if let Some(f) = &s.firefly {
+            if f.fading_out {
+                view.eff_name = "end".into();
+            } else {
+                view.eff_name = "Firefly".into();
+                view.eff_resource = f.prefix.clone();
+                view.eff_count = f.max_count.to_string();
+                view.eff_speed = f.base_life.to_string();
+            }
+        }
+    }
     fn finish_message(&mut self) {
         self.inline.advance(&mut self.scene.borrow_mut(), true);
     }

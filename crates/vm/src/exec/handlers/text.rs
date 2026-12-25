@@ -24,6 +24,8 @@ pub fn exec<H: Host>(vm: &mut Vm<H>) -> crate::Step {
         })
         .unwrap_or_default();
     let speaker = m.speaker.as_ref().map(|s| s.token()).unwrap_or_default();
+    let mut view = crate::MessageView::capture(&vm.system);
+    vm.host.capture_view(&mut view);
     vm.backlog
         .push(crate::BacklogEntry {
             script: vm.script_name.clone(),
@@ -32,7 +34,7 @@ pub fn exec<H: Host>(vm: &mut Vm<H>) -> crate::Step {
             voice,
             speaker,
             body: eden_formats::script::split_inline(&m.body_text()).0,
-            view: crate::MessageView::capture(&vm.system),
+            view,
         });
     let auto = m.body.iter().any(|t| matches!(t, BodyToken::Ctrl(c) if c == "\\a"));
     let wait_voice = m

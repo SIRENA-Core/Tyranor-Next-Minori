@@ -276,6 +276,14 @@ pub fn write_body(data: &SaveData) -> String {
     s.push_str("<<begin backlog>>\n");
     for e in &data.backlog {
         for key in BACKLOG_FIELD_ORDER {
+            if *key == "CT6" {
+                for (k,v) in &e.fields {
+                    if k.split_once('_').is_some_and(|(prefix,slot)|
+                        matches!(prefix,"CT6"|"CT7"|"CT7Y"|"CTZ"|"CTA") && slot.parse::<u32>().is_ok()) {
+                        s.push_str(&format!("{k}\t{v}\n"));
+                    }
+                }
+            }
             let v = e.get(key).unwrap_or("");
             s.push_str(key);
             s.push('\t');
