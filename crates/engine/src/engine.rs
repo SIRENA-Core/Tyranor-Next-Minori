@@ -289,6 +289,9 @@ pub struct Engine {
     backlog_hover: Option<usize>,
     adv_mode: u8,
     skip_stopped_unread: bool,
+    auto_slots: crate::saveload::AutoSlots,
+    #[cfg(not(target_arch = "wasm32"))]
+    auto_writer: crate::saveload::auto_writer::Queue,
     auto_ticks: u32,
     notify: Option<(String, u32)>,
     audio: Rc<RefCell<dyn crate::audio::AudioBackend>>,
@@ -536,6 +539,9 @@ impl Engine {
             backlog_hover: None,
             adv_mode: 0,
             skip_stopped_unread: false,
+            auto_slots: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            auto_writer: Default::default(),
             auto_ticks: 0,
             notify: None,
             audio,
@@ -855,6 +861,7 @@ impl Engine {
                 vm.advance_shake();
             }
             let mut guard = 0u32;
+            let mut autosave = false;
             let mut chained = false;
             let mut ended = false;
             while matches!(vm.state(), RunState::Running) {
@@ -867,6 +874,9 @@ impl Engine {
                     break;
                 }
                 let step = vm.step();
+                if matches!(step, Step::AwaitInput) {
+                    autosave = vm.take_autosave(self.settings.borrow().auto_save_cycle);
+                }
                 if skip {
                     vm.host_mut().inline.advance(&mut self.scene.borrow_mut(), true);
                 }
@@ -894,6 +904,15 @@ impl Engine {
                 self.skip_stopped_unread = true;
                 self.adv_mode = 0;
                 self.auto_ticks = 0;
+            }
+            if autosave {
+                let dir = Self::save_dir();
+                let storage = self.native_vfs.is_none().then_some(&*self.storage);
+                let stem = self.auto_slots.next(&dir, storage);
+                let path = dir.join(format!("{stem}.sav"));
+                if let Err(e) = self.save_impl(&path, "オートセーブ", true) {
+                    log::warn!("自动存档失败: {e}");
+                }
             }
             if chained || ended {
                 self.snapshot_progress();
@@ -3965,10 +3984,15 @@ impl Engine {
         self.save_to(path, "クイックセーブ")
     }
     fn save_to(&mut self, path: &Path, comment: &str) -> anyhow::Result<()> {
+        self.save_impl(path, comment, false)
+    }
+    fn save_impl(&mut self, path: &Path, comment: &str, automatic: bool) -> anyhow::Result<()> {
         let Some(vm) = &self.vm else {
             anyhow::bail!("VM 未运行");
         };
-        let mut body = vm.save_data();
+        let mut body = if automatic {
+            vm.save_data_limited(self.settings.borrow().auto_save_backlog_limit.max(0) as usize)
+        } else { vm.save_data() };
         let scene = self.scene.borrow();
         // 显示每秒才更新一次；落盘取本帧的百分秒，包含刚执行 .set 的情况。
         if scene.frame.as_deref() == Some(crate::stage_fx::FINDER_FRAME) {
@@ -4004,6 +4028,26 @@ impl Engine {
             },
             body,
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if automatic {
+            use crate::saveload::auto_writer::{Job, preview};
+            // 只缩采背景，不做全屏 GPU 回读。压缩和文件 I/O 在串行工作线程完成。
+            let image = self.scene.borrow().bg.as_ref().and_then(|bg| match self.resources.request_image(&bg.name) {
+                crate::resource::ResourceState::Ready(img) => Some(img),
+                _ => None,
+            });
+            let job = Job {
+                path: path.to_owned(), file,
+                port: self.native_vfs.as_ref().is_some_and(|vfs| vfs.has_script_overrides()),
+                pixels: preview(image.as_deref()),
+            };
+            let thumb = path.with_extension("png");
+            self.resources.invalidate_image(&thumb.to_string_lossy());
+            if self.native_vfs.is_some() { return self.auto_writer.submit(job); }
+            let (bytes,png) = job.encode()?;
+            self.write_persistent(&thumb, &png)?;
+            return self.write_persistent(path, &bytes);
+        }
         let bytes = if self
             .native_vfs
             .as_ref()

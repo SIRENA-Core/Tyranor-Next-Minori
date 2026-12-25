@@ -236,6 +236,9 @@ pub struct Vm<H: Host> {
     backlog: Vec<BacklogEntry>,
     state: RunState,
     last_message_no: Option<u32>,
+    commands: u64,
+    checkpoint: bool,
+    prepared: Option<u32>,
     auto_delay: Option<u32>,
     auto_ticks: u32,
 }
@@ -255,6 +258,9 @@ impl<H: Host> Vm<H> {
             backlog: Vec::new(),
             state: RunState::Running,
             last_message_no: None,
+            commands: 0,
+            checkpoint: false,
+            prepared: None,
             auto_delay: None,
             auto_ticks: 0,
         }
@@ -346,9 +352,12 @@ impl<H: Host> Vm<H> {
         self.state = RunState::Running;
     }
     pub fn save_data(&self) -> eden_formats::save::SaveData {
+        self.save_data_limited(usize::MAX)
+    }
+    pub fn save_data_limited(&self, limit: usize) -> eden_formats::save::SaveData {
         eden_formats::save::SaveData {
             variables: self.system_snapshot().into_iter().collect(),
-            backlog: self.backlog.iter().map(|e| e.to_raw()).collect(),
+            backlog: self.backlog[self.backlog.len().saturating_sub(limit)..].iter().map(|e| e.to_raw()).collect(),
         }
     }
     pub fn save(&self) -> SaveState {
@@ -404,6 +413,15 @@ impl<H: Host> Vm<H> {
         } else {
             node.kind.clone()
         };
+        if !matches!(kind, NodeKind::NoOp(_) | NodeKind::Label(_)) {
+            self.commands = self.commands.saturating_add(1);
+        }
+        if matches!(kind, NodeKind::Movie(_) | NodeKind::Select(_)) {
+            self.checkpoint |= self.prepared.take() != Some(self.pc) && !self.autosave_blocked();
+        }
+        if matches!(kind, NodeKind::Chain(_)) {
+            self.prepared = None;
+        }
         let step = self.dispatch(kind);
         match step {
             Step::Continue => self.pc += 1,
@@ -419,6 +437,45 @@ impl<H: Host> Vm<H> {
         }
         step
     }
+    fn autosave_blocked(&self) -> bool {
+        ["exitFromEvent", "prohibitAutoSave", "prohibitSaveLoad"].iter().any(|&key| {
+            self.locals.get(key).or_else(|| self.globals.get(key)).is_some_and(|v| atoi_def0(v) != 0)
+        })
+    }
+
+    /// 只在执行台词后取一次。直线代码可提前保存；经跳转才遇到的事件推迟到下一句。
+    pub fn take_autosave(&mut self, cycle: i64) -> bool {
+        if !matches!(self.state, RunState::AwaitInput | RunState::AwaitAutoMessage { .. }) {
+            return false;
+        }
+        let edition = self.host.script_edition();
+        self.prepared = None;
+        for (i,node) in self.ir.nodes.iter().enumerate().skip(self.pc as usize) {
+            if node.edition.is_some_and(|e| e != edition) { continue; }
+            match &node.kind {
+                NodeKind::Select(_) | NodeKind::Movie(_) => {
+                    self.prepared = Some(i as u32 + 1);
+                    break;
+                }
+                NodeKind::Message(_) | NodeKind::Goto(_) | NodeKind::If(_) | NodeKind::Chain(_)
+                | NodeKind::End | NodeKind::Pragma(_) => break,
+                NodeKind::Set(a) | NodeKind::SetGlobal(a) if matches!(a.var.as_str(),
+                    "exitFromEvent" | "prohibitAutoSave" | "prohibitSaveLoad") => break,
+                _ => {}
+            }
+        }
+        if self.prepared.is_none() && !self.checkpoint && (cycle <= 0 || self.commands < cycle as u64) {
+            return false;
+        }
+        self.checkpoint = false;
+        self.commands = 0;
+        if self.autosave_blocked() {
+            self.prepared = None;
+            return false;
+        }
+        true
+    }
+
     pub fn skip_wait(&mut self) {
         if !self.pragma_enabled("disable_control") && matches!(self.state, RunState::WaitFrames(_))
             && matches!(self.ir.nodes.get(self.pc as usize - 1).map(|n| &n.kind), Some(NodeKind::Wait(_))) {
@@ -737,6 +794,23 @@ mod edition_and_filter_tests {
         let j = run('j', src);
         assert_eq!(j.locals().get("a").map(String::as_str), Some("2"));
         assert_eq!(j.locals().get("b"), None);
+    }
+    #[test]
+    fn checkpoints_use_command_count_events_and_flags() {
+        let mut vm = run('e', ".set a = 1\n.message 2 v @ A\n.message 3 v @ B");
+        assert!(!vm.take_autosave(3));
+        vm.advance_input();
+        vm.step();
+        assert!(vm.take_autosave(3));
+        assert_eq!(vm.save_data_limited(1).backlog.len(),1);
+        for event in [".select A:l1 B:l2",".movie 1 synthetic.avi 800 600 t"] {
+            let mut vm = run('e', &format!(".message 1 v @ A\n{event}"));
+            assert!(vm.take_autosave(200),"{event}");
+        }
+        for flag in ["exitFromEvent","prohibitAutoSave","prohibitSaveLoad"] {
+            let mut vm = run('e', &format!(".set {flag} = 1\n.message 1 v @ A\n.select A:l1 B:l2"));
+            assert!(!vm.take_autosave(1));
+        }
     }
     #[test]
     fn backlog_stage_fields_survive_body_roundtrip() {

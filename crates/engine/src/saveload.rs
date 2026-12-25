@@ -329,7 +329,7 @@ pub struct SaveLoadMenu {
     pub family: UiFamily,
     /// 子目录界面族（`saveload/` 下的整屏素材）。
     pub subdir: bool,
-    /// 子目录读档页底部：最近的菜单快存（文件名主干，如 `edenPM0003`）。
+    /// 子目录读档页底部：独立的自动存档。
     pub autos: Vec<(String, SaveSlot)>,
     /// 读档目标是底部快存格时的文件名主干。
     pub pending_file: Option<String>,
@@ -447,15 +447,15 @@ impl SaveLoadMenu {
         self.oldest = -1;
         self.selection = -1;
         if self.mode != 0 {
-            self.autos = self.recent_quick_saves(5);
+            self.autos = self.recent_auto_saves(5);
         }
         self.rebuild();
     }
-    /// 菜单快存 `edenPM####.sav`，按修改时间从新到旧。
-    fn recent_quick_saves(&self, limit: usize) -> Vec<(String, SaveSlot)> {
-        let mut found: Vec<(Option<SystemTime>, String, SaveSlot)> = (1..=100)
+    /// 自动存档，按修改时间从新到旧。
+    fn recent_auto_saves(&self, limit: usize) -> Vec<(String, SaveSlot)> {
+        let mut found: Vec<(Option<SystemTime>, String, SaveSlot)> = (1..=AUTO_SLOTS)
             .filter_map(|n| {
-                let stem = format!("edenPM{n:04}");
+                let stem = auto_stem(n);
                 let path = crate::engine::Engine::save_dir().join(format!("{stem}.sav"));
                 let slot = probe_path(path, self.storage.as_deref(), &stem);
                 slot.exists.then(|| (slot.mtime, stem, slot))
@@ -777,5 +777,146 @@ mod layout_tests {
         assert_eq!(hit_cmd_for(UiFamily::Hd, 450.0, 650.0), 2);
         assert_eq!(hit_cmd_for(UiFamily::Hd, 700.0, 650.0), 4);
         assert_eq!(hit_cmd_for(UiFamily::Hd, 300.0, 650.0), 5);
+    }
+}
+
+pub(crate) const AUTO_SLOTS: usize = subdir::AUTO_X.len();
+pub(crate) fn auto_stem(slot: usize) -> String {
+    format!("edenAuto{slot:04}")
+}
+
+#[derive(Default)]
+pub(crate) struct AutoSlots(usize);
+impl AutoSlots {
+    pub fn next(&mut self, dir: &std::path::Path, storage: Option<&dyn StorageBackend>) -> String {
+        if self.0 == 0 {
+            // 重新启动后先补空位，满时替换最旧的自动档。
+            self.0 = (1..=AUTO_SLOTS)
+                .min_by_key(|&i| {
+                    let name = format!("{}.sav", auto_stem(i));
+                    if let Some(store) = storage {
+                        return store
+                            .read(&format!("saves/{name}"))
+                            .ok()
+                            .flatten()
+                            .map(|_| SystemTime::UNIX_EPOCH);
+                    }
+                    dir.join(name).metadata().and_then(|m| m.modified()).ok()
+                })
+                .unwrap_or(1);
+        }
+        let stem = auto_stem(self.0);
+        self.0 = self.0 % AUTO_SLOTS + 1;
+        stem
+    }
+}
+
+#[test]
+fn automatic_slots_never_alias_menu_or_manual_slots() {
+    let mut slots = AutoSlots::default();
+    let storage = crate::storage::MemoryStorage::default();
+    let names: Vec<_> = (0..6)
+        .map(|_| slots.next(std::path::Path::new(""), Some(&storage)))
+        .collect();
+    assert_eq!(names[0], names[5]);
+    assert_eq!(
+        names.iter().collect::<std::collections::HashSet<_>>().len(),
+        5
+    );
+    assert!(names.iter().all(|n| n.starts_with("edenAuto")));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod auto_writer {
+    use super::*;
+    pub struct Job {
+        pub path: PathBuf,
+        pub file: eden_formats::SaveFile,
+        pub port: bool,
+        pub pixels: Vec<u8>,
+    }
+    pub fn preview(image: Option<&crate::vfs::Image>) -> Vec<u8> {
+        let mut bytes = vec![0; 100 * 57 * 4];
+        for (i, p) in bytes.chunks_exact_mut(4).enumerate() {
+            p[3] = 255;
+            if let Some(img) = image {
+                let x = i % 100 * img.w as usize / 100;
+                let y = i / 100 * img.h as usize / 57;
+                let pos = (y * img.w as usize + x) * 4;
+                if let Some(src) = img.rgba.get(pos..pos + 4) {
+                    p.copy_from_slice(src);
+                }
+            }
+        }
+        bytes
+    }
+    impl Job {
+        pub fn encode(&self) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+            let mut thumb = Vec::new();
+            {
+                let mut enc = png::Encoder::new(&mut thumb, 100, 57);
+                enc.set_color(png::ColorType::Rgba);
+                enc.set_depth(png::BitDepth::Eight);
+                enc.write_header()?.write_image_data(&self.pixels)?;
+            }
+            let data = if self.port {
+                eden_formats::write_port_sav(&self.file)
+            } else {
+                eden_formats::write_sav(&self.file)
+            };
+            Ok((data, thumb))
+        }
+        fn write(self) -> anyhow::Result<()> {
+            let (data, png) = self.encode()?;
+            if let Some(dir) = self.path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            for (ext, bytes) in [("png", png), ("sav", data)] {
+                let tmp = self.path.with_extension(format!("{ext}.tmp"));
+                if let Err(e) = std::fs::write(&tmp, bytes)
+                    .and_then(|_| std::fs::rename(&tmp, self.path.with_extension(ext)))
+                {
+                    let _ = std::fs::remove_file(tmp);
+                    return Err(e.into());
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    pub struct Queue(Option<std::sync::mpsc::SyncSender<Job>>);
+    impl Queue {
+        pub fn submit(&mut self, job: Job) -> anyhow::Result<()> {
+            if self.0.is_none() {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(2);
+                std::thread::Builder::new()
+                    .name("auto-save".into())
+                    .spawn(move || {
+                        for job in rx {
+                            if let Err(e) = job.write() {
+                                log::warn!("自动存档写入失败: {e}");
+                            }
+                        }
+                    })?;
+                self.0 = Some(tx);
+            }
+            self.0
+                .as_ref()
+                .unwrap()
+                .try_send(job)
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        }
+    }
+
+    #[test]
+    fn write_error_returns_without_panicking() {
+        let bad = Job {
+            path: PathBuf::from("\0").join("edenAuto0001.sav"),
+            file: Default::default(),
+            port: false,
+            pixels: preview(None),
+        };
+        assert!(bad.write().is_err());
     }
 }
