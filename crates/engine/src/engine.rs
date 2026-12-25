@@ -5238,7 +5238,7 @@ impl Engine {
                     if menu.slots.get(menu.selection as usize).is_some_and(|s| s.exists) {
                         let dr = crate::saveload::delete_btn_rect(menu.family);
                         let (pad, size) = if menu.family == UiFamily::Classic {
-                            (3.0, 14.0)
+                            (16.0, 15.0)
                         } else {
                             (10.0, 20.0)
                         };
@@ -5248,7 +5248,12 @@ impl Engine {
                             uv: [0.0, 0.0, 1.0, 1.0],
                             color: [0.75 * a, 0.2 * a, 0.2 * a, 0.9 * a],
                         });
-                        let label = if is_chinese { "删除存档" } else { "Delete" };
+                        // 800x600 的按钮只放得下两个汉字。
+                        let label = match (is_chinese, menu.family) {
+                            (false, _) => "Delete",
+                            (true, UiFamily::Classic) => "删除",
+                            (true, _) => "删除存档",
+                        };
                         let quads = layout_ex(
                             &mut self.atlas,
                             vp,
