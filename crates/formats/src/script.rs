@@ -59,6 +59,19 @@ mod translation_tests {
         assert!(ir.serialize().contains("\\v\\a"));
     }
     #[test]
+    fn decodes_gbk_extension_speaker_without_touching_cp932_names() {
+        for (name, gbk) in [("纮", true), ("　纮　", true), ("　景　", true), ("ミズキ", false), ("　亮　", false), ("すみれ", false)] {
+            let mut script = b".message 420  ".to_vec();
+            if gbk { script.extend(encoding_rs::GBK.encode(name).0.iter()); }
+            else { script.extend(crate::encoding::string_to_cp932(name)); }
+            script.push(b' ');
+            script.extend(encoding_rs::GBK.encode("测试文本").0.iter());
+            let ir = ScriptIr::parse_chinese_bytes(&script);
+            let NodeKind::Message(message) = &ir.nodes[0].kind else { panic!("message was not parsed"); };
+            assert_eq!(message.speaker.as_ref().unwrap().text, name);
+        }
+    }
+    #[test]
     fn accepts_utf8_translations_and_tab_commands() {
         let ir = ScriptIr::parse_chinese_bytes(".wait\t10\r\n.message\t1\tvoice\t@姓名\t合成测试文本".as_bytes());
         assert!(matches!(ir.nodes[0].kind, NodeKind::Wait(_)));
@@ -685,7 +698,15 @@ fn decode_localized_speaker(bytes: &[u8]) -> String {
             return gbk.into_owned();
         }
     }
-    crate::encoding::cp932_to_string(bytes)
+    let shift_jis = crate::encoding::cp932_to_string(bytes);
+    // GBK 扩展区汉字（如「纮」C0 80）的尾字节不在 GB2312 范围，按 CP932 会成为半角片假名或控制符。
+    if shift_jis.chars().any(|c| matches!(c, '\u{80}'..='\u{9f}' | '\u{ff61}'..='\u{ff9f}' | '\u{fffd}')) {
+        let (gbk, errors) = encoding_rs::GBK.decode_without_bom_handling(bytes);
+        if !errors {
+            return gbk.into_owned();
+        }
+    }
+    shift_jis
 }
 impl ScriptIr {
     /// Translation archives can retain CP932 command metadata/speakers while

@@ -105,6 +105,45 @@ const TITLE_HIT_HD: [[f32; 4]; 6] = [
     [0.0, 0.0, 0.0, 0.0],
     [1040.0, 218.0, 1268.0, 270.0],
 ];
+/// 1280x720 平铺 `topMenu.png`（先行篇）：NewGame、LoadGame、System、Exit 四行，没有 Memories。
+const TITLE_HIT_HD_FLAT: [[f32; 4]; 6] = [
+    TITLE_HIT_HD[0],
+    TITLE_HIT_HD[1],
+    TITLE_HIT_HD[2],
+    [0.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 0.0],
+    TITLE_HIT_HD[3],
+];
+/// 平铺高清标题的底图、高亮图与点击区；没有存档时用不含 LoadGame 的 Noload 图。
+fn hd_flat_title(exists: impl Fn(&str) -> bool, has_saves: impl FnOnce() -> bool) -> Option<TitleAssets> {
+    if !exists("topmenu.png") {
+        return None;
+    }
+    let mut hits = TITLE_HIT_HD_FLAT;
+    let (base, over) = if exists("topmenunoload.png") && !has_saves() {
+        hits[1] = [0.0; 4];
+        ("topmenunoload.png", "topmenunoloadover.png")
+    } else {
+        ("topmenu.png", "topmenuover.png")
+    };
+    Some(TitleAssets { base: Some(base.into()), over: exists(over).then(|| over.into()), hits })
+}
+#[cfg(test)]
+#[test]
+fn hd_flat_title_uses_noload_art_only_without_saves() {
+    let all = |_: &str| true;
+    let title = hd_flat_title(all, || true).unwrap();
+    assert_eq!((title.base.as_deref(), title.over.as_deref()), (Some("topmenu.png"), Some("topmenuover.png")));
+    assert_eq!(title_hit_test(&title.hits, 1200.0, 95.0), Some(1));
+    assert_eq!(title_hit_test(&title.hits, 1200.0, 190.0), Some(5), "第四行是 Exit");
+    let empty = hd_flat_title(all, || false).unwrap();
+    assert_eq!(empty.base.as_deref(), Some("topmenunoload.png"));
+    assert_eq!(title_hit_test(&empty.hits, 1200.0, 95.0), None);
+    // 缺 Noload 图时仍用普通图，缺底图时交回宿主回退。
+    let plain = hd_flat_title(|n| n == "topmenu.png", || false).unwrap();
+    assert_eq!((plain.base.as_deref(), plain.over), (Some("topmenu.png"), None));
+    assert!(hd_flat_title(|_| false, || true).is_none());
+}
 /// Vertical strip menu regions for subdirectory `topmenu/` titles (1280x720).
 const TITLE_HIT_SUBDIR: [[f32; 4]; 6] = [
     [300.0, 238.0, 354.0, 720.0], // NewGame
@@ -279,6 +318,8 @@ pub struct Engine {
     ask: Option<crate::subdir_ui::Ask>,
     executables: std::cell::OnceCell<Vec<Vec<u8>>>,
     voice_keys: Rc<Vec<String>>,
+    /// 标题用：是否已有存档；None 表示要重新查。
+    saves_exist: std::cell::Cell<Option<bool>>,
     derived_routes: RefCell<Option<Option<Rc<Vec<crate::ui_derive::Route>>>>>,
     derived_recall: RefCell<Option<Option<Rc<crate::ui_derive::RecallBoard>>>>,
     derived_backlog: RefCell<Option<Option<Rc<crate::subdir_ui::BacklogLayout>>>>,
@@ -530,6 +571,7 @@ impl Engine {
             ask: None,
             executables,
             voice_keys,
+            saves_exist: Default::default(),
             derived_routes: Default::default(),
             derived_recall: Default::default(),
             derived_backlog: Default::default(),
@@ -691,6 +733,7 @@ impl Engine {
         let thumb = crate::saveload::slot_file(abs, "png");
         let _ = std::fs::remove_file(&sav);
         let _ = std::fs::remove_file(&thumb);
+        self.saves_exist.set(None);
         self.resources.invalidate_image(&thumb.to_string_lossy());
         if let Some(name) = thumb.file_name().and_then(|n| n.to_str()) {
             self.resources.invalidate_image(&format!("~save/{name}"));
@@ -1983,10 +2026,35 @@ impl Engine {
                 hits: TITLE_HIT_SUBDIR,
             };
         }
+        if self.ui_family() == UiFamily::Hd {
+            let exists = |name: &str| !menu_asset_missing(&*self.resources, name);
+            if let Some(assets) = hd_flat_title(exists, || self.title_has_saves()) {
+                return assets;
+            }
+        }
         TitleAssets {
             base: None,
             over: None,
             hits: self.default_title_hits(),
+        }
+    }
+    /// 有没有任何可读的存档；标题每帧都会问，结果缓存到下次写档或删档。
+    fn title_has_saves(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        return true;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(known) = self.saves_exist.get() {
+                return known;
+            }
+            let found = std::fs::read_dir(Self::save_dir()).is_ok_and(|entries| {
+                entries.flatten().any(|entry| {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    name.starts_with("eden") && name.ends_with(".sav")
+                })
+            });
+            self.saves_exist.set(Some(found));
+            found
         }
     }
     fn default_title_hits(&self) -> [[f32; 4]; 6] {
@@ -4050,6 +4118,7 @@ impl Engine {
             ));
         }
         drop(live);
+        self.saves_exist.set(Some(true));
         let file = eden_formats::SaveFile {
             header: eden_formats::SaveHeader {
                 comment: comment.into(),
