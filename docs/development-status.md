@@ -1,6 +1,6 @@
 # 开发状态
 
-以下说明 0.4.3（versionCode 7）的实现范围。设备和语言证据见[验收记录](validation.md)，逐项检查方法见[适配指南](porting-guide.md)。
+以下说明 0.4.4（versionCode 8）的实现范围。设备和语言证据见[验收记录](validation.md)，逐项检查方法见[适配指南](porting-guide.md)。
 
 ## 源码入口
 
