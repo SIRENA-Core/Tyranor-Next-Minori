@@ -805,9 +805,10 @@ impl AutoSlots {
                 })
                 .unwrap_or(1);
         }
-        let stem = auto_stem(self.0);
+        auto_stem(self.0)
+    }
+    pub fn accepted(&mut self) {
         self.0 = self.0 % AUTO_SLOTS + 1;
-        stem
     }
 }
 
@@ -816,7 +817,13 @@ fn automatic_slots_never_alias_menu_or_manual_slots() {
     let mut slots = AutoSlots::default();
     let storage = crate::storage::MemoryStorage::default();
     let names: Vec<_> = (0..6)
-        .map(|_| slots.next(std::path::Path::new(""), Some(&storage)))
+        .map(|_| {
+            let stem = slots.next(std::path::Path::new(""), Some(&storage));
+            // 拒绝提交（例如队列已满）后重试仍是同一格。
+            assert_eq!(stem,slots.next(std::path::Path::new(""), Some(&storage)));
+            slots.accepted();
+            stem
+        })
         .collect();
     assert_eq!(names[0], names[5]);
     assert_eq!(
@@ -878,29 +885,79 @@ pub(crate) mod auto_writer {
         }
     }
 
+    use std::sync::mpsc::{self, Receiver, SyncSender};
+    use std::time::{Duration, Instant};
+
+    struct Worker {
+        send: SyncSender<Job>,
+        done: Receiver<()>,
+        join: std::thread::JoinHandle<()>,
+        pending: usize,
+    }
     #[derive(Default)]
-    pub struct Queue(Option<std::sync::mpsc::SyncSender<Job>>);
+    pub struct Queue(Option<Worker>);
     impl Queue {
         pub fn submit(&mut self, job: Job) -> anyhow::Result<()> {
             if self.0.is_none() {
-                let (tx, rx) = std::sync::mpsc::sync_channel::<Job>(2);
-                std::thread::Builder::new()
-                    .name("auto-save".into())
-                    .spawn(move || {
-                        for job in rx {
-                            if let Err(e) = job.write() {
-                                log::warn!("自动存档写入失败: {e}");
-                            }
-                        }
-                    })?;
-                self.0 = Some(tx);
+                let (send, rx) = mpsc::sync_channel::<Job>(2);
+                let (ack, done) = mpsc::channel();
+                let join = std::thread::Builder::new().name("auto-save".into()).spawn(move || {
+                    for job in rx {
+                        if let Err(e) = job.write() { log::warn!("自动存档写入失败: {e}"); }
+                        let _ = ack.send(());
+                    }
+                })?;
+                self.0 = Some(Worker { send, done, join, pending: 0 });
             }
-            self.0
-                .as_ref()
-                .unwrap()
-                .try_send(job)
-                .map_err(|e| anyhow::anyhow!("{e}"))
+            let w = self.0.as_mut().unwrap();
+            while w.done.try_recv().is_ok() { w.pending -= 1; }
+            w.send.try_send(job).map_err(|e| anyhow::anyhow!("{e}"))?;
+            w.pending += 1;
+            Ok(())
         }
+
+        pub fn flush(&mut self, budget: Duration) -> bool {
+            let Some(w) = self.0.as_mut() else { return true };
+            let start = Instant::now();
+            while w.pending > 0 {
+                if w.done.recv_timeout(budget.saturating_sub(start.elapsed())).is_err() {
+                    return false;
+                }
+                w.pending -= 1;
+            }
+            true
+        }
+
+        pub fn finish(&mut self) {
+            if let Some(w) = self.0.take() {
+                drop(w.send);
+                if w.join.join().is_err() { log::warn!("自动存档线程异常终止"); }
+            }
+        }
+    }
+    impl Drop for Queue {
+        fn drop(&mut self) { self.finish(); }
+    }
+
+    #[test]
+    fn stalled_worker_times_out_and_exit_drains_accepted_work() {
+        let (send, rx) = mpsc::sync_channel(1);
+        let (ack, done) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let join = std::thread::spawn(move || {
+            wait.recv().unwrap();
+            for _ in rx { ack.send(()).unwrap(); }
+        });
+        let mut queue = Queue(Some(Worker { send, done, join, pending: 0 }));
+        let job = || Job { path: PathBuf::new(),file: Default::default(),port:false,pixels:vec![] };
+        queue.submit(job()).unwrap();
+        assert!(queue.submit(job()).is_err());
+        assert!(!queue.flush(Duration::from_millis(2)));
+        release.send(()).unwrap();
+        assert!(queue.flush(Duration::from_secs(2)));
+        queue.submit(job()).unwrap();
+        queue.finish();
+        assert!(queue.0.is_none());
     }
 
     #[test]

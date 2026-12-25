@@ -916,6 +916,8 @@ impl Engine {
                 let path = dir.join(format!("{stem}.sav"));
                 if let Err(e) = self.save_impl(&path, "オートセーブ", true) {
                     log::warn!("自动存档失败: {e}");
+                } else {
+                    self.auto_slots.accepted();
                 }
             }
             if chained || ended {
@@ -2088,6 +2090,15 @@ impl Engine {
     pub fn flush_progress(&mut self) {
         self.read_history.borrow_mut().flush(&*self.storage);
         self.snapshot_progress();
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.auto_writer.flush(Duration::from_millis(250)) {
+            log::warn!("自动存档仍在写入，后台回调不再等待");
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn finish_saves(&mut self) {
+        self.auto_writer.finish();
+        self.read_history.borrow_mut().flush(&*self.storage);
     }
     fn title_activate(&mut self, item: usize) {
         self.menu_press = None;

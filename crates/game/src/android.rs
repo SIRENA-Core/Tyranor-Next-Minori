@@ -551,6 +551,7 @@ impl ApplicationHandler for App {
                     }
                 }
                 if e.quit {
+                    e.finish_saves();
                     self.java.call("finish");
                     el.exit();
                 }
