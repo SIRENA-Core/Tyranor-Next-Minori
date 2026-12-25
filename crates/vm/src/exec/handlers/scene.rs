@@ -115,6 +115,7 @@ fn record_effect(fields: &mut Fields, channel: &str, e: &eden_formats::script::E
     match name.as_str() {
         "fadeout" | "end" | "*" => return clear_effect(fields, channel),
         "Snow" | "SnowH" => {}
+        "Rain" if channel == "eff" => {}
         _ if channel == "eff2" => return,
         // 卷轴已有独立状态，不能同时复活它替换的特效。
         "WScroll2" | "WScrollST" => return clear_effect(fields, channel),

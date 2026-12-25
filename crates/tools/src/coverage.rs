@@ -301,6 +301,12 @@ fn classify_node(kind: &NodeKind) -> Option<(String, SupportStatus, String, Opti
             CharCmd::Keep { .. } => {
                 Some(("char".into(), SupportStatus::Implemented, "keep(1)".into(), None))
             }
+            CharCmd::Order { .. } => {
+                Some(("char".into(), SupportStatus::Implemented, "order(2)".into(), None))
+            }
+            CharCmd::Clear { .. } => {
+                Some(("char".into(), SupportStatus::Implemented, "clear".into(), None))
+            }
             CharCmd::Order2 { .. } => {
                 Some(("char".into(), SupportStatus::Implemented, "order2(2)".into(), None))
             }
@@ -473,7 +479,7 @@ fn classify_node(kind: &NodeKind) -> Option<(String, SupportStatus, String, Opti
             let known = matches!(
                 name.as_str(),
                 "CrossFade" | "CrossFade2" | "Firefly" | "WScroll2" | "WScrollST" | "Snow" | "SnowH" | "Snow2"
-                    | "Snow2H" | "Snow2HR" | "Cutin" | "fadeout" | "end" | "*"
+                    | "Snow2H" | "Snow2HR" | "Rain" | "Cutin" | "fadeout" | "end" | "*"
             );
             let status = if known {
                 SupportStatus::Implemented
@@ -602,7 +608,7 @@ mod tests {
             "\
 .stage * bg.png 0 0\n\
 .char custom 1 2\n\
-.effect Rain 30\n\
+.effect Unknown 30\n\
 .pragma custom_flag\n\
 @unknown_cmd foo 10 20\n\
 .end\n",

@@ -976,6 +976,7 @@ pub struct Scene {
     /// `.effect Snow` / `.effect SnowH`（与 `.effect2` 的雪分开，占 `.effect` 槽位）。
     pub effect_snow: Option<SnowEffect>,
     pub snow2: Option<crate::stage_fx::Snow2Effect>,
+    pub rain: Option<crate::stage_fx::RainEffect>,
     /// 特效触发、待宿主播放的音效。
     pub pending_sounds: Vec<String>,
     /// 最近一次写回局部变量 `finderCounter` 的秒数。
@@ -1031,6 +1032,7 @@ impl Default for Scene {
             effect_cutin: None,
             effect_snow: None,
             snow2: None,
+            rain: None,
             pending_sounds: Vec::new(),
             finder_written: 0,
             wscroll2_ratio: 5,
@@ -1519,6 +1521,24 @@ impl Scene {
             );
         }
     }
+    /// 先行篇 0x437a60：只改待上屏那份的层级，与 `pos` 走同一份数据，下次 `.stage` 才生效。
+    pub fn char_order(&mut self, id: i64, z: i64) {
+        self.pending_chars.entry(id.abs()).or_default().z_override = Some(z);
+    }
+    /// 先行篇 0x436b30：立即删掉一段槽位（连同待上屏的内容），首参为 0 时全清（0x436e40）。
+    pub fn char_clear(&mut self, from: i64, to: i64) {
+        let (a, mut b) = (from.saturating_abs(), to.saturating_abs());
+        if b == 0 { b = a; }
+        let range = if from == 0 { 0..=i64::MAX } else { a.min(b)..=a.max(b) };
+        self.finish_inline_char_ops();
+        self.pending_chars.retain(|id, _| !range.contains(id));
+        let stands = &mut self.stands;
+        self.active_chars.retain(|id, gone| {
+            if !range.contains(id) { return true; }
+            stands.retain(|s| s.z != gone.z || s.resource != gone.resource);
+            false
+        });
+    }
     pub fn char_order2(&mut self, id: i64, z: i64) {
         let key = id.abs();
         let entry = self.pending_chars.entry(key).or_default();
@@ -1813,6 +1833,9 @@ impl Scene {
         if let Some(snow2) = &mut self.snow2 {
             snow2.fadeout();
         }
+        if let Some(rain) = &mut self.rain {
+            rain.fading = true;
+        }
         if let Some(cutin) = &mut self.effect_cutin {
             cutin.fadeout();
         }
@@ -1830,6 +1853,11 @@ impl Scene {
         self.effect_cutin = None;
         self.effect_snow = None;
         self.snow2 = None;
+        self.rain = None;
+    }
+    pub fn start_rain(&mut self) {
+        self.end_effect();
+        self.rain = Some(crate::stage_fx::RainEffect::new());
     }
     /// `.effect Snow` / `.effect SnowH`：50 个 snowS/M/L 粒子（ef first 0x50be70，SnowH 0x542320
     /// 只是换了贴图载入方式，运动相同）；参数一律不用（latter 0x46002d 同样无参）。
@@ -2106,6 +2134,9 @@ impl Scene {
                     self.snow2 = None;
                 }
             }
+            if self.rain.as_mut().is_some_and(|rain| !rain.tick()) {
+                self.rain = None;
+            }
         }
         if let Some(cutin) = &mut self.effect_cutin {
             if let Some(sound) = cutin.tick() {
@@ -2253,6 +2284,7 @@ impl Scene {
                 if valid { file } else { "Firefly" }, num("eff_Count",45), num("eff_Speed",6000),
             ),
             "Snow" | "SnowH" => self.start_effect_snow(),
+            "Rain" => self.start_rain(),
             kind @ ("Snow2" | "Snow2H" | "Snow2HR") => {
                 if let Some(fx) = crate::stage_fx::Snow2Effect::new(kind,file,count,speed) {
                     self.start_snow2(fx);
@@ -2754,6 +2786,24 @@ mod compat_scene_tests {
         assert!(scene.visible_stands().is_empty());
     }
 
+    #[test]
+    fn char_order_waits_for_stage_and_clear_removes_only_its_slot() {
+        let mut scene = Scene::default();
+        scene.char_load_ex(-1, "a.png", None);
+        scene.char_load_ex(-2, "b.png", None);
+        scene.char_order(-1, 940000);
+        scene.stage("bg.png", 0, 0);
+        assert_eq!(scene.active_chars[&1].z, 940000);
+        assert_eq!(scene.visible_stands().last().unwrap().resource, "a.png");
+        scene.char_order(-1, 5);
+        assert_eq!(scene.active_chars[&1].z, 940000);
+        scene.char_clear(-1, -1);
+        let left: Vec<_> = scene.visible_stands().into_iter().map(|s| s.resource).collect();
+        assert_eq!(left, ["b.png"]);
+        assert!(!scene.pending_chars.contains_key(&1));
+        scene.char_clear(0, 0);
+        assert!(scene.visible_stands().is_empty());
+    }
     #[test]
     fn named_layer_and_char_extensions_animate_offset_alpha_and_visibility() {
         let mut scene = Scene::default();

@@ -273,6 +273,73 @@ impl EffectCutin {
     }
 }
 
+// ---------------------------------------------------------------- .effect Rain
+
+/// `.effect Rain`（先行篇 0x421c50 / 0x421da0 / 0x421e80）：200 条 1 像素斜线，无参数。
+/// 线段从 (x, y) 到 (x+dx, y+dy)，每个 tick 移动两倍 (dx, dy)，出右边或底边后从顶端重生。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RainEffect {
+    pub drops: Vec<RainDrop>,
+    /// 淡入淡出 0..=256；每个 tick 加减「累计 tick / 4」，雨滴重生时才取用。
+    level: i32,
+    acc: i32,
+    pub fading: bool,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct RainDrop {
+    pub x: i32,
+    pub y: i32,
+    pub dx: i32,
+    pub dy: i32,
+    pub alpha: i32,
+}
+/// 线条颜色（0x4221b7 的 0xffebeb 交换红蓝后写入）。
+pub const RAIN_COLOR: [f32; 3] = [235.0 / 255.0, 235.0 / 255.0, 1.0];
+
+impl RainEffect {
+    pub fn new() -> Self {
+        let drops = (0..200).map(|_| RainDrop::spawn(false, 0)).collect();
+        RainEffect { drops, level: 0, acc: 0, fading: false }
+    }
+    /// 前进一个 tick；返回 false 表示淡出结束、可以移除。
+    pub fn tick(&mut self) -> bool {
+        self.acc += 1;
+        let step = self.acc >> 2;
+        self.level = if self.fading { self.level - step } else { (self.level + step).min(256) };
+        let (w, h) = canvas();
+        for d in &mut self.drops {
+            let (x, y) = (d.x + d.dx * 2, d.y + d.dy * 2);
+            if x < w && y < h {
+                (d.x, d.y) = (x, y);
+            } else {
+                *d = RainDrop::spawn(true, self.level.max(0));
+            }
+        }
+        !(self.fading && self.level < 1)
+    }
+}
+impl Default for RainEffect {
+    fn default() -> Self { Self::new() }
+}
+impl RainDrop {
+    fn spawn(top: bool, level: i32) -> Self {
+        let (w, h) = canvas();
+        let x = rand() % (w + 100) - 100;
+        let y = if top { 0 } else { rand() % h };
+        let dy = rand() % 200 + 30;
+        let dx = rand() % (dy / 10);
+        RainDrop { x, y, dx, dy, alpha: ((rand() & 0x7f) + 0x20) * level / 256 }
+    }
+    /// 近乎竖直的斜线拆成逐列的 1 像素宽竖条：[x, y, 高]。
+    pub fn runs(&self) -> impl Iterator<Item = [i32; 3]> + '_ {
+        let n = self.dx + 1;
+        (0..n).map(move |i| {
+            let (top, bottom) = ((self.dy + 1) * i / n, (self.dy + 1) * (i + 1) / n);
+            [self.x + i, self.y + top, bottom - top]
+        })
+    }
+}
+
 // ---------------------------------------------------------------- .effect Snow2*
 
 /// `.effect Snow2|Snow2H|Snow2HR <前缀> <数量> <速度>`（ef first 0x50b540 / 0x5428e0 / 0x5424f0，
@@ -736,6 +803,21 @@ impl FgRotation {
 mod tests {
     use super::*;
 
+    #[test]
+    fn rain_fades_in_through_respawns_and_covers_each_line_once() {
+        let mut rain = RainEffect::new();
+        assert_eq!(rain.drops.len(), 200);
+        assert!(rain.drops.iter().all(|d| d.alpha == 0));
+        for d in &rain.drops {
+            let runs: Vec<_> = d.runs().collect();
+            assert_eq!(runs.iter().map(|r| r[2]).sum::<i32>(), d.dy + 1);
+            assert_eq!(runs.last().unwrap()[0], d.x + d.dx);
+        }
+        for _ in 0..200 { assert!(rain.tick()); }
+        assert!(rain.drops.iter().all(|d| (32..160).contains(&d.alpha)));
+        rain.fading = true;
+        assert!((0..200).any(|_| !rain.tick()));
+    }
     #[test]
     fn walking_layers_have_independent_speeds() {
         let mut w = WalkScroll::new(60, -2);

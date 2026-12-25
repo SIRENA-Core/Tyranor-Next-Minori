@@ -286,6 +286,8 @@ impl Host for EngineHost {
             CharCmd::Load { id, file, position } => scene.char_load_ex(*id, file, *position),
             CharCmd::Pos { id, x, y } => scene.char_pos(*id, *x, *y),
             CharCmd::Keep { id } => scene.char_keep(*id),
+            CharCmd::Order { id, z } => scene.char_order(*id, *z),
+            CharCmd::Clear { from, to } => scene.char_clear(*from, *to),
             CharCmd::Order2 { id, z } => scene.char_order2(*id, *z),
             CharCmd::Available { id } => scene.char_available(*id),
             CharCmd::BlendRate { target, rate } => scene.char_blendrate(target, *rate),
@@ -351,6 +353,7 @@ impl Host for EngineHost {
             }
             // ef first 0x50be70 / latter 0x46002d：固定 50 个粒子，参数不读。
             "Snow" | "SnowH" => self.scene.borrow_mut().start_effect_snow(),
+            "Rain" => self.scene.borrow_mut().start_rain(),
             name @ ("Snow2" | "Snow2H" | "Snow2HR") => {
                 let prefix = e.name2.as_ref().map(|n| n.to_string()).unwrap_or_default();
                 let count = e.ints.first().map(arg_i).unwrap_or(0);
@@ -732,7 +735,7 @@ mod unsupported_script_tests {
             Scene::rebuild_from_system(&save.body.variables.into_iter().collect())
         };
         for command in ["CrossFade a:b 5 20", "CrossFade2 a:b 5 20", "Firefly glow 30 6000",
-                        "Snow", "SnowH", "Snow2 leaf 12 500", "Snow2H leaf 12 500",
+                        "Snow", "SnowH", "Rain", "Snow2 leaf 12 500", "Snow2H leaf 12 500",
                         "Snow2HR leaf 12 -300", "Cutin test.png 20 200"] {
             let scene = Rc::new(RefCell::new(Scene::default()));
             let script = format!(".effect {command}\n.effect2 SnowH\n.effect fadeout\n.effect2 end");
@@ -745,6 +748,7 @@ mod unsupported_script_tests {
                 "CrossFade" | "CrossFade2" => assert_eq!(restored.cross_fade, scene.borrow().cross_fade),
                 "Firefly" => assert_eq!(restored.firefly.unwrap().particles.len(),30),
                 "Snow" | "SnowH" => assert_eq!(restored.effect_snow.unwrap().particles.len(),50),
+                "Rain" => assert_eq!(restored.rain.unwrap().drops.len(),200),
                 "Cutin" => {
                     assert_eq!(restored.effect_cutin, scene.borrow().effect_cutin);
                     for _ in 0..200 { scene.borrow_mut().tick(); }
@@ -757,6 +761,7 @@ mod unsupported_script_tests {
             let stopped = load(&vm);
             assert!(stopped.firefly.is_none() && stopped.cross_fade.is_none()
                 && stopped.snow2.is_none() && stopped.effect_snow.is_none()
+                && stopped.rain.is_none()
                 && stopped.effect_cutin.is_none() && stopped.snow.is_some());
             vm.step();
             assert!(load(&vm).snow.is_none());

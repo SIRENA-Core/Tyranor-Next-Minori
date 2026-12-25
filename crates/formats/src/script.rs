@@ -416,7 +416,10 @@ pub enum CharCmd {
     Load { id: i64, file: String, position: Option<[i32; 2]> },
     Pos { id: i64, x: i64, y: i64 },
     Keep { id: i64 },
+    Order { id: i64, z: i64 },
     Order2 { id: i64, z: i64 },
+    /// 清掉 `from..=to` 槽；省略参数时原程序取 -1，即 1 号槽；首参为 0 清全部。
+    Clear { from: i64, to: i64 },
     Available { id: i64 },
     BlendRate { target: String, rate: u8 },
     Visible { target: String, visible: bool },
@@ -965,6 +968,10 @@ impl NodeKind {
                 }
                 CharCmd::Pos { id, x, y } => join(".char", &["pos".into(), id.to_string(), x.to_string(), y.to_string()]),
                 CharCmd::Keep { id } => join(".char", &["keep".into(), id.to_string()]),
+                CharCmd::Order { id, z } => join(".char", &["order".into(), id.to_string(), z.to_string()]),
+                CharCmd::Clear { from: -1, to: -1 } => join(".char", &["clear".into()]),
+                CharCmd::Clear { from, to } if from == to => join(".char", &["clear".into(), from.to_string()]),
+                CharCmd::Clear { from, to } => join(".char", &["clear".into(), from.to_string(), to.to_string()]),
                 CharCmd::Order2 { id, z } => join(".char", &["order2".into(), id.to_string(), z.to_string()]),
                 CharCmd::Available { id } => join(".char", &["available".into(), id.to_string()]),
                 CharCmd::BlendRate { target, rate } => join(".char", &["blendrate".into(), target.clone(), rate.to_string()]),
@@ -1372,6 +1379,18 @@ fn parse_command(tag: &str, args_str: &str) -> Option<NodeKind> {
                 "keep" if args.len() == 2 => Some(NodeKind::Char(CharCmd::Keep {
                     id: args[1].script_int(0),
                 })),
+                "order" if args.len() == 3 => Some(NodeKind::Char(CharCmd::Order {
+                    id: args[1].script_int(0),
+                    z: args[2].script_int(0),
+                })),
+                // 先行篇 0x440fcc：缺省两端都是 -1，只写一个时两端相同。
+                "clear" if args.len() <= 3 => {
+                    let from = args.get(1).map_or(-1, |a| a.script_int(0));
+                    Some(NodeKind::Char(CharCmd::Clear {
+                        from,
+                        to: args.get(2).map_or(from, |a| a.script_int(0)),
+                    }))
+                }
                 "order2" if args.len() == 3 => Some(NodeKind::Char(CharCmd::Order2 {
                     id: args[1].script_int(0),
                     z: args[2].script_int(0),
@@ -1918,6 +1937,16 @@ mod generic_command_tests {
         assert_eq!(line.no, 570);
         assert_eq!(line.voice.as_ref().map(|v| v.name.as_str()), Some("synthetic-0001"));
         assert_eq!(line.speaker.as_ref().map(|s| s.text.as_str()), Some("合成角色"));
+    }
+    #[test]
+    fn char_order_and_clear_roundtrip() {
+        let text = ".char order -1 940000\n.char clear\n.char clear 3\n.char clear 2 5\n";
+        let ir = ScriptIr::parse(text);
+        assert_eq!(ir.nodes[0].kind, NodeKind::Char(CharCmd::Order { id: -1, z: 940000 }));
+        assert_eq!(ir.nodes[1].kind, NodeKind::Char(CharCmd::Clear { from: -1, to: -1 }));
+        assert_eq!(ir.nodes[2].kind, NodeKind::Char(CharCmd::Clear { from: 3, to: 3 }));
+        assert_eq!(ir.nodes[3].kind, NodeKind::Char(CharCmd::Clear { from: 2, to: 5 }));
+        assert_eq!(ir.serialize().replace("\r\n", "\n").trim_end(), text.trim_end());
     }
     #[test]
     fn parses_extended_named_layers_char_subcommands_and_bare_panel() {

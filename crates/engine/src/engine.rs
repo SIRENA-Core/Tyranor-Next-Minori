@@ -4711,6 +4711,18 @@ impl Engine {
                 color: [1.0; 4],
             });
         }
+        if let Some(rain) = &scene.rain {
+            let [r, g, b] = RAIN_COLOR;
+            for drop in rain.drops.iter().filter(|d| d.alpha > 0) {
+                let color = [r, g, b, drop.alpha as f32 / 255.0];
+                sprites.extend(drop.runs().map(|[x, y, len]| SpriteDraw {
+                    image: "~white".into(),
+                    rect: [x as f32, y as f32, 1.0, len as f32],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color,
+                }));
+            }
+        }
         let Some(frame) = &scene.frame else { return };
         sprites.extend(self.natural_sprite(frame, 0.0, 0.0));
         if frame != FINDER_FRAME {
@@ -5090,7 +5102,8 @@ impl Engine {
                     };
                     let mut text = s.timestamp.clone();
                     if !s.comment.is_empty() {
-                        text.push('\n');
+                        // 排版只认转义写法，真换行符会画成缺字框。
+                        text.push_str("\\n");
                         text.push_str(&s.comment);
                     }
                     let quads = layout_ex(

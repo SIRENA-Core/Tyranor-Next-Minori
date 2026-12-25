@@ -868,6 +868,9 @@ impl Vfs {
         if name.eq_ignore_ascii_case("~host-panel") {
             return Some(Rc::new(Image { w: 1, h: 1, logical_w: 1.0, logical_h: 1.0, offsets: [0; 4], rgba: vec![16, 20, 30, 220] }));
         }
+        if name == "~white" {
+            return Some(Rc::new(Image { w: 1, h: 1, logical_w: 1.0, logical_h: 1.0, offsets: [0; 4], rgba: vec![255; 4] }));
+        }
         if name.eq_ignore_ascii_case("~select-bg") {
             return Some(Rc::new(Image { w: 1, h: 1, logical_w: 1.0, logical_h: 1.0, offsets: [0; 4], rgba: vec![20, 32, 56, 210] }));
         }
