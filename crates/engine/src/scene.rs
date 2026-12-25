@@ -1289,6 +1289,28 @@ impl Scene {
                 combined.push(active.clone());
             }
         }
+        // 源上混合时两个互补的半透明层只覆盖 75%。同位、同一时刻
+        // 收尾的全不透明换图只淡上层；不改变槽位进度、存档或独立淡出。
+        for fade in &self.inline_fades {
+            let Some(base) = self.active_chars.get(&fade.id).filter(|s| s.visible) else { continue };
+            let covered = if fade.replacement.is_some() {
+                (fade.start, fade.target) == (255, 255)
+            } else {
+                matches!((fade.start, fade.target), (0, 255) | (255, 0))
+                    && self.inline_fades.iter().any(|other| {
+                        other.replacement.is_none()
+                            && (other.start, other.target) == (fade.target, fade.start)
+                            && other.duration - other.elapsed == fade.duration - fade.elapsed
+                            && self.active_chars.get(&other.id).is_some_and(|top|
+                                top.visible && top.z > base.z && (top.x, top.y_off) == (base.x, base.y_off))
+                    })
+            };
+            if covered {
+                if let Some(layer) = combined.iter_mut().find(|s| **s == *base) {
+                    layer.alpha = 255;
+                }
+            }
+        }
         for fade in &self.inline_fades {
             if let (Some(file), Some(stand)) = (&fade.replacement, self.active_chars.get(&fade.id)) {
                 let alpha = (u64::from(fade.target) * u64::from(fade.elapsed) / u64::from(fade.duration)) as u8;
@@ -2488,6 +2510,29 @@ mod compat_scene_tests {
         assert_eq!(s.active_chars[&5].alpha, 0);
         s.stage("next", 0, 0);
         assert!(s.visible_stands().is_empty());
+    }
+
+    #[test]
+    fn opaque_inline_expression_keeps_a_backing_layer() {
+        let mut s = Scene::default();
+        s.char_load(105, "old");
+        s.stage_layers(None, vec![], vec![], None);
+        s.char_replace(105, "next", 2, 255);
+        s.tick();
+        let pair = s.visible_stands();
+        assert_eq!((pair[0].alpha, pair[1].alpha), (255, 127));
+        s.tick();
+        s.char_load(106, "new");
+        s.char_fade_to(106, 0, 0);
+        s.char_fade_to(106, 50, 255);
+        for _ in 0..20 { s.tick(); }
+        s.char_fade_to(105, 30, 0);
+        for _ in 0..29 {
+            s.tick();
+            assert_eq!(s.visible_stands()[0].alpha, 255);
+        }
+        s.tick();
+        assert_eq!((s.active_chars[&105].alpha, s.active_chars[&106].alpha), (0, 255));
     }
 
     #[test]

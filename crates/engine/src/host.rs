@@ -624,10 +624,12 @@ mod unsupported_script_tests {
         body.variables.push((Scene::ACTIVE_CHARS_SAVE_KEY.into(),ron::to_string(&copy.active_chars).unwrap()));
         let raw = write_port_sav(&SaveFile {header: Default::default(),body});
         let saved = read_save_file(&raw).unwrap();
-        vm.restore_save(&saved.body);
-        let restored = Scene::rebuild_from_system(&vm.system_snapshot());
+        let mut loaded = eden_vm::Vm::new(host(Rc::new(RefCell::new(Scene::default()))),
+            "a.sc", eden_formats::ScriptIr::parse(""));
+        loaded.restore_save(&saved.body);
+        let restored = Scene::rebuild_from_system(&loaded.system_snapshot());
         assert_eq!(restored.active_chars, copy.active_chars);
-        let pages = crate::backlog::BacklogView::new(vm.backlog().to_vec()).unwrap();
+        let pages = crate::backlog::BacklogView::new(loaded.backlog().to_vec()).unwrap();
         assert_eq!(pages.scene().fg_layers, ["front.png"]);
         assert!(pages.scene().stands.iter().any(|s| s.resource == "new.png" && s.alpha == 255));
         assert_eq!(pages.current().body, "OK");
