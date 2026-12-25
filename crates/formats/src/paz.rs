@@ -1132,6 +1132,12 @@ mod scheme_tests {
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
+    /// 口令顺序为脚本、图片、音频、影片；图片与音频写反时脚本照常能读，标题却会变黑。
+    #[test]
+    fn supipara_prologue_image_and_audio_passwords_are_not_swapped() {
+        let scheme = &crate::paz_schemes::SCHEMES[scheme_index("Supipara - NICE TO MEET YOU! (sppl_nice)")];
+        assert_eq!(&scheme.passwords[1..3], &["UVNg0wWr", "Xie30Nfd"]);
+    }
     #[test]
     fn archive_no_recorded_key_decrypts_is_rejected_without_panicking() {
         let foreign = [0x5a; 32];

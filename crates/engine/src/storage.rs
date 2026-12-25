@@ -50,6 +50,36 @@ fn replace_file(path: &std::path::Path, write: impl FnOnce(&mut std::fs::File) -
     result
 }
 
+/// 写档途中被强制结束会留下 `.minori-*.tmp`；启动时清掉，正式存档不受影响。
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn remove_stale_temps(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".minori-") && name.ends_with(".tmp")
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn stale_temps_are_removed_without_touching_saves() {
+    let dir = std::env::temp_dir().join(format!("minori-stale-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in [".minori-1-2-3.tmp", "eden0001.sav", ".minori-note", "other.tmp"] {
+        std::fs::write(dir.join(name), b"x").unwrap();
+    }
+    remove_stale_temps(&dir);
+    let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    left.sort();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(left, [".minori-note", "eden0001.sav", "other.tmp"]);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub struct FileStorage {
     root: std::path::PathBuf,

@@ -914,7 +914,7 @@ impl Engine {
                 let storage = self.native_vfs.is_none().then_some(&*self.storage);
                 let stem = self.auto_slots.next(&dir, storage);
                 let path = dir.join(format!("{stem}.sav"));
-                if let Err(e) = self.save_impl(&path, "オートセーブ", true) {
+                if let Err(e) = self.save_impl(&path, self.save_label("オートセーブ", "自动存档"), true) {
                     log::warn!("自动存档失败: {e}");
                 } else {
                     self.auto_slots.accepted();
@@ -2619,7 +2619,12 @@ impl Engine {
         false
     }
     pub(crate) fn save_dir() -> std::path::PathBuf {
-        SAVE_DIR.get_or_init(resolve_save_dir).clone()
+        SAVE_DIR.get_or_init(|| {
+            let dir = resolve_save_dir();
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::storage::remove_stale_temps(&dir);
+            dir
+        }).clone()
     }
     fn open_save_load(&mut self, mode: u8) {
         self.rclick = None;
@@ -3999,7 +4004,11 @@ impl Engine {
                                &self.voice_keys, voice, &[]);
     }
     pub fn quick_save(&mut self, path: &Path) -> anyhow::Result<()> {
-        self.save_to(path, "クイックセーブ")
+        self.save_to(path, self.save_label("クイックセーブ", "快速存档"))
+    }
+    /// 宿主自己写的存档备注跟随当前游戏语言。
+    fn save_label(&self, ja: &'static str, zh: &'static str) -> &'static str {
+        if self.native_vfs.as_ref().is_some_and(|v| v.is_chinese()) { zh } else { ja }
     }
     fn save_to(&mut self, path: &Path, comment: &str) -> anyhow::Result<()> {
         self.save_impl(path, comment, false)
@@ -5139,7 +5148,7 @@ impl Engine {
                         let (pad, size) = if menu.family == UiFamily::Classic {
                             (6.0, 15.0)
                         } else {
-                            (16.0, 20.0)
+                            (10.0, 20.0)
                         };
                         sprites2.push(SpriteDraw {
                             image: "~host-panel".into(),
@@ -5152,7 +5161,7 @@ impl Engine {
                             &mut self.atlas,
                             vp,
                             label,
-                            &TextBox { ox: 0.0, oy: 0.0, rect: [dr[0] + pad, dr[1] + 6.0, dr[2] - 8.0, dr[3]] },
+                            &TextBox { ox: 0.0, oy: 0.0, rect: [dr[0] + pad, dr[1] + 6.0, dr[2], dr[3]] },
                             size,
                             6.0,
                             [1.0, 1.0, 1.0, a],
