@@ -5189,8 +5189,8 @@ impl Engine {
                                 color: ac,
                             });
                     }
-                    let left_on = menu.page >= 1 && (menu.mode != 0 || menu.page >= 2);
-                    let right_on = menu.page < 9;
+                    let left_on = menu.can_turn(-1);
+                    let right_on = menu.can_turn(1);
                     let seg = |x0: f32, x1: f32| SpriteDraw {
                         image: "slmenu0.png".into(),
                         rect: [512.0 + x0, 579.0, x1 - x0, 61.0],

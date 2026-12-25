@@ -331,7 +331,10 @@ pub struct SaveLoadMenu {
     pub subdir: bool,
     /// 子目录读档页底部：独立的自动存档。
     pub autos: Vec<(String, SaveSlot)>,
-    /// 读档目标是底部快存格时的文件名主干。
+    quick: Vec<String>,
+    quick_offset: usize,
+    /// 自动档或菜单快存的文件名主干，不能按当前格号反推。
+
     pub pending_file: Option<String>,
     /// 子目录界面的确认框：(种类, 命令号)。
     pub confirm: Option<(dlg::Kind, u8)>,
@@ -406,6 +409,8 @@ impl SaveLoadMenu {
             family: UiFamily::Standard,
             subdir: false,
             autos: Vec::new(),
+            quick: Vec::new(),
+            quick_offset: 0,
             pending_file: None,
             confirm: None,
             save_comment_request: None,
@@ -416,7 +421,53 @@ impl SaveLoadMenu {
         m.rebuild();
         m
     }
+    fn quick_page(&self) -> bool {
+        self.mode != 0 && self.page == if self.subdir { subdir::QUICK_PAGE } else { 0 }
+    }
+
+    fn quick_name(&self, i: usize) -> Option<&str> {
+        if !self.quick_page() { return None; }
+        self.quick.get(self.quick_offset + i).map(String::as_str)
+    }
+
+    fn load_target(&mut self, i: usize) {
+        if let Some(stem) = self.quick_name(i) {
+            self.pending_file = Some(stem.to_owned());
+        } else {
+            self.pending = Some(self.abs_of(i));
+        }
+        self.state = 2;
+    }
+
+    pub fn can_turn(&self, dir: i32) -> bool {
+        let (min, max) = self.page_bounds();
+        let extra = self.quick_page() && if (dir > 0) == self.subdir {
+            self.quick_offset + self.per_page() < self.quick.len()
+        } else { self.quick_offset != 0 };
+        extra || if dir > 0 { self.page < max } else { self.page > min }
+    }
+
     pub fn rebuild(&mut self) {
+        if self.quick_page() {
+            let dir = crate::engine::Engine::save_dir();
+            let probe_name = |stem: &str| probe_path(dir.join(format!("{stem}.sav")), self.storage.as_deref(), stem);
+            if self.quick.is_empty() {
+                let mut files = (1..=100).map(|n| format!("edenPM{n:04}"))
+                    .chain((0..10).map(|n| format!("eden{n:04}")))
+                    .filter_map(|name| {
+                        let slot = probe_name(&name);
+                        slot.exists.then_some((slot.mtime, name))
+                    }).collect::<Vec<_>>();
+                files.sort_by(|a,b| b.0.cmp(&a.0));
+                self.quick = files.into_iter().map(|(_,name)| name).collect();
+            }
+            self.slots = (0..self.per_page()).map(|i| {
+                if let Some(stem) = self.quick_name(i) { return probe_name(stem); }
+                SaveSlot { exists:false, timestamp:String::new(), comment:String::new(), mtime:None, thumb:PathBuf::new() }
+            }).collect();
+            return;
+        }
+        self.quick_offset = 0;
         if self.subdir {
             self.slots = (0..subdir::PER_PAGE)
                 .map(|i| probe(subdir::abs(self.page, i), self.storage.as_deref()))
@@ -427,7 +478,7 @@ impl SaveLoadMenu {
             .map(|i| probe(self.page * 10 + i, self.storage.as_deref()))
             .collect();
     }
-    /// 切到子目录界面族：每页 8 格，读档页先翻到最新存档所在页，并列出底部快存。
+    /// 切到子目录界面族：每页 8 格，底部另列自动档。
     pub fn use_subdir(&mut self) {
         self.subdir = true;
         let newest_abs = (0..subdir::MAX_ABS)
@@ -483,6 +534,22 @@ impl SaveLoadMenu {
     }
     pub fn turn_page(&mut self, dir: i32) {
         let (min, max) = self.page_bounds();
+        if self.quick_page() {
+            let outward = (dir > 0) == self.subdir;
+            if outward && self.quick_offset + self.per_page() < self.quick.len() {
+                self.quick_offset += self.per_page();
+            } else if !outward && self.quick_offset > 0 {
+                self.quick_offset -= self.per_page();
+            } else if outward {
+                return;
+            } else {
+                self.jump_page((self.page as i32 + dir) as usize);
+                return;
+            }
+            self.selection = -1;
+            self.rebuild();
+            return;
+        }
         let target = self.page as i32 + dir;
         if target >= min as i32 && target <= max as i32 {
             self.page = target as usize;
@@ -577,7 +644,12 @@ impl SaveLoadMenu {
                 if self.selection >= 0 {
                     let i = self.selection as usize;
                     if self.slots.get(i).is_some_and(|s| s.exists) {
-                        self.pending_delete = Some(self.page * 10 + i);
+                        // 菜单档不得误删同格的旧编号档。
+                        if let Some(name) = self.quick_name(i) {
+                            self.pending_delete = name.strip_prefix("eden").and_then(|s| s.parse().ok());
+                        } else {
+                            self.pending_delete = Some(self.page * 10 + i);
+                        }
                     }
                 }
             }
@@ -592,8 +664,7 @@ impl SaveLoadMenu {
                         self.save_comment_request = Some(abs);
                         self.awaiting_save_comment = true;
                     } else {
-                        self.pending = Some(abs);
-                        self.state = 2;
+                        self.load_target(i);
                     }
                 }
             }
@@ -614,8 +685,7 @@ impl SaveLoadMenu {
                             }
                         }
                         (_, t) if (100..108).contains(&t) => {
-                            self.pending = Some(self.abs_of(usize::from(t - 100)));
-                            self.state = 2;
+                            self.load_target(usize::from(t - 100));
                         }
                         _ => {}
                     }
@@ -727,6 +797,8 @@ impl SaveLoadMenu {
                 newest = abs as i32;
             }
         }
+        self.quick.clear();
+        self.quick_offset = 0;
         self.oldest = oldest;
         self.newest = newest;
         self.rebuild();
@@ -969,5 +1041,33 @@ pub(crate) mod auto_writer {
             pixels: preview(None),
         };
         assert!(bad.write().is_err());
+    }
+}
+
+#[test]
+fn quick_pages_route_menu_numbered_and_auto_files_separately() {
+    let store = crate::storage::MemoryStorage::shared();
+    let mut file = eden_formats::SaveFile::default();
+    file.body.variables.push(("script_Pointer".into(),"1".into()));
+    for stem in (1..=10).map(|n|format!("edenPM{n:04}")).chain(["eden0009".into(),auto_stem(1)]) {
+        store.write(&format!("saves/{stem}.sav"), &eden_formats::write_port_sav(&file)).unwrap();
+        store.write(&format!("saves/{stem}.png"), &[1]).unwrap();
+    }
+    for sub in [false,true] {
+        let mut menu = SaveLoadMenu::open_with_storage(1,0,true,store.clone());
+        if sub { menu.use_subdir(); }
+        assert_eq!(menu.quick.len(),11);
+        menu.selection = 0;
+        menu.confirm();
+        if sub { menu.confirm(); }
+        assert_eq!(menu.pending_file.as_deref(),Some("edenPM0001"));
+        assert!(menu.pending.is_none());
+        menu.turn_page(if sub {1} else {-1});
+        assert_eq!(menu.quick_name(10-menu.per_page()),Some("eden0009"));
+        if sub {
+            menu.command(120);
+            menu.confirm();
+            assert_eq!(menu.pending_file.as_deref(),Some("edenAuto0001"));
+        }
     }
 }
