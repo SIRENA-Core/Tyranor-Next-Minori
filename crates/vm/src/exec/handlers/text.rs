@@ -31,7 +31,7 @@ pub fn exec<H: Host>(vm: &mut Vm<H>) -> crate::Step {
             no: m.no,
             voice,
             speaker,
-            body: m.body_text(),
+            body: eden_formats::script::split_inline(&m.body_text()).0,
             view: crate::MessageView::capture(&vm.system),
         });
     let auto = m.body.iter().any(|t| matches!(t, BodyToken::Ctrl(c) if c == "\\a"));

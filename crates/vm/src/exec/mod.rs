@@ -399,6 +399,7 @@ impl<H: Host> Vm<H> {
         if matches!(
             self.state, RunState::AwaitInput | RunState::AwaitAutoMessage { .. }
         ) {
+            self.host.finish_message();
             self.pc += 1;
             self.auto_ticks = 0;
             if self.pc as usize > self.ir.nodes.len() {

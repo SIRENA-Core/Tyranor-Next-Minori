@@ -1991,3 +1991,26 @@ mod movie2_tests {
         assert_eq!(ir.nodes[1].kind.tag(), "movie");
     }
 }
+
+/// 剥离行内立绘指令，返回纯正文和按原顺序排列的参数串。
+pub fn split_inline(mut text: &str) -> (String, Vec<&str>) {
+    let mut out = String::with_capacity(text.len());
+    let mut args = Vec::new();
+    while let Some(i) = text.find(['\\', '￥']) {
+        let len = text[i..].chars().next().unwrap().len_utf8();
+        if let Some(rest) = text[i+len..].strip_prefix("x{") {
+            out.push_str(&text[..i]);
+            let Some((params, tail)) = rest.split_once('}') else {
+                args.push("");
+                return (out, args);
+            };
+            args.push(params);
+            text = tail;
+        } else {
+            out.push_str(&text[..i+len]);
+            text = &text[i+len..];
+        }
+    }
+    out.push_str(text);
+    (out, args)
+}

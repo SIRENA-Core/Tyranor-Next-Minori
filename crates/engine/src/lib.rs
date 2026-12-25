@@ -18,6 +18,7 @@ mod fuyinpak;
 pub mod music;
 pub mod platform;
 pub mod profile;
+mod inline_ops;
 pub mod read_history;
 pub mod render;
 pub mod resource;

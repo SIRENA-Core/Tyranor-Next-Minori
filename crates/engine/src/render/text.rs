@@ -78,6 +78,11 @@ struct BaseTok {
 }
 fn body_tokens(body: &str) -> Vec<Vec<BaseTok>> {
     let mut out: Vec<Vec<BaseTok>> = vec![Vec::new()];
+    let clean;
+    let body = if body.contains(r"\x{") || body.contains("￥x{") {
+        clean = eden_formats::script::split_inline(body).0;
+        &clean
+    } else { body };
     let mut chars = body.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\\' || c == '￥' {

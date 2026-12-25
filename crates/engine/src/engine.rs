@@ -784,6 +784,7 @@ impl Engine {
                 && background_ok;
             let movie_active = self.scene.borrow().movie.is_some();
             self.scene.borrow_mut().skipping = skip;
+            vm.host_mut().inline.advance(&mut self.scene.borrow_mut(), skip);
             if !movie_active && skip
                 && matches!(
                     vm.state(), RunState::AwaitInput | RunState::AwaitAutoMessage { .. }
@@ -866,6 +867,9 @@ impl Engine {
                     break;
                 }
                 let step = vm.step();
+                if skip {
+                    vm.host_mut().inline.advance(&mut self.scene.borrow_mut(), true);
+                }
                 if self.scene.borrow().runtime_error.is_some() || self.native_vfs.as_ref().is_some_and(|vfs| vfs.localization_error().is_some()) {
                     self.audio.borrow_mut().stop_all();
                     return;
@@ -4093,6 +4097,7 @@ impl Engine {
             }
             *self.scene.borrow_mut() = scene;
             let _ = vm.step();
+            vm.host_mut().inline.advance(&mut self.scene.borrow_mut(), true);
             (vm.system_snapshot(), vm.pc())
         };
         self.restore_saved_loop_audio(&snapshot);

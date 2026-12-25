@@ -25,6 +25,7 @@ pub struct EngineHost {
     pub settings: Rc<RefCell<Settings>>,
     pub read_history: Rc<RefCell<ReadHistory>>,
     pub storage: Rc<dyn StorageBackend>,
+    pub(crate) inline: crate::inline_ops::Timeline,
     pending_read: Option<(String, u32)>,
     pub strict_mode: bool,
     pub voice_keys: Rc<Vec<String>>,
@@ -65,6 +66,7 @@ impl EngineHost {
             settings,
             read_history,
             storage,
+            inline: Default::default(),
             pending_read: None,
             strict_mode: strict_mode_from_env(),
             voice_keys: Rc::new(Vec::new()),
@@ -143,7 +145,7 @@ impl Drop for EngineHost {
 }
 impl Host for EngineHost {
     fn message(&mut self, msg: &Message, is_read: bool) {
-        let body = msg.body_text();
+        let body = self.inline.start(&msg.body_text(), &mut self.scene.borrow_mut());
         let visible = crate::render::text::visible_chars(&body);
         let speaker = msg.speaker.as_ref().map(|s| s.token());
         let voice = msg.voice.as_ref().map(|v| v.name.clone());
@@ -183,6 +185,9 @@ impl Host for EngineHost {
     }
     fn message_complete(&self) -> bool {
         self.scene.borrow().message.as_ref().is_none_or(MessageState::done)
+    }
+    fn finish_message(&mut self) {
+        self.inline.advance(&mut self.scene.borrow_mut(), true);
     }
     fn finish_script(&mut self) {
         self.finish_read();
