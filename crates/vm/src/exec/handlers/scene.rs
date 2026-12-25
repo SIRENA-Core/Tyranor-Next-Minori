@@ -53,8 +53,14 @@ pub fn exec<H: Host>(vm: &mut Vm<H>) -> crate::Step {
             vm.state = crate::RunState::WaitShake;
             return crate::Step::WaitShake;
         }
-        NodeKind::Effect(e) => vm.host.effect(e),
-        NodeKind::Effect2(e) => vm.host.effect2(e),
+        NodeKind::Effect(e) => {
+            vm.host.effect(e);
+            record_effect(&mut vm.system, "eff", e);
+        }
+        NodeKind::Effect2(e) => {
+            vm.host.effect2(e);
+            record_effect(&mut vm.system, "eff2", e);
+        }
         NodeKind::Screen(f) | NodeKind::Overlay(f) => {
             let keys = if matches!(&vm.ir.nodes[vm.pc as usize - 1].kind, NodeKind::Screen(_)) {
                 StageFilters::SCREEN_KEYS
@@ -93,4 +99,54 @@ fn arg_i(a: eden_formats::script::Arg) -> i64 {
 }
 fn opt_i(a: Option<eden_formats::script::Arg>, def: i64) -> i64 {
     a.map(|x| x.to_string()).and_then(|t| t.parse::<i64>().ok()).unwrap_or(def)
+}
+
+// 两条特效通道各存启动参数，不保存瞬间的粒子坐标。
+type Fields = std::collections::BTreeMap<String, String>;
+
+fn clear_effect(fields: &mut Fields, channel: &str) {
+    for suffix in ["Method","Filename","Count","Speed","Param","Width","Height"] {
+        fields.remove(&format!("{channel}_{suffix}"));
+    }
+}
+
+fn record_effect(fields: &mut Fields, channel: &str, e: &eden_formats::script::Effect) {
+    let name = e.name.to_string();
+    match name.as_str() {
+        "fadeout" | "end" | "*" => return clear_effect(fields, channel),
+        "Snow" | "SnowH" => {}
+        _ if channel == "eff2" => return,
+        // 卷轴已有独立状态，不能同时复活它替换的特效。
+        "WScroll2" | "WScrollST" => return clear_effect(fields, channel),
+        "CrossFade" | "CrossFade2" | "Snow2" | "Snow2H" | "Snow2HR" | "Firefly" | "Cutin" => {}
+        _ => return,
+    }
+    clear_effect(fields, channel);
+    if name == "Firefly" {
+        // VM 旧档缺省为 -1，显式保存脚本省略时宿主使用的值。
+        fields.insert("eff_Count".into(), "45".into());
+        fields.insert("eff_Speed".into(), "6000".into());
+    }
+    fields.insert(format!("{channel}_Method"), name);
+    if let Some(file) = &e.name2 {
+        fields.insert(format!("{channel}_Filename"), file.to_string());
+    }
+    for (suffix, value) in ["Count","Speed","Param"].into_iter().zip(&e.ints) {
+        fields.insert(format!("{channel}_{suffix}"), value.to_string());
+    }
+}
+
+impl<H: Host> Vm<H> {
+    /// 一次性插图可在没有下一条脚本命令时自行结束。
+    pub fn sync_effect_cutin(&mut self, size: Option<(i32,i32)>) {
+        if !self.system.get("eff_Method").is_some_and(|v| v == "Cutin") { return; }
+        if let Some((w,h)) = size {
+            if !self.system.contains_key("eff_Width") {
+                self.set_system("eff_Width",w.to_string());
+                self.set_system("eff_Height",h.to_string());
+            }
+        } else {
+            clear_effect(&mut self.system,"eff");
+        }
+    }
 }

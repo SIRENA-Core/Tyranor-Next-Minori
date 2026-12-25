@@ -4757,6 +4757,10 @@ impl Engine {
         }
     }
     fn compose(&mut self, vp: &Viewport) -> (FrameDraw, Option<MaskTransitionDraw>) {
+        if let Some(vm) = &mut self.vm {
+            let scene = self.scene.borrow();
+            vm.sync_effect_cutin(scene.effect_cutin.as_ref().map(|c| (c.w,c.h)));
+        }
         let mut sprites: Vec<SpriteDraw> = Vec::new();
         let mut glyphs: Vec<GlyphQuad> = Vec::new();
         let mut sprites2: Vec<SpriteDraw> = Vec::new();

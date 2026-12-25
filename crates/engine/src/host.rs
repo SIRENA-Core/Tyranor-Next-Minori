@@ -336,6 +336,7 @@ impl Host for EngineHost {
                 }
             }
             "Firefly" => {
+                self.scene.borrow_mut().end_effect();
                 let prefix = e
                     .name2
                     .as_ref()
@@ -673,6 +674,47 @@ mod unsupported_script_tests {
         h.settings.borrow_mut().mute_voice = false;
         h.play_voice_resolved("missing", &[]);
         assert!(!h.voice_playing());
+    }
+
+    #[test]
+    fn effects_roundtrip_and_stop_independently() {
+        use eden_formats::save::{SaveFile, read_save_file, write_port_sav};
+        use eden_vm::Vm;
+        let load = |vm: &Vm<EngineHost>| {
+            let bytes = write_port_sav(&SaveFile { header: Default::default(), body: vm.save_data() });
+            let save = read_save_file(&bytes).unwrap();
+            Scene::rebuild_from_system(&save.body.variables.into_iter().collect())
+        };
+        for command in ["CrossFade a:b 5 20", "CrossFade2 a:b 5 20", "Firefly glow 30 6000",
+                        "Snow", "SnowH", "Snow2 leaf 12 500", "Snow2H leaf 12 500",
+                        "Snow2HR leaf 12 -300", "Cutin test.png 20 200"] {
+            let scene = Rc::new(RefCell::new(Scene::default()));
+            let script = format!(".effect {command}\n.effect2 SnowH\n.effect fadeout\n.effect2 end");
+            let mut vm = Vm::new(host(scene.clone()),"test",eden_formats::ScriptIr::parse(&script));
+            vm.step();
+            vm.step();
+            let restored = load(&vm);
+            assert_eq!(restored.snow.as_ref().unwrap().particles.len(),50);
+            match command.split_whitespace().next().unwrap() {
+                "CrossFade" | "CrossFade2" => assert_eq!(restored.cross_fade, scene.borrow().cross_fade),
+                "Firefly" => assert_eq!(restored.firefly.unwrap().particles.len(),30),
+                "Snow" | "SnowH" => assert_eq!(restored.effect_snow.unwrap().particles.len(),50),
+                "Cutin" => {
+                    assert_eq!(restored.effect_cutin, scene.borrow().effect_cutin);
+                    for _ in 0..200 { scene.borrow_mut().tick(); }
+                    vm.sync_effect_cutin(scene.borrow().effect_cutin.as_ref().map(|c| (c.w,c.h)));
+                    assert!(load(&vm).effect_cutin.is_none());
+                }
+                _ => assert_eq!(restored.snow2, scene.borrow().snow2),
+            }
+            vm.step();
+            let stopped = load(&vm);
+            assert!(stopped.firefly.is_none() && stopped.cross_fade.is_none()
+                && stopped.snow2.is_none() && stopped.effect_snow.is_none()
+                && stopped.effect_cutin.is_none() && stopped.snow.is_some());
+            vm.step();
+            assert!(load(&vm).snow.is_none());
+        }
     }
 
     /// 只记录 `play_voice` 收到的文件名，其余后端调用全部忽略。

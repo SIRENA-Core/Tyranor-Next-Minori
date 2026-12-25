@@ -2162,8 +2162,43 @@ impl Scene {
                 Err(error) => log::warn!("无法恢复存档活动立绘图层：{error}"),
             }
         }
+        s.restore_effects(system);
         s
     }
+
+    fn restore_effects(&mut self, fields: &std::collections::BTreeMap<String,String>) {
+        let get = |k: &str| fields.get(k).map_or("", String::as_str);
+        let num = |k: &str, default| get(k).parse::<i64>().unwrap_or(default);
+        let file = get("eff_Filename");
+        let valid = !file.is_empty() && file != "*";
+        let count = num("eff_Count",0);
+        let speed = num("eff_Speed",0);
+        match get("eff_Method") {
+            "CrossFade" | "CrossFade2" => {
+                self.cross_fade = BackgroundCrossFade::parse(file, count, speed);
+            }
+            "Firefly" => self.start_firefly_prefix(
+                if valid { file } else { "Firefly" }, num("eff_Count",45), num("eff_Speed",6000),
+            ),
+            "Snow" | "SnowH" => self.start_effect_snow(),
+            kind @ ("Snow2" | "Snow2H" | "Snow2HR") => {
+                if let Some(fx) = crate::stage_fx::Snow2Effect::new(kind,file,count,speed) {
+                    self.start_snow2(fx);
+                }
+            }
+            "Cutin" if valid => {
+                let (w,h) = crate::stage_fx::canvas();
+                let dim = |key, fallback| get(key).parse::<i32>().ok()
+                    .filter(|n| (1..=65536).contains(n)).unwrap_or(fallback);
+                self.start_effect_cutin(crate::stage_fx::EffectCutin::new(
+                    file, dim("eff_Width", w), dim("eff_Height", h), count, speed,
+                ));
+            }
+            _ => {}
+        }
+        if matches!(get("eff2_Method"), "Snow" | "SnowH") { self.start_snow(); }
+    }
+
     pub fn transition_alpha(&self) -> f32 {
         match &self.active_tr {
             None => 1.0,
