@@ -755,9 +755,10 @@ impl FireflyParticle {
     }
     fn reset(&mut self, base_life: i64) {
         let base_life = base_life.max(1);
+        let (w,h) = crate::stage_fx::canvas();
         for point in &mut self.points {
-            point[0] = (rand_u32() % 2048) as f64 - 512.0;
-            point[1] = (rand_u32() % 1280) as f64 - 320.0;
+            point[0] = (rand_u32() % (2 * w as u32)) as f64 - w as f64 / 2.0;
+            point[1] = (rand_u32() % (2 * h as u32)) as f64 - h as f64 / 2.0;
         }
         self.texture = (rand_u32() % 3) as usize;
         self.age = 0;
@@ -766,14 +767,13 @@ impl FireflyParticle {
         self.x = self.points[0][0] as i32;
         self.y = self.points[0][1] as i32;
     }
-    fn tick(&mut self, elapsed: i64) {
+    fn tick(&mut self, elapsed: i64, base_life: i64) {
         self.age += elapsed;
         if self.age < self.life {
             self.set_curve(self.age as f64 / self.life as f64);
         } else {
             self.set_curve(1.0);
-            let previous_life = self.life;
-            self.reset(previous_life);
+            self.reset(base_life);
         }
     }
     fn set_curve(&mut self, t: f64) {
@@ -805,8 +805,7 @@ pub struct Firefly {
     pub alpha: u16,
     pub fading_out: bool,
     fade_accumulator: u32,
-    clock: u32,
-    last_update: Option<u32>,
+    clock: crate::stage_fx::MsClock,
 }
 impl Firefly {
     pub fn new(count: i64, life: i64) -> Self {
@@ -814,7 +813,7 @@ impl Firefly {
     }
     pub fn with_prefix(prefix: &str, count: i64, life: i64) -> Self {
         let count = count.clamp(0, 256) as usize;
-        let base_life = life.unsigned_abs().max(1) as i64;
+        let base_life = life.unsigned_abs().clamp(1, u32::MAX as u64) as i64;
         Firefly {
             prefix: prefix.to_string(),
             particles: (0..count).map(|_| FireflyParticle::new(base_life)).collect(),
@@ -823,8 +822,7 @@ impl Firefly {
             alpha: 0,
             fading_out: false,
             fade_accumulator: 0,
-            clock: 0,
-            last_update: None,
+            clock: Default::default(),
         }
     }
     pub fn image_name(&self, texture: usize) -> String {
@@ -836,19 +834,8 @@ impl Firefly {
         format!("{}{suffix}", self.prefix)
     }
     pub fn tick(&mut self) -> bool {
-        const DRAW_INTERVAL: u32 = 10;
-        self.clock = self.clock.wrapping_add(1);
-        let elapsed = match self.last_update {
-            None => 1,
-            Some(last) => {
-                let elapsed = self.clock.abs_diff(last);
-                if elapsed < DRAW_INTERVAL {
-                    return true;
-                }
-                if elapsed > 20 { DRAW_INTERVAL } else { elapsed }
-            }
-        };
-        self.last_update = Some(self.clock);
+        // 毫秒单位待原版录像确认。
+        let elapsed = self.clock.advance() as u32;
         if self.fading_out {
             self.alpha = self.alpha.saturating_sub(16);
             if self.alpha == 0 {
@@ -860,7 +847,7 @@ impl Firefly {
             self.alpha = self.alpha.saturating_add(step).min(256);
         }
         for particle in &mut self.particles {
-            particle.tick(elapsed as i64);
+            particle.tick(elapsed as i64, self.base_life);
         }
         true
     }
@@ -869,61 +856,69 @@ pub const FIREFLY_IMAGES: [&str; 3] = ["FireflyS.png", "FireflyM.png", "FireflyL
 pub const SNOW_IMAGES: [&str; 3] = ["snowS.png", "snowM.png", "snowL.png"];
 #[derive(Debug, Clone, PartialEq)]
 pub struct SnowParticle {
-    pub x: f32,
-    pub y: f32,
-    pub vx: f32,
-    pub vy: f32,
+    pub x: i32,
+    pub y: i32,
     pub texture: usize,
+    fixed: [i64; 2],
+    velocity: [i64; 2],
 }
+impl SnowParticle {
+    // 0x42e5d0：初始散布，重生从上沿开始；主方向速度决定图片。
+    fn spawn(top: bool, random: &mut impl FnMut() -> u32) -> Self {
+        let (w, h) = crate::stage_fx::canvas();
+        let x = (random() % (w as u32 + 100)) as i32;
+        let y = if top { 0 } else { (random() % (h as u32 + 60)) as i32 };
+        let drift = i64::from(random() % 0x2000);
+        let vx = if random() > 0x3fff { drift } else { -drift };
+        let vy = 0x4000 + i64::from(random()) * 2;
+        let texture = if vy < 0x5000 { 0 } else if vy < 0xa000 { 1 } else { 2 };
+        Self {
+            x: x - 50, y: y - 50, texture,
+            fixed: [i64::from(x) << 16, i64::from(y) << 16],
+            velocity: [vx, vy],
+        }
+    }
+
+    fn advance(&mut self, ms: i64) {
+        // 0x42f490：运动时 y 的偏置为 30，初始化时为 50。
+        self.fixed[0] += self.velocity[0] * ms;
+        self.fixed[1] += self.velocity[1] * ms;
+        self.x = (self.fixed[0] / 65536) as i32 - 50;
+        self.y = (self.fixed[1] / 65536) as i32 - 30;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SnowEffect {
     pub particles: Vec<SnowParticle>,
     pub alpha: u16,
     pub fading_out: bool,
+    clock: crate::stage_fx::MsClock,
 }
 impl SnowEffect {
-    pub fn new(count: usize) -> Self {
-        let particles = (0..count)
-            .map(|_| {
-                let tex = (rand_u32() % 3) as usize;
-                SnowParticle {
-                    x: (rand_u32() % 1400) as f32 - 60.0,
-                    y: (rand_u32() % 800) as f32 - 40.0,
-                    vx: -0.35 - (rand_u32() % 40) as f32 * 0.015,
-                    vy: 0.7 + (tex as f32) * 0.45 + (rand_u32() % 20) as f32 * 0.02,
-                    texture: tex,
-                }
-            })
-            .collect();
-        SnowEffect {
-            particles,
-            alpha: 0,
-            fading_out: false,
+    fn new(mut random: impl FnMut() -> u32) -> Self {
+        Self {
+            particles: (0..50).map(|_| SnowParticle::spawn(false, &mut random)).collect(),
+            alpha: 0, fading_out: false, clock: Default::default(),
         }
     }
     pub fn tick(&mut self) -> bool {
         if self.fading_out {
             self.alpha = self.alpha.saturating_sub(4);
-            if self.alpha == 0 {
-                return false;
-            }
+            if self.alpha == 0 { return false; }
         } else {
             self.alpha = self.alpha.saturating_add(4).min(255);
         }
+        let ms = self.clock.advance();
+        let (_, h) = crate::stage_fx::canvas();
         for p in &mut self.particles {
-            p.x += p.vx;
-            p.y += p.vy;
-            if p.y > 760.0 {
-                p.y = -24.0;
-                p.x = (rand_u32() % 1400) as f32;
-            }
-            if p.x < -40.0 {
-                p.x = 1320.0;
-            }
+            p.advance(ms);
+            if p.y >= h { *p = SnowParticle::spawn(true, &mut rand_u32); }
         }
         true
     }
 }
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scene {
     pub runtime_error: Option<String>,
@@ -1805,7 +1800,7 @@ impl Scene {
     /// 只是换了贴图载入方式，运动相同）；参数一律不用（latter 0x46002d 同样无参）。
     pub fn start_effect_snow(&mut self) {
         self.end_effect();
-        self.effect_snow = Some(SnowEffect::new(50));
+        self.effect_snow = Some(SnowEffect::new(rand_u32));
     }
     pub fn start_snow2(&mut self, effect: crate::stage_fx::Snow2Effect) {
         if let Some(current) = &mut self.snow2 {
@@ -1825,7 +1820,7 @@ impl Scene {
         self.effect_cutin = Some(cutin);
     }
     pub fn start_snow(&mut self) {
-        self.snow = Some(SnowEffect::new(48));
+        self.snow = Some(SnowEffect::new(rand_u32));
     }
     pub fn fadeout_snow(&mut self) {
         if let Some(snow) = &mut self.snow {
@@ -2442,6 +2437,46 @@ mod compat_scene_tests {
         assert_eq!((s.resource.as_str(), s.x, s.y_off, s.alpha), ("c", 30, -15, 255));
         scene.char_replace(1, "d", 0, 123);
         assert_eq!(scene.visible_stands()[0].resource, "d");
+    }
+
+    #[test]
+    fn particles_use_canvas_and_ms() {
+        let saved = crate::stage_fx::canvas();
+        for (w,h) in [(800,600),(1024,640),(1280,720)] {
+            crate::stage_fx::set_canvas(w,h);
+            let mut fire = Firefly::new(30,6000);
+            for point in fire.particles.iter().flat_map(|p| p.points) {
+                assert!((-w/2..3*w/2).contains(&(point[0] as i32)));
+                assert!((-h/2..3*h/2).contains(&(point[1] as i32)));
+            }
+            fire.particles[0].life = 6000;
+            for _ in 0..599 { fire.tick(); }
+            assert_eq!(fire.particles[0].age,5990);
+            fire.tick();
+            assert_eq!(fire.particles[0].age,0);
+
+            let mut seed = 1u32;
+            let mut snow = SnowEffect::new(|| {
+                seed = seed.wrapping_mul(214013).wrapping_add(2531011);
+                (seed >> 16) & 0x7fff
+            });
+            assert_eq!(snow.particles.len(),50);
+            for p in &snow.particles {
+                assert!((-50..w+50).contains(&p.x) && (-50..h+10).contains(&p.y));
+                assert!(p.velocity[0].abs() < 0x2000);
+                assert!((0x4000..0x14000).contains(&p.velocity[1]));
+            }
+            for dir in [-1,1] {
+                assert!(snow.particles.iter().any(|p| p.velocity[0].signum()==dir));
+            }
+            for i in 0..3 { assert!(snow.particles.iter().any(|p| p.texture==i)); }
+            let first = snow.particles[0].clone();
+            snow.particles[1].fixed[1] = i64::from(h+30) << 16;
+            snow.tick();
+            assert_eq!(snow.particles[0].fixed[1], first.fixed[1]+first.velocity[1]*10);
+            assert_eq!(snow.particles[1].y,-50);
+        }
+        crate::stage_fx::set_canvas(saved.0,saved.1);
     }
 
     #[test]

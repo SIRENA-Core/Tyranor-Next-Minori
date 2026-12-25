@@ -4657,8 +4657,8 @@ impl Engine {
                 }
                 effects.push(EffectSpriteDraw {
                     image: crate::scene::SNOW_IMAGES[p.texture % 3].to_string(),
-                    x: p.x.round() as i32,
-                    y: p.y.round() as i32,
+                    x: p.x,
+                    y: p.y,
                     alpha: snow.alpha,
                 });
             }
