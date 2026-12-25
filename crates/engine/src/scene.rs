@@ -21,6 +21,16 @@ pub struct SceneStand {
     #[serde(default)]
     pub seq: Option<FrameSeq>,
 }
+#[derive(Debug, Clone, PartialEq)]
+struct InlineFade {
+    id: i64,
+    start: u8,
+    target: u8,
+    elapsed: u32,
+    duration: u32,
+    replacement: Option<String>,
+}
+
 /// `.char seq` 的连号逐帧动画状态。`resource` 第一帧取自 `.char load` 给的文件名
 /// （`xxx_0001.png`），之后按 `{prefix}{帧号:04}{ext}` 换图，帧号从 1 起循环。
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -927,6 +937,7 @@ pub struct Scene {
     pub prev_stage: Option<StageLayers>,
     pub pending_chars: std::collections::BTreeMap<i64, PendingChar>,
     pub active_chars: std::collections::BTreeMap<i64, SceneStand>,
+    inline_fades: Vec<InlineFade>,
     pub(crate) layer_anims: Vec<LayerMoveAnim>,
     pub walk: Option<crate::stage_fx::WalkScroll>,
     resume_walk: bool,
@@ -980,6 +991,7 @@ impl Default for Scene {
             prev_stage: None,
             pending_chars: std::collections::BTreeMap::new(),
             active_chars: std::collections::BTreeMap::new(),
+            inline_fades: Vec::new(),
             layer_anims: Vec::new(),
             walk: None,
             resume_walk: false,
@@ -1163,6 +1175,7 @@ impl Scene {
     ) {
         self.finish_scroll();
         self.cg_anim = None;
+        self.finish_inline_char_ops();
         let old_stage = self.stage_snapshot();
         let pending = std::mem::take(&mut self.pending_chars);
         let mut new_active = std::collections::BTreeMap::new();
@@ -1264,6 +1277,14 @@ impl Scene {
                 combined.push(active.clone());
             }
         }
+        for fade in &self.inline_fades {
+            if let (Some(file), Some(stand)) = (&fade.replacement, self.active_chars.get(&fade.id)) {
+                let alpha = (u64::from(fade.target) * u64::from(fade.elapsed) / u64::from(fade.duration)) as u8;
+                combined.push(SceneStand {
+                    resource: file.clone(), alpha, movie: None, seq: None, ..stand.clone()
+                });
+            }
+        }
         combined.sort_by_key(|stand| stand.z);
         combined
     }
@@ -1342,6 +1363,86 @@ impl Scene {
                 let old_stage = self.stage_snapshot();
                 self.named_layers.commit();
                 self.begin_transition(old_stage, true);
+            }
+        }
+    }
+
+    // 台词前可直接 load 正号槽而不再 stage。首次行内调用时消费该槽，
+    // 避免下一次 stage 把已换走的表情再带回来。
+    fn inline_slot(&mut self, key: i64) -> bool {
+        if !self.active_chars.contains_key(&key) {
+            self.char_available(key);
+            if !self.active_chars.contains_key(&key) { return false; }
+            self.pending_chars.remove(&key);
+        }
+        true
+    }
+
+    // stage_layers 也保留了一份已提交的槽；替换资源前按旧键定位它。
+    fn edit_inline(&mut self, key: i64, edit: impl FnOnce(&mut SceneStand)) -> bool {
+        if !self.inline_slot(key) { return false; }
+        let active = self.active_chars.get_mut(&key).unwrap();
+        let copy = self.stands.iter_mut().find(|s| s.z == active.z && s.resource == active.resource);
+        edit(active);
+        if let Some(copy) = copy { copy.clone_from(active); }
+        true
+    }
+
+    pub fn char_move_to(&mut self, id: i64, x: i32, y: i32) -> bool {
+        self.edit_inline(id.saturating_abs(), |s| { s.x = x; s.y_off = y.saturating_neg(); })
+    }
+
+    pub fn char_set_visible(&mut self, id: i64, visible: bool) -> bool {
+        self.edit_inline(id.saturating_abs(), |s| s.visible = visible)
+    }
+
+    /// 时长为 10 ms tick，零时长同步提交。
+    pub fn char_fade_to(&mut self, id: i64, duration: u32, alpha: u8) -> bool {
+        self.start_inline(id, duration, alpha, None)
+    }
+
+    pub fn char_replace(&mut self, id: i64, file: &str, duration: u32, alpha: u8) -> bool {
+        self.start_inline(id, duration, alpha, Some(file.to_owned()))
+    }
+
+    fn start_inline(&mut self, id: i64, duration: u32, target: u8, replacement: Option<String>) -> bool {
+        let id = id.saturating_abs();
+        if !self.inline_slot(id) { return false; }
+        let start = self.active_chars[&id].alpha;
+        self.inline_fades.retain(|a| a.id != id);
+        let fade = InlineFade { id, start, target, duration, elapsed: 0, replacement };
+        if duration == 0 { self.commit_inline(fade); } else { self.inline_fades.push(fade); }
+        true
+    }
+
+    fn commit_inline(&mut self, fade: InlineFade) {
+        self.edit_inline(fade.id, |s| {
+            s.alpha = fade.target;
+            if let Some(file) = fade.replacement {
+                s.resource = file;
+                s.movie = None;
+                s.seq = None;
+            }
+        });
+    }
+
+    pub fn finish_inline_char_ops(&mut self) {
+        while let Some(fade) = self.inline_fades.pop() { self.commit_inline(fade); }
+    }
+
+    fn tick_inline(&mut self) {
+        for i in (0..self.inline_fades.len()).rev() {
+            let a = &mut self.inline_fades[i];
+            a.elapsed += 1;
+            if a.elapsed == a.duration {
+                let fade = self.inline_fades.swap_remove(i);
+                self.commit_inline(fade);
+            } else {
+                let end = if a.replacement.is_some() { 0 } else { a.target };
+                let alpha = (u64::from(a.start) * u64::from(a.duration - a.elapsed)
+                    + u64::from(end) * u64::from(a.elapsed)) / u64::from(a.duration);
+                let id = a.id;
+                self.edit_inline(id, |s| s.alpha = alpha as u8);
             }
         }
     }
@@ -1782,6 +1883,7 @@ impl Scene {
                 self.named_layers.commit();
             }
         }
+        self.tick_inline();
         if !self.msg_type_paused {
             if let Some(msg) = &mut self.message {
                 msg.type_tick();
@@ -2289,6 +2391,58 @@ mod compat_scene_tests {
 
     use super::*;
     use eden_formats::script::NamedLayerCommand;
+
+    #[test]
+    fn inline_trans_promotes_pending_load_without_leaking_to_next_stage() {
+        let mut s = Scene::default();
+        s.char_load(-5, "old");
+        s.stage("bg", 0, 0);
+        s.char_load(6, "new");
+        s.char_blendrate("6", 0);
+        s.char_pos(6, 350, -50);
+        assert!(s.char_fade_to(6, 35, 255));
+        assert!(s.char_fade_to(5, 45, 0));
+        s.finish_inline_char_ops();
+        assert_eq!(s.active_chars[&6].alpha, 255);
+        assert_eq!(s.active_chars[&6].y_off, 50);
+        assert_eq!(s.active_chars[&5].alpha, 0);
+        s.stage("next", 0, 0);
+        assert!(s.visible_stands().is_empty());
+    }
+
+    #[test]
+    fn inline_actions_update_committed_slot_and_force_finish() {
+        let mut scene = Scene::default();
+        assert!(!scene.char_replace(1, "x", 1, 255));
+        assert!(!scene.char_fade_to(1, 0, 0));
+        assert!(!scene.char_move_to(1, 0, 0));
+        assert!(!scene.char_set_visible(1, true));
+        scene.char_load(-1, "a");
+        scene.stage_layers(None, vec![], vec![], None);
+        assert!(scene.char_move_to(1, 30, 15));
+        assert!(scene.char_set_visible(-1, false));
+        assert!(!scene.visible_stands()[0].visible);
+        scene.char_set_visible(1, true);
+        scene.char_fade_to(1, 0, 200);
+        scene.char_replace(1, "b", 2, 160);
+        scene.tick();
+        let pair = scene.visible_stands();
+        assert_eq!((pair.len(), pair[0].alpha, pair[1].alpha), (2, 100, 80));
+        scene.tick();
+        assert_eq!(scene.visible_stands().len(), 1);
+        assert_eq!(scene.stands[0].resource, "b");
+        scene.char_fade_to(1, 4, 0);
+        scene.tick();
+        assert_eq!(scene.stands[0].alpha, 120);
+        scene.finish_inline_char_ops();
+        assert_eq!(scene.stands[0].alpha, 0);
+        scene.char_replace(1, "c", 10, 255);
+        scene.finish_inline_char_ops();
+        let s = &scene.active_chars[&1];
+        assert_eq!((s.resource.as_str(), s.x, s.y_off, s.alpha), ("c", 30, -15, 255));
+        scene.char_replace(1, "d", 0, 123);
+        assert_eq!(scene.visible_stands()[0].resource, "d");
+    }
 
     #[test]
     fn transition_duration_follows_native_speed_formula() {
