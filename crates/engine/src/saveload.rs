@@ -460,9 +460,20 @@ impl SaveLoadMenu {
                     }).collect::<Vec<_>>();
                 files.sort_by(|a,b| b.0.cmp(&a.0));
                 self.quick = files.into_iter().map(|(_,name)| name).collect();
+                // 经典布局没有独立的自动档栏，追加到所有快存之后，不能挤掉旧档。
+                if !self.subdir {
+                    let autos = self.recent_auto_saves(AUTO_SLOTS);
+                    self.quick.extend(autos.into_iter().map(|(stem, _)| stem));
+                }
             }
             self.slots = (0..self.per_page()).map(|i| {
-                if let Some(stem) = self.quick_name(i) { return probe_name(stem); }
+                if let Some(stem) = self.quick_name(i) {
+                    let mut slot = probe_name(stem);
+                    if stem.starts_with("edenAuto") {
+                        slot.comment = format!("[Auto] {}", slot.comment);
+                    }
+                    return slot;
+                }
                 SaveSlot { exists:false, timestamp:String::new(), comment:String::new(), mtime:None, thumb:PathBuf::new() }
             }).collect();
             return;
@@ -481,6 +492,8 @@ impl SaveLoadMenu {
     /// 切到子目录界面族：每页 8 格，底部另列自动档。
     pub fn use_subdir(&mut self) {
         self.subdir = true;
+        self.quick.clear();
+        self.quick_offset = 0;
         let newest_abs = (0..subdir::MAX_ABS)
             .filter_map(|abs| {
                 let s = probe(abs, self.storage.as_deref());
@@ -1056,7 +1069,7 @@ fn quick_pages_route_menu_numbered_and_auto_files_separately() {
     for sub in [false,true] {
         let mut menu = SaveLoadMenu::open_with_storage(1,0,true,store.clone());
         if sub { menu.use_subdir(); }
-        assert_eq!(menu.quick.len(),11);
+        assert_eq!(menu.quick.len(), if sub { 11 } else { 12 });
         menu.selection = 0;
         menu.confirm();
         if sub { menu.confirm(); }
@@ -1066,6 +1079,13 @@ fn quick_pages_route_menu_numbered_and_auto_files_separately() {
         assert_eq!(menu.quick_name(10-menu.per_page()),Some("eden0009"));
         if sub {
             menu.command(120);
+            menu.confirm();
+            assert_eq!(menu.pending_file.as_deref(),Some("edenAuto0001"));
+        } else {
+            assert!(menu.slots[1].comment.starts_with("[Auto]"));
+            menu.selection = 1;
+            menu.command(5);
+            assert!(menu.pending_delete.is_none());
             menu.confirm();
             assert_eq!(menu.pending_file.as_deref(),Some("edenAuto0001"));
         }
