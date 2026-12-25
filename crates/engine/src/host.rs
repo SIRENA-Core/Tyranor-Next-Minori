@@ -136,7 +136,10 @@ pub(crate) fn play_line(audio: &mut dyn AudioBackend, settings: &Settings, keys:
         // 原版回看 L1 和 playVoice 都是带方括号的资源名。
         parse_vol_pan(tail, settings.volume_voice)
     };
-    if !settings.mute_voice && settings.voice_allowed(&file, keys).0 {
+    let (allowed, key) = settings.voice_allowed(&file, keys);
+    if !allowed {
+        log::info!("角色配音已静音（key={}，voice={}），跳过播放", key.as_deref().unwrap_or(""), file);
+    } else if !settings.mute_voice {
         audio.play_voice(&file, volume, pan);
     }
 }
@@ -233,7 +236,7 @@ impl Host for EngineHost {
         self.read_history.borrow_mut().contains(&*self.storage, script, no)
     }
     fn voice_playing(&self) -> bool {
-        self.audio.borrow().voice_playing()
+        !self.settings.borrow().mute_voice && self.audio.borrow().voice_playing()
     }
     fn set_cg_registration(&mut self, enabled: bool) {
         self.register_cg = enabled;
@@ -596,6 +599,21 @@ mod unsupported_script_tests {
             Rc::new(RefCell::new(crate::audio::NullAudio::default())),
             Rc::new(RefCell::new(CgSeen::default())),
             Rc::new(RefCell::new(Settings::default())))
+    }
+
+    #[test]
+    fn actual_stage_is_captured_in_message_and_save() {
+        let scene = Rc::new(RefCell::new(Scene::default()));
+        let mut vm = eden_vm::Vm::new(host(scene),"a", eden_formats::ScriptIr::parse(
+            ".stage front.png bg.png 0 0 left.png 20 right.png 70\n.message 1 v @ test"));
+        vm.step();
+        vm.step();
+        let view = &vm.backlog()[0].view;
+        assert_eq!(view.fg, ["front.png"]);
+        assert_eq!(view.stands.len(),2);
+        let save = vm.save_data();
+        assert_eq!(save.backlog[0].get("CT5"), Some("2"));
+        assert_eq!(save.backlog[0].get("CT6_1"), Some("right.png"));
     }
 
     #[test]

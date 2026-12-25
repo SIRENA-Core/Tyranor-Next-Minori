@@ -815,6 +815,9 @@ mod edition_and_filter_tests {
     }
     #[test]
     fn timed_pause_cancels_auto_until_enabled_again() {
+        let vm = run('e', r".message 1 v @ A\x{load,0,1,dir\a.png}B");
+        assert_eq!(vm.state(), &RunState::AwaitInput);
+        assert_eq!(vm.backlog[0].body, "AB");
         assert_eq!(run('e',r".message 1 v @ A\a\wB").state(), &RunState::AwaitInput);
         assert_eq!(run('e',r".message 1 v @ A\wB\a\v").state(), &RunState::AwaitAutoMessage{wait_voice:true});
     }

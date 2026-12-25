@@ -1,6 +1,6 @@
 use super::super::Vm;
 use crate::host::Host;
-use eden_formats::script::{BodyToken, NodeKind};
+use eden_formats::script::NodeKind;
 pub fn exec<H: Host>(vm: &mut Vm<H>) -> crate::Step {
     let NodeKind::Message(m) = &vm.ir.nodes[vm.pc as usize - 1].kind else {
         return crate::Step::Continue;
@@ -26,6 +26,21 @@ pub fn exec<H: Host>(vm: &mut Vm<H>) -> crate::Step {
     let speaker = m.speaker.as_ref().map(|s| s.token()).unwrap_or_default();
     let mut view = crate::MessageView::capture(&vm.system);
     vm.host.capture_view(&mut view);
+    let body = eden_formats::script::split_inline(&m.body_text()).0;
+    // 行内 load 文件路径里的反斜杠不是消息控制符。
+    let mut auto = false;
+    let mut wait_voice = false;
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        if matches!(c, '\\' | '￥') {
+            match chars.next() {
+                Some('a') => auto = true,
+                Some('w') => auto = false,
+                Some('v') => wait_voice = true,
+                _ => {}
+            }
+        }
+    }
     vm.backlog
         .push(crate::BacklogEntry {
             script: vm.script_name.clone(),
@@ -33,21 +48,9 @@ pub fn exec<H: Host>(vm: &mut Vm<H>) -> crate::Step {
             no: m.no,
             voice,
             speaker,
-            body: eden_formats::script::split_inline(&m.body_text()).0,
+            body,
             view,
         });
-    let mut auto = false;
-    let mut wait_voice = false;
-    for token in &m.body {
-        if let BodyToken::Ctrl(c) = token {
-            match c.as_str() {
-                "\\a" => auto = true,
-                "\\w" => auto = false,
-                "\\v" => wait_voice = true,
-                _ => {}
-            }
-        }
-    }
     vm.state = if auto {
         crate::RunState::AwaitAutoMessage {
             wait_voice,

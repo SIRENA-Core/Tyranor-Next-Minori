@@ -134,7 +134,7 @@ pub mod subdir {
     pub fn auto_rect(i: usize) -> [f32; 4] {
         [AUTO_X[i], AUTO_Y, AUTO_X[i] + AUTO_W, AUTO_Y + AUTO_H]
     }
-    /// 子目录布局的命令号：100+i 普通格，120+i 底部快存格，40+n 页码，60 标签，2/3/4 翻页与返回，
+    /// 子目录布局的命令号：100+i 普通格，120+i 底部自动档格，40+n 页码，60 标签，2/3/4 翻页与返回，
     /// 确认框 200 是、201 否。
     pub fn hit(load: bool, confirm: bool, x: f32, y: f32) -> u8 {
         let inside = |r: [f32; 4]| x >= r[0] && x < r[2] && y >= r[1] && y < r[3];
@@ -447,7 +447,7 @@ impl SaveLoadMenu {
         self.oldest = -1;
         self.selection = -1;
         if self.mode != 0 {
-            self.autos = self.recent_auto_saves(5);
+            self.autos = self.recent_auto_saves(AUTO_SLOTS);
         }
         self.rebuild();
     }
@@ -872,8 +872,12 @@ pub(crate) mod auto_writer {
                 std::fs::create_dir_all(dir)?;
             }
             for (ext, bytes) in [("png", png), ("sav", data)] {
-                let tmp = self.path.with_extension(format!("{ext}.tmp"));
-                if let Err(e) = std::fs::write(&tmp, bytes)
+                use std::io::Write;
+                let tmp = self.path.with_extension(format!("{ext}.{}.tmp", std::process::id()));
+                let mut out = std::fs::File::create_new(&tmp)?;
+                let result = out.write_all(&bytes);
+                drop(out);
+                if let Err(e) = result
                     .and_then(|_| std::fs::rename(&tmp, self.path.with_extension(ext)))
                 {
                     let _ = std::fs::remove_file(tmp);
