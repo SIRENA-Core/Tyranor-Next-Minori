@@ -203,6 +203,7 @@ impl BackgroundCrossFade {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActiveTr {
+    pub speed: u32,
     pub spec: TrSpec,
     pub t: u32,
 }
@@ -1244,11 +1245,13 @@ impl Scene {
             || !old_stage.stands.is_empty()
             || !old_stage.fg_layers.is_empty()
             || old_stage.fg_prefix.is_some();
-        if self.tr.frames > 0 && old_has_content && changed {
+        if self.tr.frames > 0 && old_has_content && changed
+            && (!matches!(self.tr.kind, 1 | 18) || self.tr.mask.is_some()) {
             let duration_ticks = transition_duration_ticks(self.tr.kind, self.tr.frames);
             self.prev_bg = old_stage.bg.clone();
             self.prev_stage = Some(old_stage);
             self.active_tr = Some(ActiveTr {
+                speed: self.tr.frames,
                 spec: TrSpec {
                     kind: self.tr.kind,
                     mask: self.tr.mask.clone(),

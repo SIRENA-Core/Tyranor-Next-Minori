@@ -305,9 +305,9 @@ impl Host for EngineHost {
             Arg::Star | Arg::Int(_) => None,
             Arg::Word(w) => Some(w.clone()),
         };
-        self.scene
-            .borrow_mut()
-            .set_transition(arg_i(&t.kind), mask, arg_i(&t.frames).max(0) as u32);
+        let kind = arg_i(&t.kind);
+        let mask = mask.filter(|name| !matches!(kind, 1 | 18) || self.image_loadable(name));
+        self.scene.borrow_mut().set_transition(kind, mask, arg_i(&t.frames).max(0) as u32);
     }
     fn scroll_vh(&mut self, vertical: bool, a: i64, b: i64) {
         self.scene.borrow_mut().scroll_vh(vertical, a, b);

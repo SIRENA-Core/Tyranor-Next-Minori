@@ -4089,7 +4089,6 @@ impl Engine {
                 .chain(draw.sprites2.iter())
                 .map(|s| s.image.as_str())
                 .chain(draw.effects.iter().map(|effect| effect.image.as_str()))
-                .chain(mask_tr.as_ref().map(|m| m.image.as_str()))
                 .chain(mask_tr.as_ref().map(|m| m.mask.as_str()))
                 .collect();
             self.renderer.prefetch(self.resources.as_ref(), &names);
@@ -4196,7 +4195,6 @@ impl Engine {
             .chain(draw.sprites2.iter())
             .map(|s| s.image.as_str())
             .chain(draw.effects.iter().map(|effect| effect.image.as_str()))
-            .chain(mask_tr.as_ref().map(|m| m.image.as_str()))
             .chain(mask_tr.as_ref().map(|m| m.mask.as_str()))
             .collect();
         self.renderer.prefetch(self.resources.as_ref(), &names);
@@ -4340,58 +4338,24 @@ impl Engine {
             .unwrap_or_else(|| self.scene.borrow().clone());
         let backlog_active = self.backlog.is_some() && !list_backlog;
         let panel_hidden = self.message_panel_hidden || list_backlog;
-        let alpha = scene.transition_alpha();
         let cur_stage = scene.stage_snapshot();
-        if let Some(prev) = &scene.prev_stage {
+        if let (Some(prev), Some(tr)) = (&scene.prev_stage, &scene.active_tr) {
             let same_walk = scene.walk.is_some() && prev.bg == cur_stage.bg;
+            let start = sprites.len();
             self.push_stage_layers(prev, 1.0, sprites, layer_movies, false, same_walk.then_some(&scene));
-            if let Some(tr) = &scene.active_tr {
-                if tr.spec.kind == 1
-                    && tr.spec.mask.is_some()
-                    && cur_stage.stands.is_empty()
-                    && cur_stage.fg_layers.is_empty()
-                    && cur_stage.fg_prefix.is_none()
-                    && cur_stage.bg.is_some()
-                {
-                    *mask_tr = Some(MaskTransitionDraw {
-                        image: cur_stage.bg.as_ref().unwrap().name.clone(),
-                        mask: tr.spec.mask.clone().unwrap(),
-                        rect: [0.0, 0.0, self.logical_w, self.logical_h],
-                        progress: alpha,
-                    });
-                } else {
-                    let (range, fade) = StageFade::compose(
-                        sprites,
-                        alpha,
-                        !cur_stage.stands.is_empty()
-                            || !prev.stands.is_empty()
-                            || !cur_stage.fg_layers.is_empty()
-                            || cur_stage.fg_prefix.is_some(),
-                        |sprites, opacity| {
-                            self.push_stage_layers(
-                                &cur_stage, opacity, sprites, layer_movies, false, Some(&scene),
-                            )
-                        },
-                    );
-                    *stage_fade = fade;
-                    *fg_rotation = scene.rotation.clone().map(|r| (range, r));
-                }
-            }
-        } else if let Some(prev) = &scene.prev_bg {
-            sprites.push(self.bg_sprite(prev));
-            if let Some(cur) = &scene.bg {
-                if let Some(tr) = &scene.active_tr {
-                    if tr.spec.kind == 1 && tr.spec.mask.is_some() {
-                        *mask_tr = Some(MaskTransitionDraw {
-                            image: cur.name.clone(),
-                            mask: tr.spec.mask.clone().unwrap(),
-                            rect: [0.0, 0.0, self.logical_w, self.logical_h],
-                            progress: alpha,
-                        });
-                    } else {
-                        sprites.push(self.bg_sprite_alpha(cur, alpha));
-                    }
-                }
+            let split = sprites.len();
+            let range = self.push_stage_layers(&cur_stage, 1.0, sprites, layer_movies, false, Some(&scene));
+            *fg_rotation = scene.rotation.clone().map(|r| (range, r));
+            *stage_fade = Some(StageFade {
+                old: start..split,
+                new: split..sprites.len(),
+                kind: tr.spec.kind,
+                progress: (u64::from(tr.t) * u64::from(tr.speed) / 10) as u32,
+            });
+            if matches!(tr.spec.kind, 1 | 18) {
+                *mask_tr = tr.spec.mask.clone().map(|mask| MaskTransitionDraw {
+                    mask, rect: [0.0, 0.0, self.logical_w, self.logical_h],
+                });
             }
         } else {
             let range = self.push_stage_layers(
