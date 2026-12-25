@@ -2312,7 +2312,9 @@ mod transition_pixels {
             let mid = sample(1,256,&points);
             assert_eq!((mid[0],mid[2]), (blue, red));
             assert!(mid[1][0].abs_diff(128)<=1 && mid[1][1]==0 && mid[1][2].abs_diff(127)<=1);
-            assert_eq!(sample(0,128,&points)[1], [128,0,128]);
+            let half = sample(0,128,&points)[1];
+            // UNORM 的 127.5 在不同后端可能向任一侧舍入。
+            assert!(half[0].abs_diff(128)<=1 && half[1]==0 && half[2].abs_diff(128)<=1);
             assert_eq!(sample(18,64,&points), [red,red,blue]);
             assert_eq!(sample(18,255,&points), [blue;3]);
             assert_eq!(sample(2,199,&points), [red;3]);

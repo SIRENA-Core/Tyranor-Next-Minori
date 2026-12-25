@@ -2540,6 +2540,7 @@ mod compat_scene_tests {
                 assert!(snow.particles.iter().any(|p| p.velocity[0].signum()==dir));
             }
             for i in 0..3 { assert!(snow.particles.iter().any(|p| p.texture==i)); }
+            snow.particles[0].fixed[1] = 100 << 16; // 隔离重生路径
             let first = snow.particles[0].clone();
             snow.particles[1].fixed[1] = i64::from(h+30) << 16;
             snow.tick();
