@@ -1245,9 +1245,10 @@ impl Scene {
             || !old_stage.stands.is_empty()
             || !old_stage.fg_layers.is_empty()
             || old_stage.fg_prefix.is_some();
-        if self.tr.frames > 0 && old_has_content && changed
+        let duration_ticks = transition_duration_ticks(self.tr.kind, self.tr.frames);
+        if duration_ticks > 0 && old_has_content && changed
             && (!matches!(self.tr.kind, 1 | 18) || self.tr.mask.is_some()) {
-            let duration_ticks = transition_duration_ticks(self.tr.kind, self.tr.frames);
+
             self.prev_bg = old_stage.bg.clone();
             self.prev_stage = Some(old_stage);
             self.active_tr = Some(ActiveTr {
@@ -2195,11 +2196,7 @@ impl Scene {
 /// `kind == 1`（遮罩过渡）满值 512（`0x43cd1d`）→ `ceil(5120 / speed)` ticks。
 /// 例如 `T 0 40` 为 64 ticks（640 ms）、`T 0 30` 为 86 ticks（860 ms）、`T 0 900` 为 3 ticks（30 ms）。
 fn transition_duration_ticks(kind: i64, speed: u32) -> u32 {
-    if speed == 0 {
-        return 0;
-    }
-    let target: u64 = if kind == 1 { 5120 } else { 2560 };
-    target.div_ceil(u64::from(speed)) as u32
+    crate::transition::duration(kind, speed, crate::stage_fx::canvas())
 }
 fn rand_u32() -> u32 {
     use std::cell::Cell;
@@ -2445,6 +2442,18 @@ mod compat_scene_tests {
         assert_eq!((s.resource.as_str(), s.x, s.y_off, s.alpha), ("c", 30, -15, 255));
         scene.char_replace(1, "d", 0, 123);
         assert_eq!(scene.visible_stands()[0].resource, "d");
+    }
+
+    #[test]
+    fn cuts_for_unknown_or_absent_mask() {
+        for kind in [1, 18, 22, -1, 100] {
+            let mut s = Scene::default();
+            s.set_transition(kind, None, 10);
+            for name in ["old", "new"] {
+                s.stage_layers(Some(BgSlot { name: name.into(), win_x: 0, win_y: 0 }), vec![], vec![], None);
+            }
+            assert!(s.active_tr.is_none() && s.prev_stage.is_none());
+        }
     }
 
     #[test]

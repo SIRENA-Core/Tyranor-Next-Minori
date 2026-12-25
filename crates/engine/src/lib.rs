@@ -26,6 +26,7 @@ pub mod saveload;
 pub mod scene;
 pub mod settings;
 pub mod stage_fx;
+mod transition;
 pub mod storage;
 pub mod subdir_ui;
 pub mod ui_derive;

@@ -339,9 +339,10 @@ fn classify_node(kind: &NodeKind) -> Option<(String, SupportStatus, String, Opti
         NodeKind::Transition(t) => {
             let mask_ty = classify_arg(&t.mask);
             let shape = format!("kind={},mask={mask_ty}", t.kind);
-            // Other kinds currently fall back to a dissolve in the renderer.
+            // 2 型缩放为近似，3–13 暂用淡化；未知整数（含 22）按原程序直切。
             let status = match t.kind {
-                Arg::Int(0 | 1) => SupportStatus::Implemented,
+                Arg::Int(2..=13) => SupportStatus::Partial,
+                Arg::Int(_) => SupportStatus::Implemented,
                 _ => SupportStatus::Partial,
             };
             let detail = (status == SupportStatus::Partial).then(|| shape.clone());
@@ -586,10 +587,10 @@ mod tests {
 
     #[test]
     fn reports_fallback_transitions_separately() {
-        let ir = ScriptIr::parse(".transition 0 * 40\n.transition 1 mask.png 30\n.transition 17 * 40");
+        let ir = ScriptIr::parse(".transition 0 * 40\n.transition 1 mask.png 30\n.transition 17 * 40\n.transition 22 * 40\n.transition 2 * 40");
         let mut report = CoverageReport::new("test", "ja");
         report.analyze_script("test.sc", &ir);
-        assert_eq!((report.implemented_lines, report.partial_lines), (2, 1));
+        assert_eq!((report.implemented_lines, report.partial_lines), (4, 1));
     }
 
     #[test]

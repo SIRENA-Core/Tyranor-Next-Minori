@@ -98,6 +98,31 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, @l
     let m = round(textureSample(tex_mask, samp, in.uv).r * 255.0);
     var a = min(p / 256.0, 1.0);
     if kind == 1 { a = clamp(p - m - 1.0, 0.0, 255.0) / 255.0; }
+    if kind == 18 { a = select(0.0, 1.0, 255.0 - m <= p); }
+    // 从逻辑画布坐标映射到离屏纹理，跳过信箱黑边。
+    let span = 1.0 / (size * vec2<f32>(dpdx(in.uv.x), dpdy(in.uv.y)));
+    let origin = (vec2<f32>(1.0) - span) * 0.5;
+    if kind >= 14 && kind <= 17 {
+        let extent = in.color.zw;
+        if all(in.uv < extent) {
+            return textureSampleLevel(tex_new, samp, origin + span * in.uv / extent, 0.0);
+        }
+        if kind == 15 {
+            if all(in.uv >= extent) {
+                let q = (in.uv - extent) / (vec2<f32>(1.0) - extent);
+                return textureSampleLevel(tex_old, samp, origin + span * q, 0.0);
+            }
+            return vec4<f32>(0.0,0.0,0.0,1.0);
+        }
+        return old;
+    }
+    if kind == 2 {
+        // 近似：缺 0x4f5328 比例表及历史帧混合，先用对称线性放大。
+        let zoom = 2.0 - abs(p - 200.0) / 200.0;
+        let q = vec2<f32>(0.5) + (uv - vec2<f32>(0.5)) / zoom;
+        if p < 200.0 { return textureSampleLevel(tex_old, samp, q, 0.0); }
+        return textureSampleLevel(tex_new, samp, q, 0.0);
+    }
     return mix(old, next, a);
 }
 "#;
@@ -1959,7 +1984,7 @@ impl Renderer {
             let missing = matches!(fade.kind, 1 | 18)
                 && !mask_tr.is_some_and(|m| self.textures.contains_key(&m.mask));
             let params = if missing { [0.0, 256.0, 1.0, 1.0] }
-                else { [fade.kind as f32, fade.progress as f32, 1.0, 1.0] };
+                else { crate::transition::params(fade.kind, fade.progress, vp.logical_w, vp.logical_h) };
             verts.extend(Self::quad_verts(vp, rect, [0.0, 0.0, 1.0, 1.0], params));
             (fade, start..verts.len() as u32)
         });
@@ -2288,6 +2313,16 @@ mod transition_pixels {
             assert_eq!((mid[0],mid[2]), (blue, red));
             assert!(mid[1][0].abs_diff(128)<=1 && mid[1][1]==0 && mid[1][2].abs_diff(127)<=1);
             assert_eq!(sample(0,128,&points)[1], [128,0,128]);
+            assert_eq!(sample(18,64,&points), [red,red,blue]);
+            assert_eq!(sample(18,255,&points), [blue;3]);
+            assert_eq!(sample(2,199,&points), [red;3]);
+            assert_eq!(sample(2,200,&points), [blue;3]);
+            // 立绘只占源图下半部，缩放后在上半屏也应看见它。
+            let corners = [(w/4,3*h/8),(3*w/4,3*h/8),(w/4,3*h/4),(3*w/4,3*h/4)];
+            assert_eq!(sample(14,w/2,&corners), [blue,red,red,red]);
+            assert_eq!(sample(15,w/2,&corners), [blue,[0;3],[0;3],red]);
+            assert_eq!(sample(16,h/2,&corners), [blue,blue,red,red]);
+            assert_eq!(sample(17,w/2,&corners), [[0,255,0],red,blue,red]);
         }
     }
 }
