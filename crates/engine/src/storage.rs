@@ -29,6 +29,58 @@ impl StorageBackend for MemoryStorage {
     }
 }
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    replace_file(path, |file| file.write_all(bytes))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn replace_file(path: &std::path::Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
+    let temp = path.with_file_name(format!(".minori-{}-{}-{}.tmp",
+        std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_nanos(), NEXT.fetch_add(1,Ordering::Relaxed)));
+    let mut out = std::fs::File::create_new(&temp)?;
+    let result = write(&mut out).and_then(|_| out.sync_all());
+    drop(out);
+    let result = result.and_then(|_| std::fs::rename(&temp,path));
+    if result.is_err() { let _ = std::fs::remove_file(&temp); }
+    result
+}
+
+/// 写档途中被强制结束会留下 `.minori-*.tmp`；启动时清掉，正式存档不受影响。
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn remove_stale_temps(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".minori-") && name.ends_with(".tmp")
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn stale_temps_are_removed_without_touching_saves() {
+    let dir = std::env::temp_dir().join(format!("minori-stale-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in [".minori-1-2-3.tmp", "eden0001.sav", ".minori-note", "other.tmp"] {
+        std::fs::write(dir.join(name), b"x").unwrap();
+    }
+    remove_stale_temps(&dir);
+    let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    left.sort();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(left, [".minori-note", "eden0001.sav", "other.tmp"]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub struct FileStorage {
     root: std::path::PathBuf,
 }
@@ -61,11 +113,7 @@ impl StorageBackend for FileStorage {
     }
     fn write(&self, key: &str, bytes: &[u8]) -> Result<(), String> {
         let path = self.path(key)?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|error| format!("create {}: {error}", parent.display()))?;
-        }
-        std::fs::write(&path, bytes)
+        atomic_write(&path, bytes)
             .map_err(|error| format!("write {}: {error}", path.display()))
     }
     fn remove(&self, key: &str) -> Result<(), String> {
@@ -95,6 +143,21 @@ mod tests {
             assert!(self.0.starts_with(std::env::temp_dir()));
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+    #[test]
+    fn partial_write_does_not_destroy_previous_bitmap() {
+        use std::io::Write;
+        let root = TestRoot::new();
+        let path = root.0.join("read.tbr");
+        atomic_write(&path, &[128;8192]).unwrap();
+        assert!(replace_file(&path, |file| {
+            file.write_all(&[0])?;
+            Err(std::io::Error::other("interrupted"))
+        }).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), vec![128;8192]);
+        assert_eq!(std::fs::read_dir(&root.0).unwrap().count(),1);
+        atomic_write(&path,&[255;8192]).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), vec![255;8192]);
     }
     #[test]
     fn persisted_data_survives_storage_recreation() {

@@ -134,7 +134,7 @@ pub mod subdir {
     pub fn auto_rect(i: usize) -> [f32; 4] {
         [AUTO_X[i], AUTO_Y, AUTO_X[i] + AUTO_W, AUTO_Y + AUTO_H]
     }
-    /// 子目录布局的命令号：100+i 普通格，120+i 底部快存格，40+n 页码，60 标签，2/3/4 翻页与返回，
+    /// 子目录布局的命令号：100+i 普通格，120+i 底部自动档格，40+n 页码，60 标签，2/3/4 翻页与返回，
     /// 确认框 200 是、201 否。
     pub fn hit(load: bool, confirm: bool, x: f32, y: f32) -> u8 {
         let inside = |r: [f32; 4]| x >= r[0] && x < r[2] && y >= r[1] && y < r[3];
@@ -329,9 +329,12 @@ pub struct SaveLoadMenu {
     pub family: UiFamily,
     /// 子目录界面族（`saveload/` 下的整屏素材）。
     pub subdir: bool,
-    /// 子目录读档页底部：最近的菜单快存（文件名主干，如 `edenPM0003`）。
+    /// 子目录读档页底部：独立的自动存档。
     pub autos: Vec<(String, SaveSlot)>,
-    /// 读档目标是底部快存格时的文件名主干。
+    quick: Vec<String>,
+    quick_offset: usize,
+    /// 自动档或菜单快存的文件名主干，不能按当前格号反推。
+
     pub pending_file: Option<String>,
     /// 子目录界面的确认框：(种类, 命令号)。
     pub confirm: Option<(dlg::Kind, u8)>,
@@ -406,6 +409,8 @@ impl SaveLoadMenu {
             family: UiFamily::Standard,
             subdir: false,
             autos: Vec::new(),
+            quick: Vec::new(),
+            quick_offset: 0,
             pending_file: None,
             confirm: None,
             save_comment_request: None,
@@ -416,7 +421,64 @@ impl SaveLoadMenu {
         m.rebuild();
         m
     }
+    fn quick_page(&self) -> bool {
+        self.mode != 0 && self.page == if self.subdir { subdir::QUICK_PAGE } else { 0 }
+    }
+
+    fn quick_name(&self, i: usize) -> Option<&str> {
+        if !self.quick_page() { return None; }
+        self.quick.get(self.quick_offset + i).map(String::as_str)
+    }
+
+    fn load_target(&mut self, i: usize) {
+        if let Some(stem) = self.quick_name(i) {
+            self.pending_file = Some(stem.to_owned());
+        } else {
+            self.pending = Some(self.abs_of(i));
+        }
+        self.state = 2;
+    }
+
+    pub fn can_turn(&self, dir: i32) -> bool {
+        let (min, max) = self.page_bounds();
+        let extra = self.quick_page() && if (dir > 0) == self.subdir {
+            self.quick_offset + self.per_page() < self.quick.len()
+        } else { self.quick_offset != 0 };
+        extra || if dir > 0 { self.page < max } else { self.page > min }
+    }
+
     pub fn rebuild(&mut self) {
+        if self.quick_page() {
+            let dir = crate::engine::Engine::save_dir();
+            let probe_name = |stem: &str| probe_path(dir.join(format!("{stem}.sav")), self.storage.as_deref(), stem);
+            if self.quick.is_empty() {
+                let mut files = (1..=100).map(|n| format!("edenPM{n:04}"))
+                    .chain((0..10).map(|n| format!("eden{n:04}")))
+                    .filter_map(|name| {
+                        let slot = probe_name(&name);
+                        slot.exists.then_some((slot.mtime, name))
+                    }).collect::<Vec<_>>();
+                files.sort_by(|a,b| b.0.cmp(&a.0));
+                self.quick = files.into_iter().map(|(_,name)| name).collect();
+                // 经典布局没有独立的自动档栏，追加到所有快存之后，不能挤掉旧档。
+                if !self.subdir {
+                    let autos = self.recent_auto_saves(AUTO_SLOTS);
+                    self.quick.extend(autos.into_iter().map(|(stem, _)| stem));
+                }
+            }
+            self.slots = (0..self.per_page()).map(|i| {
+                if let Some(stem) = self.quick_name(i) {
+                    let mut slot = probe_name(stem);
+                    if stem.starts_with("edenAuto") {
+                        slot.comment = format!("[Auto] {}", slot.comment);
+                    }
+                    return slot;
+                }
+                SaveSlot { exists:false, timestamp:String::new(), comment:String::new(), mtime:None, thumb:PathBuf::new() }
+            }).collect();
+            return;
+        }
+        self.quick_offset = 0;
         if self.subdir {
             self.slots = (0..subdir::PER_PAGE)
                 .map(|i| probe(subdir::abs(self.page, i), self.storage.as_deref()))
@@ -427,9 +489,11 @@ impl SaveLoadMenu {
             .map(|i| probe(self.page * 10 + i, self.storage.as_deref()))
             .collect();
     }
-    /// 切到子目录界面族：每页 8 格，读档页先翻到最新存档所在页，并列出底部快存。
+    /// 切到子目录界面族：每页 8 格，底部另列自动档。
     pub fn use_subdir(&mut self) {
         self.subdir = true;
+        self.quick.clear();
+        self.quick_offset = 0;
         let newest_abs = (0..subdir::MAX_ABS)
             .filter_map(|abs| {
                 let s = probe(abs, self.storage.as_deref());
@@ -447,15 +511,15 @@ impl SaveLoadMenu {
         self.oldest = -1;
         self.selection = -1;
         if self.mode != 0 {
-            self.autos = self.recent_quick_saves(5);
+            self.autos = self.recent_auto_saves(AUTO_SLOTS);
         }
         self.rebuild();
     }
-    /// 菜单快存 `edenPM####.sav`，按修改时间从新到旧。
-    fn recent_quick_saves(&self, limit: usize) -> Vec<(String, SaveSlot)> {
-        let mut found: Vec<(Option<SystemTime>, String, SaveSlot)> = (1..=100)
+    /// 自动存档，按修改时间从新到旧。
+    fn recent_auto_saves(&self, limit: usize) -> Vec<(String, SaveSlot)> {
+        let mut found: Vec<(Option<SystemTime>, String, SaveSlot)> = (1..=AUTO_SLOTS)
             .filter_map(|n| {
-                let stem = format!("edenPM{n:04}");
+                let stem = auto_stem(n);
                 let path = crate::engine::Engine::save_dir().join(format!("{stem}.sav"));
                 let slot = probe_path(path, self.storage.as_deref(), &stem);
                 slot.exists.then(|| (slot.mtime, stem, slot))
@@ -483,6 +547,22 @@ impl SaveLoadMenu {
     }
     pub fn turn_page(&mut self, dir: i32) {
         let (min, max) = self.page_bounds();
+        if self.quick_page() {
+            let outward = (dir > 0) == self.subdir;
+            if outward && self.quick_offset + self.per_page() < self.quick.len() {
+                self.quick_offset += self.per_page();
+            } else if !outward && self.quick_offset > 0 {
+                self.quick_offset -= self.per_page();
+            } else if outward {
+                return;
+            } else {
+                self.jump_page((self.page as i32 + dir) as usize);
+                return;
+            }
+            self.selection = -1;
+            self.rebuild();
+            return;
+        }
         let target = self.page as i32 + dir;
         if target >= min as i32 && target <= max as i32 {
             self.page = target as usize;
@@ -577,7 +657,12 @@ impl SaveLoadMenu {
                 if self.selection >= 0 {
                     let i = self.selection as usize;
                     if self.slots.get(i).is_some_and(|s| s.exists) {
-                        self.pending_delete = Some(self.page * 10 + i);
+                        // 菜单档不得误删同格的旧编号档。
+                        if let Some(name) = self.quick_name(i) {
+                            self.pending_delete = name.strip_prefix("eden").and_then(|s| s.parse().ok());
+                        } else {
+                            self.pending_delete = Some(self.page * 10 + i);
+                        }
                     }
                 }
             }
@@ -592,8 +677,7 @@ impl SaveLoadMenu {
                         self.save_comment_request = Some(abs);
                         self.awaiting_save_comment = true;
                     } else {
-                        self.pending = Some(abs);
-                        self.state = 2;
+                        self.load_target(i);
                     }
                 }
             }
@@ -614,8 +698,7 @@ impl SaveLoadMenu {
                             }
                         }
                         (_, t) if (100..108).contains(&t) => {
-                            self.pending = Some(self.abs_of(usize::from(t - 100)));
-                            self.state = 2;
+                            self.load_target(usize::from(t - 100));
                         }
                         _ => {}
                     }
@@ -727,6 +810,8 @@ impl SaveLoadMenu {
                 newest = abs as i32;
             }
         }
+        self.quick.clear();
+        self.quick_offset = 0;
         self.oldest = oldest;
         self.newest = newest;
         self.rebuild();
@@ -777,5 +862,232 @@ mod layout_tests {
         assert_eq!(hit_cmd_for(UiFamily::Hd, 450.0, 650.0), 2);
         assert_eq!(hit_cmd_for(UiFamily::Hd, 700.0, 650.0), 4);
         assert_eq!(hit_cmd_for(UiFamily::Hd, 300.0, 650.0), 5);
+    }
+}
+
+pub(crate) const AUTO_SLOTS: usize = subdir::AUTO_X.len();
+pub(crate) fn auto_stem(slot: usize) -> String {
+    format!("edenAuto{slot:04}")
+}
+
+#[derive(Default)]
+pub(crate) struct AutoSlots(usize);
+impl AutoSlots {
+    pub fn next(&mut self, dir: &std::path::Path, storage: Option<&dyn StorageBackend>) -> String {
+        if self.0 == 0 {
+            // 重新启动后先补空位，满时替换最旧的自动档。
+            self.0 = (1..=AUTO_SLOTS)
+                .min_by_key(|&i| {
+                    let name = format!("{}.sav", auto_stem(i));
+                    if let Some(store) = storage {
+                        return store
+                            .read(&format!("saves/{name}"))
+                            .ok()
+                            .flatten()
+                            .map(|_| SystemTime::UNIX_EPOCH);
+                    }
+                    dir.join(name).metadata().and_then(|m| m.modified()).ok()
+                })
+                .unwrap_or(1);
+        }
+        auto_stem(self.0)
+    }
+    pub fn accepted(&mut self) {
+        self.0 = self.0 % AUTO_SLOTS + 1;
+    }
+}
+
+#[test]
+fn automatic_slots_never_alias_menu_or_manual_slots() {
+    let mut slots = AutoSlots::default();
+    let storage = crate::storage::MemoryStorage::default();
+    let names: Vec<_> = (0..6)
+        .map(|_| {
+            let stem = slots.next(std::path::Path::new(""), Some(&storage));
+            // 拒绝提交（例如队列已满）后重试仍是同一格。
+            assert_eq!(stem,slots.next(std::path::Path::new(""), Some(&storage)));
+            slots.accepted();
+            stem
+        })
+        .collect();
+    assert_eq!(names[0], names[5]);
+    assert_eq!(
+        names.iter().collect::<std::collections::HashSet<_>>().len(),
+        5
+    );
+    assert!(names.iter().all(|n| n.starts_with("edenAuto")));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod auto_writer {
+    use super::*;
+    pub struct Job {
+        pub path: PathBuf,
+        pub file: eden_formats::SaveFile,
+        pub port: bool,
+        pub pixels: Vec<u8>,
+    }
+    pub fn preview(image: Option<&crate::vfs::Image>) -> Vec<u8> {
+        let mut bytes = vec![0; 100 * 57 * 4];
+        for (i, p) in bytes.chunks_exact_mut(4).enumerate() {
+            p[3] = 255;
+            if let Some(img) = image {
+                let x = i % 100 * img.w as usize / 100;
+                let y = i / 100 * img.h as usize / 57;
+                let pos = (y * img.w as usize + x) * 4;
+                if let Some(src) = img.rgba.get(pos..pos + 4) {
+                    p.copy_from_slice(src);
+                }
+            }
+        }
+        bytes
+    }
+    impl Job {
+        pub fn encode(&self) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+            let mut thumb = Vec::new();
+            {
+                let mut enc = png::Encoder::new(&mut thumb, 100, 57);
+                enc.set_color(png::ColorType::Rgba);
+                enc.set_depth(png::BitDepth::Eight);
+                enc.write_header()?.write_image_data(&self.pixels)?;
+            }
+            let data = if self.port {
+                eden_formats::write_port_sav(&self.file)
+            } else {
+                eden_formats::write_sav(&self.file)
+            };
+            Ok((data, thumb))
+        }
+        fn write(self) -> anyhow::Result<()> {
+            let (data, png) = self.encode()?;
+            if let Some(dir) = self.path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            for (ext, bytes) in [("png", png), ("sav", data)] {
+                crate::storage::atomic_write(&self.path.with_extension(ext), &bytes)?;
+            }
+            Ok(())
+        }
+    }
+
+    use std::sync::mpsc::{self, Receiver, SyncSender};
+    use std::time::{Duration, Instant};
+
+    struct Worker {
+        send: SyncSender<Job>,
+        done: Receiver<()>,
+        join: std::thread::JoinHandle<()>,
+        pending: usize,
+    }
+    #[derive(Default)]
+    pub struct Queue(Option<Worker>);
+    impl Queue {
+        pub fn submit(&mut self, job: Job) -> anyhow::Result<()> {
+            if self.0.is_none() {
+                let (send, rx) = mpsc::sync_channel::<Job>(2);
+                let (ack, done) = mpsc::channel();
+                let join = std::thread::Builder::new().name("auto-save".into()).spawn(move || {
+                    for job in rx {
+                        if let Err(e) = job.write() { log::warn!("自动存档写入失败: {e}"); }
+                        let _ = ack.send(());
+                    }
+                })?;
+                self.0 = Some(Worker { send, done, join, pending: 0 });
+            }
+            let w = self.0.as_mut().unwrap();
+            while w.done.try_recv().is_ok() { w.pending -= 1; }
+            w.send.try_send(job).map_err(|e| anyhow::anyhow!("{e}"))?;
+            w.pending += 1;
+            Ok(())
+        }
+
+        pub fn flush(&mut self, budget: Duration) -> bool {
+            let Some(w) = self.0.as_mut() else { return true };
+            let start = Instant::now();
+            while w.pending > 0 {
+                if w.done.recv_timeout(budget.saturating_sub(start.elapsed())).is_err() {
+                    return false;
+                }
+                w.pending -= 1;
+            }
+            true
+        }
+
+        pub fn finish(&mut self) {
+            if let Some(w) = self.0.take() {
+                drop(w.send);
+                if w.join.join().is_err() { log::warn!("自动存档线程异常终止"); }
+            }
+        }
+    }
+    impl Drop for Queue {
+        fn drop(&mut self) { self.finish(); }
+    }
+
+    #[test]
+    fn stalled_worker_times_out_and_exit_drains_accepted_work() {
+        let (send, rx) = mpsc::sync_channel(1);
+        let (ack, done) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let join = std::thread::spawn(move || {
+            wait.recv().unwrap();
+            for _ in rx { ack.send(()).unwrap(); }
+        });
+        let mut queue = Queue(Some(Worker { send, done, join, pending: 0 }));
+        let job = || Job { path: PathBuf::new(),file: Default::default(),port:false,pixels:vec![] };
+        queue.submit(job()).unwrap();
+        assert!(queue.submit(job()).is_err());
+        assert!(!queue.flush(Duration::from_millis(2)));
+        release.send(()).unwrap();
+        assert!(queue.flush(Duration::from_secs(2)));
+        queue.submit(job()).unwrap();
+        queue.finish();
+        assert!(queue.0.is_none());
+    }
+
+    #[test]
+    fn write_error_returns_without_panicking() {
+        let bad = Job {
+            path: PathBuf::from("\0").join("edenAuto0001.sav"),
+            file: Default::default(),
+            port: false,
+            pixels: preview(None),
+        };
+        assert!(bad.write().is_err());
+    }
+}
+
+#[test]
+fn quick_pages_route_menu_numbered_and_auto_files_separately() {
+    let store = crate::storage::MemoryStorage::shared();
+    let mut file = eden_formats::SaveFile::default();
+    file.body.variables.push(("script_Pointer".into(),"1".into()));
+    for stem in (1..=10).map(|n|format!("edenPM{n:04}")).chain(["eden0009".into(),auto_stem(1)]) {
+        store.write(&format!("saves/{stem}.sav"), &eden_formats::write_port_sav(&file)).unwrap();
+        store.write(&format!("saves/{stem}.png"), &[1]).unwrap();
+    }
+    for sub in [false,true] {
+        let mut menu = SaveLoadMenu::open_with_storage(1,0,true,store.clone());
+        if sub { menu.use_subdir(); }
+        assert_eq!(menu.quick.len(), if sub { 11 } else { 12 });
+        menu.selection = 0;
+        menu.confirm();
+        if sub { menu.confirm(); }
+        assert_eq!(menu.pending_file.as_deref(),Some("edenPM0001"));
+        assert!(menu.pending.is_none());
+        menu.turn_page(if sub {1} else {-1});
+        assert_eq!(menu.quick_name(10-menu.per_page()),Some("eden0009"));
+        if sub {
+            menu.command(120);
+            menu.confirm();
+            assert_eq!(menu.pending_file.as_deref(),Some("edenAuto0001"));
+        } else {
+            assert!(menu.slots[1].comment.starts_with("[Auto]"));
+            menu.selection = 1;
+            menu.command(5);
+            assert!(menu.pending_delete.is_none());
+            menu.confirm();
+            assert_eq!(menu.pending_file.as_deref(),Some("edenAuto0001"));
+        }
     }
 }

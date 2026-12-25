@@ -3,6 +3,7 @@ fn object_store_key(key: &str) -> Result<(&'static str, String), String> {
     match key {
         "settings.tsv" => Ok(("settings", "current".into())),
         "system.dat" => Ok(("progress", "current".into())),
+        k if k.starts_with("read-") && k.ends_with(".tbr") => Ok(("readflags", k.into())),
         "readflags.bin" => Ok(("readflags", "current".into())),
         "cgseen.tsv" => Ok(("cgseen", "current".into())),
         key if key.starts_with("saves/") && key.len() > "saves/".len() => {
@@ -16,6 +17,7 @@ fn public_key(store: &str, key: &str) -> Option<String> {
     match (store, key) {
         ("settings", "current") => Some("settings.tsv".into()),
         ("progress", "current") => Some("system.dat".into()),
+        ("readflags", k) if k.starts_with("read-") && k.ends_with(".tbr") => Some(k.into()),
         ("readflags", "current") => Some("readflags.bin".into()),
         ("cgseen", "current") => Some("cgseen.tsv".into()),
         ("saves", key) => Some(format!("saves/{key}")),

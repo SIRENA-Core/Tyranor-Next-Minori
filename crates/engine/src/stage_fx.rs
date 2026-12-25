@@ -273,6 +273,73 @@ impl EffectCutin {
     }
 }
 
+// ---------------------------------------------------------------- .effect Rain
+
+/// `.effect Rain`（先行篇 0x421c50 / 0x421da0 / 0x421e80）：200 条 1 像素斜线，无参数。
+/// 线段从 (x, y) 到 (x+dx, y+dy)，每个 tick 移动两倍 (dx, dy)，出右边或底边后从顶端重生。
+#[derive(Debug, Clone, PartialEq)]
+pub struct RainEffect {
+    pub drops: Vec<RainDrop>,
+    /// 淡入淡出 0..=256；每个 tick 加减「累计 tick / 4」，雨滴重生时才取用。
+    level: i32,
+    acc: i32,
+    pub fading: bool,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct RainDrop {
+    pub x: i32,
+    pub y: i32,
+    pub dx: i32,
+    pub dy: i32,
+    pub alpha: i32,
+}
+/// 线条颜色（0x4221b7 的 0xffebeb 交换红蓝后写入）。
+pub const RAIN_COLOR: [f32; 3] = [235.0 / 255.0, 235.0 / 255.0, 1.0];
+
+impl RainEffect {
+    pub fn new() -> Self {
+        let drops = (0..200).map(|_| RainDrop::spawn(false, 0)).collect();
+        RainEffect { drops, level: 0, acc: 0, fading: false }
+    }
+    /// 前进一个 tick；返回 false 表示淡出结束、可以移除。
+    pub fn tick(&mut self) -> bool {
+        self.acc += 1;
+        let step = self.acc >> 2;
+        self.level = if self.fading { self.level - step } else { (self.level + step).min(256) };
+        let (w, h) = canvas();
+        for d in &mut self.drops {
+            let (x, y) = (d.x + d.dx * 2, d.y + d.dy * 2);
+            if x < w && y < h {
+                (d.x, d.y) = (x, y);
+            } else {
+                *d = RainDrop::spawn(true, self.level.max(0));
+            }
+        }
+        !(self.fading && self.level < 1)
+    }
+}
+impl Default for RainEffect {
+    fn default() -> Self { Self::new() }
+}
+impl RainDrop {
+    fn spawn(top: bool, level: i32) -> Self {
+        let (w, h) = canvas();
+        let x = rand() % (w + 100) - 100;
+        let y = if top { 0 } else { rand() % h };
+        let dy = rand() % 200 + 30;
+        let dx = rand() % (dy / 10);
+        RainDrop { x, y, dx, dy, alpha: ((rand() & 0x7f) + 0x20) * level / 256 }
+    }
+    /// 近乎竖直的斜线拆成逐列的 1 像素宽竖条：[x, y, 高]。
+    pub fn runs(&self) -> impl Iterator<Item = [i32; 3]> + '_ {
+        let n = self.dx + 1;
+        (0..n).map(move |i| {
+            let (top, bottom) = ((self.dy + 1) * i / n, (self.dy + 1) * (i + 1) / n);
+            [self.x + i, self.y + top, bottom - top]
+        })
+    }
+}
+
 // ---------------------------------------------------------------- .effect Snow2*
 
 /// `.effect Snow2|Snow2H|Snow2HR <前缀> <数量> <速度>`（ef first 0x50b540 / 0x5428e0 / 0x5424f0，
@@ -280,7 +347,7 @@ impl EffectCutin {
 /// - `Snow2` 竖直下落，`Snow2H` 向右横飞，`Snow2HR` 是 `Snow2H` 上下左右镜像。
 /// - 数量是目标粒子数：每帧最多新增一个（新粒子随机出现在画面内并从透明渐显），
 ///   减少时等粒子飞出画面再减。
-/// - 速度的绝对值决定主方向速度 `(|v|*256 + rand)/65536` 像素/毫秒，负数每帧清空画布，
+/// - 速度的绝对值决定主方向速度 `(|v|*256 + rand)/65536` 像素/10 ms tick，负数每帧清空画布，
 ///   非负时画布不清空、每帧 alpha 减 0x30，留下拖尾。
 /// - 同名、同前缀、同速度再次执行时只改数量。
 #[derive(Debug, Clone, PartialEq)]
@@ -296,8 +363,6 @@ pub struct Snow2Effect {
     pub alpha: i32,
     acc: i64,
     pub fading: bool,
-    clock: MsClock,
-    pending_ms: i64,
     /// 拖尾模式下留在画布上的旧印记：(图层档, x, y, alpha)。
     pub stamps: Vec<(u8, i32, i32, i32)>,
 }
@@ -336,8 +401,6 @@ impl Snow2Effect {
             alpha: 0,
             acc: 0,
             fading: false,
-            clock: MsClock::default(),
-            pending_ms: 0,
             stamps: Vec::new(),
         })
     }
@@ -435,12 +498,8 @@ impl Snow2Effect {
     }
     /// 前进一个 tick；返回 false 表示淡出结束、可以移除。
     pub fn tick(&mut self) -> bool {
-        self.pending_ms += self.clock.advance();
-        // 原程序：与上次相隔不足一帧不更新，超过 20ms 按一帧算。
-        if self.pending_ms < 16 {
-            return true;
-        }
-        let dt = std::mem::take(&mut self.pending_ms).min(20);
+        // sppl1 0x42fd67 → 0x42fe91：传入的是 100 Hz 计数差。
+        let dt = 1;
         if self.trails {
             for stamp in &mut self.stamps {
                 stamp.3 -= 0x30;
@@ -745,6 +804,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rain_fades_in_through_respawns_and_covers_each_line_once() {
+        let mut rain = RainEffect::new();
+        assert_eq!(rain.drops.len(), 200);
+        assert!(rain.drops.iter().all(|d| d.alpha == 0));
+        for d in &rain.drops {
+            let runs: Vec<_> = d.runs().collect();
+            assert_eq!(runs.iter().map(|r| r[2]).sum::<i32>(), d.dy + 1);
+            assert_eq!(runs.last().unwrap()[0], d.x + d.dx);
+        }
+        for _ in 0..200 { assert!(rain.tick()); }
+        assert!(rain.drops.iter().all(|d| (32..160).contains(&d.alpha)));
+        rain.fading = true;
+        assert!((0..200).any(|_| !rain.tick()));
+    }
+    #[test]
     fn walking_layers_have_independent_speeds() {
         let mut w = WalkScroll::new(60, -2);
         for _ in 0..100 {
@@ -900,18 +974,39 @@ mod tests {
     }
 
     #[test]
+    fn snow2_uses_one_motion_unit_per_vm_tick() {
+        set_canvas(800, 600);
+        for name in ["Snow2", "Snow2H", "Snow2HR"] {
+            let mut s = Snow2Effect::new(name, "p", 1, 32).unwrap();
+            let mut p = s.spawn(false);
+            p.fx = 100 << 16;
+            p.fy = 100 << 16;
+            p.dir = true;
+            p.vx = 123;
+            p.vy = 456;
+            s.particles.push(p);
+            for tick in 1..=16 {
+                s.tick();
+                let p = &s.particles[0];
+                assert_eq!((p.fx, p.fy), ((100 << 16) + 123*tick, (100 << 16) + 456*tick));
+            }
+            assert_eq!(s.alpha, 1);
+        }
+    }
+
+    #[test]
     fn snow2_ramps_count_and_fades_out() {
         set_canvas(800, 600);
         let mut s = Snow2Effect::new("Snow2H", "p", 10, -32).unwrap();
         assert!(s.horizontal && !s.mirrored && !s.trails);
-        for _ in 0..80 {
+        for _ in 0..110 {
             assert!(s.tick());
         }
         assert_eq!(s.particles.len(), 10);
         assert_eq!(s.alpha, 256);
         assert!(s.particles.iter().all(|p| p.tier <= 2));
         s.target = 3;
-        for _ in 0..600 {
+        for _ in 0..12000 {
             s.tick();
         }
         assert_eq!(s.particles.len(), 3);

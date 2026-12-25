@@ -25,6 +25,9 @@ pub struct EngineHost {
     pub settings: Rc<RefCell<Settings>>,
     pub read_history: Rc<RefCell<ReadHistory>>,
     pub storage: Rc<dyn StorageBackend>,
+    pub(crate) inline: crate::inline_ops::Timeline,
+    register_cg: bool,
+    pending_read: Option<(String, u32)>,
     pub strict_mode: bool,
     pub voice_keys: Rc<Vec<String>>,
 }
@@ -64,6 +67,9 @@ impl EngineHost {
             settings,
             read_history,
             storage,
+            inline: Default::default(),
+            register_cg: true,
+            pending_read: None,
             strict_mode: strict_mode_from_env(),
             voice_keys: Rc::new(Vec::new()),
         }
@@ -72,12 +78,9 @@ impl EngineHost {
         self.voice_keys = voice_keys;
         self
     }
-    fn persist_read_history(&self) {
-        if let Err(error) = self
-            .storage
-            .write("readflags.bin", &self.read_history.borrow().to_bytes())
-        {
-            log::warn!("已读表持久化失败: {error}");
+    fn finish_read(&mut self) {
+        if let Some((script, no)) = self.pending_read.take() {
+            self.read_history.borrow_mut().mark(&*self.storage, &script, no);
         }
     }
     fn persist_cg_seen(&self) {
@@ -117,40 +120,37 @@ impl EngineHost {
             .borrow_mut()
             .start_effect_cutin(crate::stage_fx::EffectCutin::new(&image, w, h, hold, speed));
     }
-    fn play_voice_resolved(&mut self, name: &str) {
-        self.audio.borrow_mut().stop_voice();
-        let tail = name.rsplit('\\').next().unwrap_or(name);
-        let s = self.settings.borrow();
-        let (allowed, matched_key) = s.voice_allowed(tail, &self.voice_keys);
-        if !allowed {
-            log::info!(
-                "角色配音已静音（key={}，voice={}），跳过播放",
-                matched_key.as_deref().unwrap_or(""),
-                tail
-            );
-            return;
-        }
-        let (resolved, vol, pan) = parse_vol_pan(tail, s.volume_voice);
-        let mute = s.mute_voice;
-        drop(s);
-        if !mute {
-            self.audio.borrow_mut().play_voice(&resolved, vol, pan);
-        }
+    fn play_voice_resolved(&mut self, name: &str, coords: &[i32]) {
+        play_line(&mut *self.audio.borrow_mut(), &self.settings.borrow(), &self.voice_keys, name, coords);
+    }
+}
+
+pub(crate) fn play_line(audio: &mut dyn AudioBackend, settings: &Settings, keys: &[String],
+                        name: &str, coords: &[i32]) {
+    audio.stop_voice();
+    let tail = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let (file, volume, pan) = if let Some(v) = coords.first() {
+        (tail.to_owned(), settings.volume_voice * i64::from((*v).clamp(0, 100)) / 100,
+         coords.get(1).copied().unwrap_or(0).clamp(-100, 100))
+    } else {
+        // 原版回看 L1 和 playVoice 都是带方括号的资源名。
+        parse_vol_pan(tail, settings.volume_voice)
+    };
+    let (allowed, key) = settings.voice_allowed(&file, keys);
+    if !allowed {
+        log::info!("角色配音已静音（key={}，voice={}），跳过播放", key.as_deref().unwrap_or(""), file);
+    } else if !settings.mute_voice {
+        audio.play_voice(&file, volume, pan);
+    }
+}
+impl Drop for EngineHost {
+    fn drop(&mut self) {
+        self.finish_script();
     }
 }
 impl Host for EngineHost {
     fn message(&mut self, msg: &Message, is_read: bool) {
-        let previous = self
-            .scene
-            .borrow()
-            .message
-            .as_ref()
-            .map(|message| message.message_no);
-        if let Some(previous) = previous.filter(|&no| no != msg.no) {
-            self.read_history.borrow_mut().mark(previous);
-            self.persist_read_history();
-        }
-        let body = msg.body_text();
+        let body = self.inline.start(&msg.body_text(), &mut self.scene.borrow_mut());
         let visible = crate::render::text::visible_chars(&body);
         let speaker = msg.speaker.as_ref().map(|s| s.token());
         let voice = msg.voice.as_ref().map(|v| v.name.clone());
@@ -185,21 +185,67 @@ impl Host for EngineHost {
         }
         drop(scene);
         if let Some(v) = &msg.voice {
-            self.play_voice_resolved(&v.name);
+            self.play_voice_resolved(&v.name, &v.coords);
         }
     }
     fn message_complete(&self) -> bool {
         self.scene.borrow().message.as_ref().is_none_or(MessageState::done)
     }
-    fn message_is_read(&self, message_no: u32) -> bool {
-        self.read_history.borrow().contains(message_no)
+    fn capture_view(&self, view: &mut eden_vm::MessageView) {
+        let live = self.scene.borrow();
+        let settled = self.inline.settled(&live);
+        let s = settled.as_ref().unwrap_or(&live);
+        view.panel_resource = s.panel_override.clone().unwrap_or_default();
+        view.tr_resource = s.tr.mask.clone().unwrap_or_default();
+        view.tr_method = s.tr.kind.to_string();
+        view.fg = s.fg_prefix.iter().chain(&s.fg_layers)
+            .map(|name| crate::image_fx::base_name(name).to_owned()).collect();
+        view.fg_x = s.fg_x.to_string();
+        view.fg_y = s.fg_y.to_string();
+        view.stands = s.visible_stands().into_iter().filter(|st| st.visible)
+            .map(|st| eden_vm::ViewStand {
+                resource: crate::image_fx::base_name(&st.resource).to_owned(),
+                x: st.x, y_off: st.y_off, z: st.z, alpha: st.alpha,
+            }).collect();
+        view.panel_fade = view.stands.len().to_string();
+        if let Some(f) = &s.firefly {
+            if f.fading_out {
+                view.eff_name = "end".into();
+            } else {
+                view.eff_name = "Firefly".into();
+                view.eff_resource = f.prefix.clone();
+                view.eff_count = f.max_count.to_string();
+                view.eff_speed = f.base_life.to_string();
+            }
+        }
+    }
+    fn finish_message(&mut self) {
+        self.inline.advance(&mut self.scene.borrow_mut(), true);
+    }
+    fn finish_script(&mut self) {
+        self.finish_read();
+        self.read_history.borrow_mut().flush(&*self.storage);
+    }
+    fn message_is_read(&mut self, script: &str, no: u32) -> bool {
+        if self.pending_read.as_ref().is_none_or(|(s, n)| s != script || *n != no) {
+            self.finish_read();
+            self.pending_read = Some((script.to_owned(), no));
+            // 跨脚本同号不能当成续行。
+            if self.scene.borrow().message.as_ref().is_some_and(|m| m.message_no == no) {
+                self.scene.borrow_mut().message = None;
+            }
+        }
+        self.read_history.borrow_mut().contains(&*self.storage, script, no)
     }
     fn voice_playing(&self) -> bool {
-        self.audio.borrow().voice_playing()
+        !self.settings.borrow().mute_voice && self.audio.borrow().voice_playing()
+    }
+    fn set_cg_registration(&mut self, enabled: bool) {
+        self.register_cg = enabled;
     }
     fn stage(&mut self, s: &Stage) {
-        let mut seen_changed = false;
-        {
+        if self.register_cg {
+            let mut seen_changed = false;
             let mut seen = self.cg_seen.borrow_mut();
             let bg_name = s.file.to_string();
             if !bg_name.is_empty() && bg_name != "*" {
@@ -240,6 +286,8 @@ impl Host for EngineHost {
             CharCmd::Load { id, file, position } => scene.char_load_ex(*id, file, *position),
             CharCmd::Pos { id, x, y } => scene.char_pos(*id, *x, *y),
             CharCmd::Keep { id } => scene.char_keep(*id),
+            CharCmd::Order { id, z } => scene.char_order(*id, *z),
+            CharCmd::Clear { from, to } => scene.char_clear(*from, *to),
             CharCmd::Order2 { id, z } => scene.char_order2(*id, *z),
             CharCmd::Available { id } => scene.char_available(*id),
             CharCmd::BlendRate { target, rate } => scene.char_blendrate(target, *rate),
@@ -261,9 +309,9 @@ impl Host for EngineHost {
             Arg::Star | Arg::Int(_) => None,
             Arg::Word(w) => Some(w.clone()),
         };
-        self.scene
-            .borrow_mut()
-            .set_transition(arg_i(&t.kind), mask, arg_i(&t.frames).max(0) as u32);
+        let kind = arg_i(&t.kind);
+        let mask = mask.filter(|name| !matches!(kind, 1 | 18) || self.image_loadable(name));
+        self.scene.borrow_mut().set_transition(kind, mask, arg_i(&t.frames).max(0) as u32);
     }
     fn scroll_vh(&mut self, vertical: bool, a: i64, b: i64) {
         self.scene.borrow_mut().scroll_vh(vertical, a, b);
@@ -292,6 +340,7 @@ impl Host for EngineHost {
                 }
             }
             "Firefly" => {
+                self.scene.borrow_mut().end_effect();
                 let prefix = e
                     .name2
                     .as_ref()
@@ -304,6 +353,7 @@ impl Host for EngineHost {
             }
             // ef first 0x50be70 / latter 0x46002d：固定 50 个粒子，参数不读。
             "Snow" | "SnowH" => self.scene.borrow_mut().start_effect_snow(),
+            "Rain" => self.scene.borrow_mut().start_rain(),
             name @ ("Snow2" | "Snow2H" | "Snow2HR") => {
                 let prefix = e.name2.as_ref().map(|n| n.to_string()).unwrap_or_default();
                 let count = e.ints.first().map(arg_i).unwrap_or(0);
@@ -428,7 +478,7 @@ impl Host for EngineHost {
     }
     fn play_voice(&mut self, name: &str, _rest: &[Arg]) {
         if name != "*" {
-            self.play_voice_resolved(name);
+            self.play_voice_resolved(name, &[]);
         } else {
             self.audio.borrow_mut().stop_voice();
         }
@@ -467,16 +517,7 @@ impl Host for EngineHost {
         log::debug!("pragma: {name}");
     }
     fn end(&mut self) {
-        if let Some(no) = self
-            .scene
-            .borrow()
-            .message
-            .as_ref()
-            .map(|message| message.message_no)
-        {
-            self.read_history.borrow_mut().mark(no);
-            self.persist_read_history();
-        }
+        self.finish_script();
         log::info!("脚本结束（.end）");
     }
     fn load_script(&mut self, name: &str) -> Option<eden_formats::ScriptIr> {
@@ -554,7 +595,9 @@ mod unsupported_script_tests {
     impl ResourceStore for EmptyResources {
         fn request_bytes(&self, _: ResourceGroup, _: &str) -> ResourceState<Rc<[u8]>> { ResourceState::Missing }
         fn request_image(&self, _: &str) -> ResourceState<Rc<crate::vfs::Image>> { ResourceState::Missing }
-        fn script(&self, _: &str) -> Option<Rc<eden_formats::ScriptIr>> { None }
+        fn script(&self, name: &str) -> Option<Rc<eden_formats::ScriptIr>> {
+            (name == "second.sc").then(|| Rc::new(eden_formats::ScriptIr::parse(".message 7 v @ test")))
+        }
         fn pump(&self) {}
     }
     fn host(scene: Rc<RefCell<Scene>>) -> EngineHost {
@@ -562,6 +605,167 @@ mod unsupported_script_tests {
             Rc::new(RefCell::new(crate::audio::NullAudio::default())),
             Rc::new(RefCell::new(CgSeen::default())),
             Rc::new(RefCell::new(Settings::default())))
+    }
+
+    #[test]
+    fn delayed_expression_survives_serialization_and_single_page_backlog() {
+        use eden_formats::save::{SaveFile, read_save_file, write_port_sav};
+        let scene = Rc::new(RefCell::new(Scene::default()));
+        let script = eden_formats::ScriptIr::parse(concat!(
+                ".char load 105 old.png\n.stage front.png bg.png 0 0\n",
+                ".char load 106 new.png\n.char blendrate 106 0\n",
+                r".message 1 v @ \x{trans,220,106,50,255}\x{trans,240,105,30,0}OK"));
+        let mut vm = eden_vm::Vm::new(host(scene.clone()), "a.sc", script.clone());
+        for _ in 0..5 { vm.step(); }
+        let before = scene.borrow().clone();
+        assert!(before.pending_chars.contains_key(&106));
+        let copy = vm.host().inline.settled(&before).unwrap();
+        assert_eq!(*scene.borrow(), before);
+        assert_eq!(copy.active_chars[&106].alpha, 255);
+        assert_eq!(copy.active_chars[&105].alpha, 0);
+        let mut body = vm.save_data();
+        body.variables.push((Scene::ACTIVE_CHARS_SAVE_KEY.into(),ron::to_string(&copy.active_chars).unwrap()));
+        let raw = write_port_sav(&SaveFile {header: Default::default(),body});
+        let saved = read_save_file(&raw).unwrap();
+        let mut loaded = eden_vm::Vm::new(host(Rc::new(RefCell::new(Scene::default()))),
+            "a.sc", script);
+        loaded.restore_save(&saved.body);
+        let restored = Scene::rebuild_from_system(&loaded.system_snapshot());
+        assert_eq!(restored.active_chars, copy.active_chars);
+        let pages = crate::backlog::BacklogView::new(loaded.backlog().to_vec()).unwrap();
+        assert_eq!(pages.scene().fg_layers, ["front.png"]);
+        assert!(pages.scene().stands.iter().any(|s| s.resource == "new.png" && s.alpha == 255));
+        assert_eq!(pages.current().body, "OK");
+        vm.advance_input();
+        assert_eq!(scene.borrow().active_chars, copy.active_chars);
+    }
+
+    #[test]
+    fn actual_stage_is_captured_in_message_and_save() {
+        let scene = Rc::new(RefCell::new(Scene::default()));
+        let mut vm = eden_vm::Vm::new(host(scene),"a", eden_formats::ScriptIr::parse(
+            ".stage front.png bg.png 0 0 left.png 20 right.png 70\n.message 1 v @ test"));
+        vm.step();
+        vm.step();
+        let view = &vm.backlog()[0].view;
+        assert_eq!(view.fg, ["front.png"]);
+        assert_eq!(view.stands.len(),2);
+        let save = vm.save_data();
+        assert_eq!(save.backlog[0].get("CT5"), Some("2"));
+        assert_eq!(save.backlog[0].get("CT6_1"), Some("right.png"));
+    }
+
+    #[test]
+    fn noaddcgv_controls_registration_not_rendering() {
+        for (prefix,seen) in [("",true),(".set NOADDCGV = 0\n",true),(".set NOADDCGV = 1\n",false)] {
+            let scene = Rc::new(RefCell::new(Scene::default()));
+            let mut vm = eden_vm::Vm::new(host(scene.clone()),"a",
+                eden_formats::ScriptIr::parse(&format!("{prefix}.stage * bg.png 0 0\n.end")));
+            while matches!(vm.state(),eden_vm::RunState::Running) { vm.step(); }
+            assert!(scene.borrow().bg.is_some());
+            assert_eq!(vm.host().cg_seen.borrow().contains("bg.png"),seen);
+        }
+    }
+
+    #[test]
+    fn background_flush_keeps_current_message_unread() {
+        let mut h = host(Default::default());
+        h.message_is_read("route/a", 1);
+        h.message_is_read("route/a", 2);
+        h.read_history.borrow_mut().flush(&*h.storage);
+        let mut restarted = ReadHistory::default();
+        assert!(restarted.contains(&*h.storage, "route/a", 1));
+        assert!(!restarted.contains(&*h.storage, "route/a", 2));
+    }
+
+    #[test]
+    fn read_flags_follow_chain_and_ignore_legacy() {
+        let scene = Rc::new(RefCell::new(Scene::default()));
+        let h = host(scene.clone());
+        let store = h.storage.clone();
+        store.write("readflags.bin", &[255; 8192]).unwrap();
+        let mut vm = eden_vm::Vm::new(h, "ja/FIRST.sc",
+            eden_formats::ScriptIr::parse(".message 7 v @ test\n.chain second.sc"));
+        vm.step();
+        assert!(!scene.borrow().message.as_ref().unwrap().is_read);
+        vm.advance_input();
+        assert!(matches!(vm.step(), eden_vm::Step::Chain { .. }));
+        vm.step();
+        assert!(!scene.borrow().message.as_ref().unwrap().is_read);
+        let mut history = ReadHistory::default();
+        assert!(history.contains(&*store, "zh/first.sc", 7));
+        assert!(!history.contains(&*store, "second.sc", 7));
+        drop(vm);
+        assert!(ReadHistory::default().contains(&*store, "second.sc", 7));
+        assert_eq!(store.read("readflags.bin").unwrap().unwrap(), vec![255;8192]);
+    }
+
+    #[test]
+    fn voice_mix_reaches_backend_for_script_and_replay() {
+        let played = Rc::new(RefCell::new(Vec::new()));
+        let mut h = voice_gated_host(played.clone());
+        h.settings.borrow_mut().volume_voice = 80;
+        for (coords, raw, expected) in [
+            (vec![50, -30], "[50,-30]", "40:-30"),
+            (vec![25], "[25]", "20:0"),
+            (vec![150, 200], "[150,200]", "80:100"),
+            (vec![], "", "80:0"),
+        ] {
+            h.message(&Message { no: 1, body: vec![], speaker: None,
+                voice: Some(eden_formats::script::VoiceRef { name: "hot-mix".into(), coords }) }, false);
+            h.play_voice_resolved(&format!("hot-mix{raw}"), &[]);
+            assert_eq!(*played.borrow(), [expected, expected]);
+            played.borrow_mut().clear();
+        }
+        h.settings.borrow_mut().mute_voice = true;
+        h.play_voice_resolved("hot-mix", &[]);
+        assert!(played.borrow().is_empty() && !h.voice_playing());
+        h.settings.borrow_mut().mute_voice = false;
+        h.play_voice_resolved("missing", &[]);
+        assert!(!h.voice_playing());
+    }
+
+    #[test]
+    fn effects_roundtrip_and_stop_independently() {
+        use eden_formats::save::{SaveFile, read_save_file, write_port_sav};
+        use eden_vm::Vm;
+        let load = |vm: &Vm<EngineHost>| {
+            let bytes = write_port_sav(&SaveFile { header: Default::default(), body: vm.save_data() });
+            let save = read_save_file(&bytes).unwrap();
+            Scene::rebuild_from_system(&save.body.variables.into_iter().collect())
+        };
+        for command in ["CrossFade a:b 5 20", "CrossFade2 a:b 5 20", "Firefly glow 30 6000",
+                        "Snow", "SnowH", "Rain", "Snow2 leaf 12 500", "Snow2H leaf 12 500",
+                        "Snow2HR leaf 12 -300", "Cutin test.png 20 200"] {
+            let scene = Rc::new(RefCell::new(Scene::default()));
+            let script = format!(".effect {command}\n.effect2 SnowH\n.effect fadeout\n.effect2 end");
+            let mut vm = Vm::new(host(scene.clone()),"test",eden_formats::ScriptIr::parse(&script));
+            vm.step();
+            vm.step();
+            let restored = load(&vm);
+            assert_eq!(restored.snow.as_ref().unwrap().particles.len(),50);
+            match command.split_whitespace().next().unwrap() {
+                "CrossFade" | "CrossFade2" => assert_eq!(restored.cross_fade, scene.borrow().cross_fade),
+                "Firefly" => assert_eq!(restored.firefly.unwrap().particles.len(),30),
+                "Snow" | "SnowH" => assert_eq!(restored.effect_snow.unwrap().particles.len(),50),
+                "Rain" => assert_eq!(restored.rain.unwrap().drops.len(),200),
+                "Cutin" => {
+                    assert_eq!(restored.effect_cutin, scene.borrow().effect_cutin);
+                    for _ in 0..200 { scene.borrow_mut().tick(); }
+                    vm.sync_effect_cutin(scene.borrow().effect_cutin.as_ref().map(|c| (c.w,c.h)));
+                    assert!(load(&vm).effect_cutin.is_none());
+                }
+                _ => assert_eq!(restored.snow2, scene.borrow().snow2),
+            }
+            vm.step();
+            let stopped = load(&vm);
+            assert!(stopped.firefly.is_none() && stopped.cross_fade.is_none()
+                && stopped.snow2.is_none() && stopped.effect_snow.is_none()
+                && stopped.rain.is_none()
+                && stopped.effect_cutin.is_none() && stopped.snow.is_some());
+            vm.step();
+            assert!(load(&vm).snow.is_none());
+        }
     }
 
     /// 只记录 `play_voice` 收到的文件名，其余后端调用全部忽略。
@@ -595,7 +799,9 @@ mod unsupported_script_tests {
         }
         fn stop_se(&mut self, _channel: usize, _fade: FadeTicks) {}
         fn play_voice(&mut self, name: &str, _volume: i64, _pan: i32) {
-            self.played.borrow_mut().push(name.to_string());
+            self.played.borrow_mut().push(if name == "hot-mix" {
+                format!("{_volume}:{_pan}")
+            } else { name.to_string() });
         }
         fn stop_voice(&mut self) {}
         fn play_aux(&mut self, _name: &str, _volume: i64, _channel: crate::audio::AuxChannel) {}

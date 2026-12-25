@@ -105,6 +105,45 @@ const TITLE_HIT_HD: [[f32; 4]; 6] = [
     [0.0, 0.0, 0.0, 0.0],
     [1040.0, 218.0, 1268.0, 270.0],
 ];
+/// 1280x720 平铺 `topMenu.png`（先行篇）：NewGame、LoadGame、System、Exit 四行，没有 Memories。
+const TITLE_HIT_HD_FLAT: [[f32; 4]; 6] = [
+    TITLE_HIT_HD[0],
+    TITLE_HIT_HD[1],
+    TITLE_HIT_HD[2],
+    [0.0, 0.0, 0.0, 0.0],
+    [0.0, 0.0, 0.0, 0.0],
+    TITLE_HIT_HD[3],
+];
+/// 平铺高清标题的底图、高亮图与点击区；没有存档时用不含 LoadGame 的 Noload 图。
+fn hd_flat_title(exists: impl Fn(&str) -> bool, has_saves: impl FnOnce() -> bool) -> Option<TitleAssets> {
+    if !exists("topmenu.png") {
+        return None;
+    }
+    let mut hits = TITLE_HIT_HD_FLAT;
+    let (base, over) = if exists("topmenunoload.png") && !has_saves() {
+        hits[1] = [0.0; 4];
+        ("topmenunoload.png", "topmenunoloadover.png")
+    } else {
+        ("topmenu.png", "topmenuover.png")
+    };
+    Some(TitleAssets { base: Some(base.into()), over: exists(over).then(|| over.into()), hits })
+}
+#[cfg(test)]
+#[test]
+fn hd_flat_title_uses_noload_art_only_without_saves() {
+    let all = |_: &str| true;
+    let title = hd_flat_title(all, || true).unwrap();
+    assert_eq!((title.base.as_deref(), title.over.as_deref()), (Some("topmenu.png"), Some("topmenuover.png")));
+    assert_eq!(title_hit_test(&title.hits, 1200.0, 95.0), Some(1));
+    assert_eq!(title_hit_test(&title.hits, 1200.0, 190.0), Some(5), "第四行是 Exit");
+    let empty = hd_flat_title(all, || false).unwrap();
+    assert_eq!(empty.base.as_deref(), Some("topmenunoload.png"));
+    assert_eq!(title_hit_test(&empty.hits, 1200.0, 95.0), None);
+    // 缺 Noload 图时仍用普通图，缺底图时交回宿主回退。
+    let plain = hd_flat_title(|n| n == "topmenu.png", || false).unwrap();
+    assert_eq!((plain.base.as_deref(), plain.over), (Some("topmenu.png"), None));
+    assert!(hd_flat_title(|_| false, || true).is_none());
+}
 /// Vertical strip menu regions for subdirectory `topmenu/` titles (1280x720).
 const TITLE_HIT_SUBDIR: [[f32; 4]; 6] = [
     [300.0, 238.0, 354.0, 720.0], // NewGame
@@ -279,6 +318,8 @@ pub struct Engine {
     ask: Option<crate::subdir_ui::Ask>,
     executables: std::cell::OnceCell<Vec<Vec<u8>>>,
     voice_keys: Rc<Vec<String>>,
+    /// 标题用：是否已有存档；None 表示要重新查。
+    saves_exist: std::cell::Cell<Option<bool>>,
     derived_routes: RefCell<Option<Option<Rc<Vec<crate::ui_derive::Route>>>>>,
     derived_recall: RefCell<Option<Option<Rc<crate::ui_derive::RecallBoard>>>>,
     derived_backlog: RefCell<Option<Option<Rc<crate::subdir_ui::BacklogLayout>>>>,
@@ -289,6 +330,9 @@ pub struct Engine {
     backlog_hover: Option<usize>,
     adv_mode: u8,
     skip_stopped_unread: bool,
+    auto_slots: crate::saveload::AutoSlots,
+    #[cfg(not(target_arch = "wasm32"))]
+    auto_writer: crate::saveload::auto_writer::Queue,
     auto_ticks: u32,
     notify: Option<(String, u32)>,
     audio: Rc<RefCell<dyn crate::audio::AudioBackend>>,
@@ -355,9 +399,7 @@ impl Engine {
         let cg_seen = Rc::new(RefCell::new(crate::cgmode::load_cgseen()));
         let read_history = Rc::new(
             RefCell::new(
-                crate::read_history::ReadHistory::load(
-                    Self::save_dir().join("readflags.bin"),
-                ),
+                crate::read_history::ReadHistory::default(),
             ),
         );
         let settings = Rc::new(RefCell::new(Settings::load_or_default()));
@@ -529,6 +571,7 @@ impl Engine {
             ask: None,
             executables,
             voice_keys,
+            saves_exist: Default::default(),
             derived_routes: Default::default(),
             derived_recall: Default::default(),
             derived_backlog: Default::default(),
@@ -538,6 +581,9 @@ impl Engine {
             backlog_hover: None,
             adv_mode: 0,
             skip_stopped_unread: false,
+            auto_slots: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            auto_writer: Default::default(),
             auto_ticks: 0,
             notify: None,
             audio,
@@ -598,7 +644,7 @@ impl Engine {
             if let Some(directory) = path.parent() {
                 std::fs::create_dir_all(directory)?;
             }
-            std::fs::write(path, bytes)?;
+            crate::storage::atomic_write(path, bytes)?;
             return Ok(());
         }
         self.storage
@@ -617,8 +663,20 @@ impl Engine {
     fn is_hd_ui(&self) -> bool {
         self.ui_family() == UiFamily::Hd
     }
-    /// 当前界面由宿主自绘且画布小于 1024x640 时，返回缩放参数。
+    /// 画布更大、存读档底图却仍是 800x600 套件（先行篇）时的缩放参数。
+    fn classic_sheet_stage(&self) -> Option<Stage> {
+        let base = self.resources.request_image("saveloadBase.png").ready()?;
+        Stage::for_classic_sheet(base.logical_size(), self.logical_w, self.logical_h)
+    }
+    /// 当前界面不按画布坐标排版时的缩放参数：800x600 存读档套件，或小画布上宿主自绘的界面。
     fn fallback_stage(&self) -> Option<Stage> {
+        if let Phase::SaveLoad(menu) = &self.phase {
+            if !menu.subdir && menu.family == UiFamily::Classic {
+                if let Some(stage) = self.classic_sheet_stage() {
+                    return Some(stage);
+                }
+            }
+        }
         let stage = Stage::for_canvas(self.logical_w, self.logical_h)?;
         let missing = |name: &str| menu_asset_missing(&*self.resources, name);
         let host_drawn = match &self.phase {
@@ -687,6 +745,7 @@ impl Engine {
         let thumb = crate::saveload::slot_file(abs, "png");
         let _ = std::fs::remove_file(&sav);
         let _ = std::fs::remove_file(&thumb);
+        self.saves_exist.set(None);
         self.resources.invalidate_image(&thumb.to_string_lossy());
         if let Some(name) = thumb.file_name().and_then(|n| n.to_str()) {
             self.resources.invalidate_image(&format!("~save/{name}"));
@@ -713,6 +772,10 @@ impl Engine {
     }
     /// 舞台附加层每帧的副作用：`.effect Cutin` 到位时的音效，以及取景框计时写回脚本变量。
     fn sync_stage_fx(&mut self) {
+        if let Some(vm) = &mut self.vm {
+            let scene = self.scene.borrow();
+            vm.sync_effect_cutin(scene.effect_cutin.as_ref().map(|c| (c.w, c.h)));
+        }
         let sounds = std::mem::take(&mut self.scene.borrow_mut().pending_sounds);
         for name in sounds {
             if !matches!(
@@ -783,9 +846,10 @@ impl Engine {
         if let (true, Some(vm)) = (in_game, &mut self.vm) {
             let control_disabled = vm.pragma_enabled("disable_control");
             let skip = (self.fast_forward || self.adv_mode == 2) && !control_disabled
-                && background_ok;
+                && !vm.pragma_enabled("skip_disable") && background_ok;
             let movie_active = self.scene.borrow().movie.is_some();
             self.scene.borrow_mut().skipping = skip;
+            vm.host_mut().inline.advance(&mut self.scene.borrow_mut(), skip);
             if !movie_active && skip
                 && matches!(
                     vm.state(), RunState::AwaitInput | RunState::AwaitAutoMessage { .. }
@@ -795,7 +859,7 @@ impl Engine {
                     let mut s = self.scene.borrow_mut();
                     match &mut s.message {
                         Some(m) if !m.done() => {
-                            m.reveal_all();
+                            m.skip_text();
                             true
                         }
                         _ => false,
@@ -806,6 +870,7 @@ impl Engine {
                 }
             }
             if skip {
+                vm.skip_wait();
                 self.scene.borrow_mut().finish_transition();
                 self.scene.borrow_mut().finish_scroll();
                 self.scene.borrow_mut().finish_shake();
@@ -820,10 +885,12 @@ impl Engine {
                     .as_ref()
                     .map_or((true, false), |m| (m.done(), m.paused()));
                 if msg_done || msg_paused {
-                    self.auto_ticks += 1;
+                    self.auto_ticks = self.auto_ticks.saturating_add(1);
                     let need = 10
                         * self.settings.borrow().message_speed_autoplay.clamp(0, 100);
-                    if self.auto_ticks as i64 >= need {
+                    if (msg_paused && i64::from(self.auto_ticks) >= need)
+                        || (msg_done && auto_ready(self.auto_ticks, need,
+                            !self.settings.borrow().mute_voice && self.audio.borrow().voice_playing())) {
                         self.auto_ticks = 0;
                         if msg_paused {
                             // 自动模式在 `\p` 断点处同样等一段时间后接着显示。
@@ -853,6 +920,7 @@ impl Engine {
                 vm.advance_shake();
             }
             let mut guard = 0u32;
+            let mut autosave = false;
             let mut chained = false;
             let mut ended = false;
             while matches!(vm.state(), RunState::Running) {
@@ -865,6 +933,12 @@ impl Engine {
                     break;
                 }
                 let step = vm.step();
+                if matches!(step, Step::AwaitInput) {
+                    autosave = vm.take_autosave(self.settings.borrow().auto_save_cycle);
+                }
+                if skip {
+                    vm.host_mut().inline.advance(&mut self.scene.borrow_mut(), true);
+                }
                 if self.scene.borrow().runtime_error.is_some() || self.native_vfs.as_ref().is_some_and(|vfs| vfs.localization_error().is_some()) {
                     self.audio.borrow_mut().stop_all();
                     return;
@@ -889,6 +963,17 @@ impl Engine {
                 self.skip_stopped_unread = true;
                 self.adv_mode = 0;
                 self.auto_ticks = 0;
+            }
+            if autosave {
+                let dir = Self::save_dir();
+                let storage = self.native_vfs.is_none().then_some(&*self.storage);
+                let stem = self.auto_slots.next(&dir, storage);
+                let path = dir.join(format!("{stem}.sav"));
+                if let Err(e) = self.save_impl(&path, self.save_label("オートセーブ", "自动存档"), true) {
+                    log::warn!("自动存档失败: {e}");
+                } else {
+                    self.auto_slots.accepted();
+                }
             }
             if chained || ended {
                 self.snapshot_progress();
@@ -1028,6 +1113,9 @@ impl Engine {
         }
         self.tick_cg_anim();
         self.scene.borrow_mut().effect_tick = self.settings.borrow().screen_effect != 0;
+        if in_game && (self.settings.borrow().mute_voice || !self.audio.borrow().voice_playing()) {
+            if let Some(m) = &mut self.scene.borrow_mut().message { m.release_voice(); }
+        }
         self.scene.borrow_mut().tick();
         self.sync_stage_fx();
         let mut gallery_dead = false;
@@ -1950,10 +2038,35 @@ impl Engine {
                 hits: TITLE_HIT_SUBDIR,
             };
         }
+        if self.ui_family() == UiFamily::Hd {
+            let exists = |name: &str| !menu_asset_missing(&*self.resources, name);
+            if let Some(assets) = hd_flat_title(exists, || self.title_has_saves()) {
+                return assets;
+            }
+        }
         TitleAssets {
             base: None,
             over: None,
             hits: self.default_title_hits(),
+        }
+    }
+    /// 有没有任何可读的存档；标题每帧都会问，结果缓存到下次写档或删档。
+    fn title_has_saves(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        return true;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(known) = self.saves_exist.get() {
+                return known;
+            }
+            let found = std::fs::read_dir(Self::save_dir()).is_ok_and(|entries| {
+                entries.flatten().any(|entry| {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    name.starts_with("eden") && name.ends_with(".sav")
+                })
+            });
+            self.saves_exist.set(Some(found));
+            found
         }
     }
     fn default_title_hits(&self) -> [[f32; 4]; 6] {
@@ -2053,10 +2166,19 @@ impl Engine {
         }
         self.persist_progress();
     }
-    /// Writes global flags set since the last script change, so ending a backgrounded process
-    /// does not lose them. Saves, read history, unlocks and settings are already on disk.
+    /// 切后台只刷新已提交的已读位，不把正在播放的台词提前记为已读。
     pub fn flush_progress(&mut self) {
+        self.read_history.borrow_mut().flush(&*self.storage);
         self.snapshot_progress();
+        #[cfg(not(target_arch = "wasm32"))]
+        if !self.auto_writer.flush(Duration::from_millis(250)) {
+            log::warn!("自动存档仍在写入，后台回调不再等待");
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn finish_saves(&mut self) {
+        self.auto_writer.finish();
+        self.read_history.borrow_mut().flush(&*self.storage);
     }
     fn title_activate(&mut self, item: usize) {
         self.menu_press = None;
@@ -2577,7 +2699,12 @@ impl Engine {
         false
     }
     pub(crate) fn save_dir() -> std::path::PathBuf {
-        SAVE_DIR.get_or_init(resolve_save_dir).clone()
+        SAVE_DIR.get_or_init(|| {
+            let dir = resolve_save_dir();
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::storage::remove_stale_temps(&dir);
+            dir
+        }).clone()
     }
     fn open_save_load(&mut self, mode: u8) {
         self.rclick = None;
@@ -2595,6 +2722,9 @@ impl Engine {
             )
         };
         menu.family = self.ui_family();
+        if menu.family == UiFamily::Hd && self.classic_sheet_stage().is_some() {
+            menu.family = UiFamily::Classic;
+        }
         if !menu_asset_missing(&*self.resources, "saveload/loadScreen.png")
             && !menu_asset_missing(&*self.resources, "saveload/thumbAreaBase.png")
         {
@@ -3953,36 +4083,29 @@ impl Engine {
         if voice.is_empty() {
             return;
         }
-        let tail = voice.rsplit('\\').next().unwrap_or(voice);
-        let settings = self.settings.borrow();
-        let (allowed, matched_key) = settings.voice_allowed(tail, &self.voice_keys);
-        if !allowed {
-            log::info!(
-                "回看角色配音已静音（key={}，voice={}），跳过播放",
-                matched_key.as_deref().unwrap_or(""),
-                tail
-            );
-            drop(settings);
-            self.audio.borrow_mut().stop_voice();
-            return;
-        }
-        let (name, volume, pan) = parse_vol_pan(tail, settings.volume_voice);
-        let muted = settings.mute_voice;
-        drop(settings);
-        self.audio.borrow_mut().stop_voice();
-        if !muted {
-            self.audio.borrow_mut().play_voice(&name, volume, pan);
-        }
+        crate::host::play_line(&mut *self.audio.borrow_mut(), &self.settings.borrow(),
+                               &self.voice_keys, voice, &[]);
     }
     pub fn quick_save(&mut self, path: &Path) -> anyhow::Result<()> {
-        self.save_to(path, "クイックセーブ")
+        self.save_to(path, self.save_label("クイックセーブ", "快速存档"))
+    }
+    /// 宿主自己写的存档备注跟随当前游戏语言。
+    fn save_label(&self, ja: &'static str, zh: &'static str) -> &'static str {
+        if self.native_vfs.as_ref().is_some_and(|v| v.is_chinese()) { zh } else { ja }
     }
     fn save_to(&mut self, path: &Path, comment: &str) -> anyhow::Result<()> {
+        self.save_impl(path, comment, false)
+    }
+    fn save_impl(&mut self, path: &Path, comment: &str, automatic: bool) -> anyhow::Result<()> {
         let Some(vm) = &self.vm else {
             anyhow::bail!("VM 未运行");
         };
-        let mut body = vm.save_data();
-        let scene = self.scene.borrow();
+        let mut body = if automatic {
+            vm.save_data_limited(self.settings.borrow().auto_save_backlog_limit.max(0) as usize)
+        } else { vm.save_data() };
+        let live = self.scene.borrow();
+        let settled = vm.host().inline.settled(&live);
+        let scene = settled.as_ref().unwrap_or(&live);
         // 显示每秒才更新一次；落盘取本帧的百分秒，包含刚执行 .set 的情况。
         if scene.frame.as_deref() == Some(crate::stage_fx::FINDER_FRAME) {
             body.variables.retain(|(key, _)| key != "frameParam");
@@ -4009,7 +4132,8 @@ impl Engine {
                 ron::to_string(&scene.active_chars)?,
             ));
         }
-        drop(scene);
+        drop(live);
+        self.saves_exist.set(Some(true));
         let file = eden_formats::SaveFile {
             header: eden_formats::SaveHeader {
                 comment: comment.into(),
@@ -4017,6 +4141,26 @@ impl Engine {
             },
             body,
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        if automatic {
+            use crate::saveload::auto_writer::{Job, preview};
+            // 只缩采背景，不做全屏 GPU 回读。压缩和文件 I/O 在串行工作线程完成。
+            let image = self.scene.borrow().bg.as_ref().and_then(|bg| match self.resources.request_image(&bg.name) {
+                crate::resource::ResourceState::Ready(img) => Some(img),
+                _ => None,
+            });
+            let job = Job {
+                path: path.to_owned(), file,
+                port: self.native_vfs.as_ref().is_some_and(|vfs| vfs.has_script_overrides()),
+                pixels: preview(image.as_deref()),
+            };
+            let thumb = path.with_extension("png");
+            self.resources.invalidate_image(&thumb.to_string_lossy());
+            if self.native_vfs.is_some() { return self.auto_writer.submit(job); }
+            let (bytes,png) = job.encode()?;
+            self.write_persistent(&thumb, &png)?;
+            return self.write_persistent(path, &bytes);
+        }
         let bytes = if self
             .native_vfs
             .as_ref()
@@ -4055,7 +4199,6 @@ impl Engine {
                 .chain(draw.sprites2.iter())
                 .map(|s| s.image.as_str())
                 .chain(draw.effects.iter().map(|effect| effect.image.as_str()))
-                .chain(mask_tr.as_ref().map(|m| m.image.as_str()))
                 .chain(mask_tr.as_ref().map(|m| m.mask.as_str()))
                 .collect();
             self.renderer.prefetch(self.resources.as_ref(), &names);
@@ -4110,6 +4253,7 @@ impl Engine {
             }
             *self.scene.borrow_mut() = scene;
             let _ = vm.step();
+            vm.host_mut().inline.advance(&mut self.scene.borrow_mut(), true);
             (vm.system_snapshot(), vm.pc())
         };
         self.restore_saved_loop_audio(&snapshot);
@@ -4161,7 +4305,6 @@ impl Engine {
             .chain(draw.sprites2.iter())
             .map(|s| s.image.as_str())
             .chain(draw.effects.iter().map(|effect| effect.image.as_str()))
-            .chain(mask_tr.as_ref().map(|m| m.image.as_str()))
             .chain(mask_tr.as_ref().map(|m| m.mask.as_str()))
             .collect();
         self.renderer.prefetch(self.resources.as_ref(), &names);
@@ -4305,58 +4448,24 @@ impl Engine {
             .unwrap_or_else(|| self.scene.borrow().clone());
         let backlog_active = self.backlog.is_some() && !list_backlog;
         let panel_hidden = self.message_panel_hidden || list_backlog;
-        let alpha = scene.transition_alpha();
         let cur_stage = scene.stage_snapshot();
-        if let Some(prev) = &scene.prev_stage {
+        if let (Some(prev), Some(tr)) = (&scene.prev_stage, &scene.active_tr) {
             let same_walk = scene.walk.is_some() && prev.bg == cur_stage.bg;
+            let start = sprites.len();
             self.push_stage_layers(prev, 1.0, sprites, layer_movies, false, same_walk.then_some(&scene));
-            if let Some(tr) = &scene.active_tr {
-                if tr.spec.kind == 1
-                    && tr.spec.mask.is_some()
-                    && cur_stage.stands.is_empty()
-                    && cur_stage.fg_layers.is_empty()
-                    && cur_stage.fg_prefix.is_none()
-                    && cur_stage.bg.is_some()
-                {
-                    *mask_tr = Some(MaskTransitionDraw {
-                        image: cur_stage.bg.as_ref().unwrap().name.clone(),
-                        mask: tr.spec.mask.clone().unwrap(),
-                        rect: [0.0, 0.0, self.logical_w, self.logical_h],
-                        progress: alpha,
-                    });
-                } else {
-                    let (range, fade) = StageFade::compose(
-                        sprites,
-                        alpha,
-                        !cur_stage.stands.is_empty()
-                            || !prev.stands.is_empty()
-                            || !cur_stage.fg_layers.is_empty()
-                            || cur_stage.fg_prefix.is_some(),
-                        |sprites, opacity| {
-                            self.push_stage_layers(
-                                &cur_stage, opacity, sprites, layer_movies, false, Some(&scene),
-                            )
-                        },
-                    );
-                    *stage_fade = fade;
-                    *fg_rotation = scene.rotation.clone().map(|r| (range, r));
-                }
-            }
-        } else if let Some(prev) = &scene.prev_bg {
-            sprites.push(self.bg_sprite(prev));
-            if let Some(cur) = &scene.bg {
-                if let Some(tr) = &scene.active_tr {
-                    if tr.spec.kind == 1 && tr.spec.mask.is_some() {
-                        *mask_tr = Some(MaskTransitionDraw {
-                            image: cur.name.clone(),
-                            mask: tr.spec.mask.clone().unwrap(),
-                            rect: [0.0, 0.0, self.logical_w, self.logical_h],
-                            progress: alpha,
-                        });
-                    } else {
-                        sprites.push(self.bg_sprite_alpha(cur, alpha));
-                    }
-                }
+            let split = sprites.len();
+            let range = self.push_stage_layers(&cur_stage, 1.0, sprites, layer_movies, false, Some(&scene));
+            *fg_rotation = scene.rotation.clone().map(|r| (range, r));
+            *stage_fade = Some(StageFade {
+                old: start..split,
+                new: split..sprites.len(),
+                kind: tr.spec.kind,
+                progress: (u64::from(tr.t) * u64::from(tr.speed) / 10) as u32,
+            });
+            if matches!(tr.spec.kind, 1 | 18) {
+                *mask_tr = tr.spec.mask.clone().map(|mask| MaskTransitionDraw {
+                    mask, rect: [0.0, 0.0, self.logical_w, self.logical_h],
+                });
             }
         } else {
             let range = self.push_stage_layers(
@@ -4658,8 +4767,8 @@ impl Engine {
                 }
                 effects.push(EffectSpriteDraw {
                     image: crate::scene::SNOW_IMAGES[p.texture % 3].to_string(),
-                    x: p.x.round() as i32,
-                    y: p.y.round() as i32,
+                    x: p.x,
+                    y: p.y,
                     alpha: snow.alpha,
                 });
             }
@@ -4694,6 +4803,18 @@ impl Engine {
                 uv: [0.0, 0.0, 1.0, 1.0],
                 color: [1.0; 4],
             });
+        }
+        if let Some(rain) = &scene.rain {
+            let [r, g, b] = RAIN_COLOR;
+            for drop in rain.drops.iter().filter(|d| d.alpha > 0) {
+                let color = [r, g, b, drop.alpha as f32 / 255.0];
+                sprites.extend(drop.runs().map(|[x, y, len]| SpriteDraw {
+                    image: "~white".into(),
+                    rect: [x as f32, y as f32, 1.0, len as f32],
+                    uv: [0.0, 0.0, 1.0, 1.0],
+                    color,
+                }));
+            }
         }
         let Some(frame) = &scene.frame else { return };
         sprites.extend(self.natural_sprite(frame, 0.0, 0.0));
@@ -4814,7 +4935,7 @@ impl Engine {
             .and_then(|l| self.flat_voice_rows(l));
         let voice_keys = Rc::clone(&self.voice_keys);
         let (lw, lh) = match stage {
-            Some(_) => (crate::layout::STAGE_W, crate::layout::STAGE_H),
+            Some(stage) => (stage.w, stage.h),
             None => (self.logical_w, self.logical_h),
         };
         let (gm_dx, gm_dy) = self.game_menu_offset();
@@ -5026,6 +5147,14 @@ impl Engine {
                 let slot_rects = crate::saveload::slot_rects(menu.family);
                 let sheet = crate::saveload::sheet_geometry(menu.family);
                 if menu.family != UiFamily::Standard {
+                    if let Some(stage) = stage {
+                        sprites2.push(SpriteDraw {
+                            image: "~host-panel".into(),
+                            rect: stage.canvas_rect(),
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            color: [0.0, 0.0, 0.0, a],
+                        });
+                    }
                     sprites2.push(SpriteDraw {
                         image: save_load_base(menu).into(),
                         rect: [0.0, 0.0, lw, lh],
@@ -5074,7 +5203,8 @@ impl Engine {
                     };
                     let mut text = s.timestamp.clone();
                     if !s.comment.is_empty() {
-                        text.push('\n');
+                        // 排版只认转义写法，真换行符会画成缺字框。
+                        text.push_str("\\n");
                         text.push_str(&s.comment);
                     }
                     let quads = layout_ex(
@@ -5108,9 +5238,9 @@ impl Engine {
                     if menu.slots.get(menu.selection as usize).is_some_and(|s| s.exists) {
                         let dr = crate::saveload::delete_btn_rect(menu.family);
                         let (pad, size) = if menu.family == UiFamily::Classic {
-                            (6.0, 15.0)
+                            (16.0, 15.0)
                         } else {
-                            (16.0, 20.0)
+                            (10.0, 20.0)
                         };
                         sprites2.push(SpriteDraw {
                             image: "~host-panel".into(),
@@ -5118,12 +5248,17 @@ impl Engine {
                             uv: [0.0, 0.0, 1.0, 1.0],
                             color: [0.75 * a, 0.2 * a, 0.2 * a, 0.9 * a],
                         });
-                        let label = if is_chinese { "删除存档" } else { "Delete" };
+                        // 800x600 的按钮只放得下两个汉字。
+                        let label = match (is_chinese, menu.family) {
+                            (false, _) => "Delete",
+                            (true, UiFamily::Classic) => "删除",
+                            (true, _) => "删除存档",
+                        };
                         let quads = layout_ex(
                             &mut self.atlas,
                             vp,
                             label,
-                            &TextBox { ox: 0.0, oy: 0.0, rect: [dr[0] + pad, dr[1] + 6.0, dr[2] - 8.0, dr[3]] },
+                            &TextBox { ox: 0.0, oy: 0.0, rect: [dr[0] + pad, dr[1] + 6.0, dr[2], dr[3]] },
                             size,
                             6.0,
                             [1.0, 1.0, 1.0, a],
@@ -5173,8 +5308,8 @@ impl Engine {
                                 color: ac,
                             });
                     }
-                    let left_on = menu.page >= 1 && (menu.mode != 0 || menu.page >= 2);
-                    let right_on = menu.page < 9;
+                    let left_on = menu.can_turn(-1);
+                    let right_on = menu.can_turn(1);
                     let seg = |x0: f32, x1: f32| SpriteDraw {
                         image: "slmenu0.png".into(),
                         rect: [512.0 + x0, 579.0, x1 - x0, 61.0],
@@ -6204,11 +6339,11 @@ impl Engine {
         }
         self.push_subdir_overlays(&mut sprites2);
         if let Some(stage) = stage {
-            // 铺满排版区的背景仍铺满画布，其余按比例摆放。
+            // 宿主自绘界面铺满排版区的背景仍铺满画布，其余（含 800x600 底图）按比例摆放。
             let canvas = [0.0, 0.0, self.logical_w, self.logical_h];
             let full = [0.0, 0.0, crate::layout::STAGE_W, crate::layout::STAGE_H];
             for sprite in sprites.iter_mut().skip(drawn.0).chain(sprites2.iter_mut().skip(drawn.1)) {
-                sprite.rect = if sprite.rect == full { canvas } else { stage.place(sprite.rect) };
+                sprite.rect = if stage.w == crate::layout::STAGE_W && sprite.rect == full { canvas } else { stage.place(sprite.rect) };
             }
             for glyph in glyphs.iter_mut().skip(drawn.2).chain(glyphs2.iter_mut().skip(drawn.3)) {
                 glyph.rect = stage.place(glyph.rect);
@@ -7034,6 +7169,18 @@ fn config_slider_set(settings: &Rc<RefCell<Settings>>, cmd: u8, v: i64) {
 fn background_progress_allowed(focused: bool, settings: &Rc<RefCell<Settings>>) -> bool {
     focused || settings.borrow().progress_in_background != 0
 }
+fn auto_ready(ticks: u32, need: i64, playing: bool) -> bool {
+    i64::from(ticks) > need && !playing
+}
+
+#[test]
+fn auto_waits_for_both_text_delay_and_channel() {
+    for end in [0, 3, 50] {
+        let advance = (1..100).find(|&t| auto_ready(t, 10, t < end));
+        assert_eq!(advance, Some(end.max(11)));
+    }
+}
+
 fn stop_voice_on_advance(
     settings: &Rc<RefCell<Settings>>,
     audio: &Rc<RefCell<dyn AudioBackend>>,

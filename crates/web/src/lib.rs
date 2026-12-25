@@ -792,14 +792,7 @@ mod wasm {
             .ok()
             .flatten()
             .map_or_else(CgSeen::default, |bytes| CgSeen::from_bytes(&bytes));
-        let read_history = storage
-            .read("readflags.bin")
-            .ok()
-            .flatten()
-            .map_or_else(
-                eden_engine::read_history::ReadHistory::default,
-                |bytes| { eden_engine::read_history::ReadHistory::from_bytes(&bytes) },
-            );
+        let read_history = eden_engine::read_history::ReadHistory::default();
         let renderer = renderer_slot
             .borrow_mut()
             .take()

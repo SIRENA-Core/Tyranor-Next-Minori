@@ -5,6 +5,7 @@ pub const MAX_SE_CHANNELS: usize = 16;
 pub const SE_CHANNEL_NAMES: [&str; MAX_SE_CHANNELS] = ["se1","se2","se3","se4","se5","se6","se7","se8","se9","se10","se11","se12","se13","se14","se15","se16"];
 const SE_COMMAND_TAGS: [&str; MAX_SE_CHANNELS] = ["playSE","playSE2","playSE3","playSE4","playSE5","playSE6","playSE7","playSE8","playSE9","playSE10","playSE11","playSE12","playSE13","playSE14","playSE15","playSE16"];
 pub const KNOWN_TAGS: &[&str] = &[
+    "deleteVar",
     "setGlobal",
     "set",
     "if",
@@ -56,6 +57,19 @@ mod translation_tests {
         assert_eq!(message.speaker.as_ref().unwrap().text, "　亮　");
         assert!(ir.serialize().contains("测试文本"));
         assert!(ir.serialize().contains("\\v\\a"));
+    }
+    #[test]
+    fn decodes_gbk_extension_speaker_without_touching_cp932_names() {
+        for (name, gbk) in [("纮", true), ("　纮　", true), ("　景　", true), ("ミズキ", false), ("　亮　", false), ("すみれ", false)] {
+            let mut script = b".message 420  ".to_vec();
+            if gbk { script.extend(encoding_rs::GBK.encode(name).0.iter()); }
+            else { script.extend(crate::encoding::string_to_cp932(name)); }
+            script.push(b' ');
+            script.extend(encoding_rs::GBK.encode("测试文本").0.iter());
+            let ir = ScriptIr::parse_chinese_bytes(&script);
+            let NodeKind::Message(message) = &ir.nodes[0].kind else { panic!("message was not parsed"); };
+            assert_eq!(message.speaker.as_ref().unwrap().text, name);
+        }
     }
     #[test]
     fn accepts_utf8_translations_and_tab_commands() {
@@ -111,6 +125,7 @@ pub struct Node {
 pub enum NodeKind {
     NoOp(NoOp),
     Message(Message),
+    DeleteVar(String),
     SetGlobal(Assign),
     Set(Assign),
     If(If),
@@ -414,7 +429,10 @@ pub enum CharCmd {
     Load { id: i64, file: String, position: Option<[i32; 2]> },
     Pos { id: i64, x: i64, y: i64 },
     Keep { id: i64 },
+    Order { id: i64, z: i64 },
     Order2 { id: i64, z: i64 },
+    /// 清掉 `from..=to` 槽；省略参数时原程序取 -1，即 1 号槽；首参为 0 清全部。
+    Clear { from: i64, to: i64 },
     Available { id: i64 },
     BlendRate { target: String, rate: u8 },
     Visible { target: String, visible: bool },
@@ -680,7 +698,15 @@ fn decode_localized_speaker(bytes: &[u8]) -> String {
             return gbk.into_owned();
         }
     }
-    crate::encoding::cp932_to_string(bytes)
+    let shift_jis = crate::encoding::cp932_to_string(bytes);
+    // GBK 扩展区汉字（如「纮」C0 80）的尾字节不在 GB2312 范围，按 CP932 会成为半角片假名或控制符。
+    if shift_jis.chars().any(|c| matches!(c, '\u{80}'..='\u{9f}' | '\u{ff61}'..='\u{ff9f}' | '\u{fffd}')) {
+        let (gbk, errors) = encoding_rs::GBK.decode_without_bom_handling(bytes);
+        if !errors {
+            return gbk.into_owned();
+        }
+    }
+    shift_jis
 }
 impl ScriptIr {
     /// Translation archives can retain CP932 command metadata/speakers while
@@ -836,6 +862,7 @@ impl NodeKind {
         match self {
             NodeKind::NoOp(_) => "",
             NodeKind::Message(_) => "message",
+            NodeKind::DeleteVar(_) => "deleteVar",
             NodeKind::SetGlobal(_) => "setGlobal",
             NodeKind::Set(_) => "set",
             NodeKind::If(_) => "if",
@@ -913,6 +940,7 @@ impl NodeKind {
                 s.push_str(&m.body_text());
                 s
             }
+            NodeKind::DeleteVar(name) => format!(".deleteVar {name}"),
             NodeKind::SetGlobal(a) => {
                 join(".setGlobal", &[a.var.clone(), "=".into(), a.value.to_string()])
             }
@@ -961,6 +989,10 @@ impl NodeKind {
                 }
                 CharCmd::Pos { id, x, y } => join(".char", &["pos".into(), id.to_string(), x.to_string(), y.to_string()]),
                 CharCmd::Keep { id } => join(".char", &["keep".into(), id.to_string()]),
+                CharCmd::Order { id, z } => join(".char", &["order".into(), id.to_string(), z.to_string()]),
+                CharCmd::Clear { from: -1, to: -1 } => join(".char", &["clear".into()]),
+                CharCmd::Clear { from, to } if from == to => join(".char", &["clear".into(), from.to_string()]),
+                CharCmd::Clear { from, to } => join(".char", &["clear".into(), from.to_string(), to.to_string()]),
                 CharCmd::Order2 { id, z } => join(".char", &["order2".into(), id.to_string(), z.to_string()]),
                 CharCmd::Available { id } => join(".char", &["available".into(), id.to_string()]),
                 CharCmd::BlendRate { target, rate } => join(".char", &["blendrate".into(), target.clone(), rate.to_string()]),
@@ -1258,6 +1290,8 @@ fn parse_command(tag: &str, args_str: &str) -> Option<NodeKind> {
         other => other.to_string(),
     };
     match tag {
+        "deleteVar" if args_str.split_whitespace().count() == 1 =>
+            Some(NodeKind::DeleteVar(args_str.trim().to_owned())),
         "setGlobal" | "set" => {
             let value = if args.len() == 3 && args[1] == Arg::Word("=".into()) {
                 AssignValue::Simple(args[2].clone())
@@ -1366,6 +1400,18 @@ fn parse_command(tag: &str, args_str: &str) -> Option<NodeKind> {
                 "keep" if args.len() == 2 => Some(NodeKind::Char(CharCmd::Keep {
                     id: args[1].script_int(0),
                 })),
+                "order" if args.len() == 3 => Some(NodeKind::Char(CharCmd::Order {
+                    id: args[1].script_int(0),
+                    z: args[2].script_int(0),
+                })),
+                // 先行篇 0x440fcc：缺省两端都是 -1，只写一个时两端相同。
+                "clear" if args.len() <= 3 => {
+                    let from = args.get(1).map_or(-1, |a| a.script_int(0));
+                    Some(NodeKind::Char(CharCmd::Clear {
+                        from,
+                        to: args.get(2).map_or(from, |a| a.script_int(0)),
+                    }))
+                }
                 "order2" if args.len() == 3 => Some(NodeKind::Char(CharCmd::Order2 {
                     id: args[1].script_int(0),
                     z: args[2].script_int(0),
@@ -1914,6 +1960,16 @@ mod generic_command_tests {
         assert_eq!(line.speaker.as_ref().map(|s| s.text.as_str()), Some("合成角色"));
     }
     #[test]
+    fn char_order_and_clear_roundtrip() {
+        let text = ".char order -1 940000\n.char clear\n.char clear 3\n.char clear 2 5\n";
+        let ir = ScriptIr::parse(text);
+        assert_eq!(ir.nodes[0].kind, NodeKind::Char(CharCmd::Order { id: -1, z: 940000 }));
+        assert_eq!(ir.nodes[1].kind, NodeKind::Char(CharCmd::Clear { from: -1, to: -1 }));
+        assert_eq!(ir.nodes[2].kind, NodeKind::Char(CharCmd::Clear { from: 3, to: 3 }));
+        assert_eq!(ir.nodes[3].kind, NodeKind::Char(CharCmd::Clear { from: 2, to: 5 }));
+        assert_eq!(ir.serialize().replace("\r\n", "\n").trim_end(), text.trim_end());
+    }
+    #[test]
     fn parses_extended_named_layers_char_subcommands_and_bare_panel() {
         let src = "\
 @define hero 100e 640 -600\n\
@@ -1989,5 +2045,40 @@ mod movie2_tests {
         let NodeKind::Movie(movie) = &ir.nodes[1].kind else { panic!("movie") };
         assert!(movie.audio.is_none());
         assert_eq!(ir.nodes[1].kind.tag(), "movie");
+    }
+}
+
+/// 剥离行内立绘指令，返回纯正文和按原顺序排列的参数串。
+pub fn split_inline(mut text: &str) -> (String, Vec<&str>) {
+    let mut out = String::with_capacity(text.len());
+    let mut args = Vec::new();
+    while let Some(i) = text.find(['\\', '￥']) {
+        let len = text[i..].chars().next().unwrap().len_utf8();
+        if let Some(rest) = text[i+len..].strip_prefix("x{") {
+            out.push_str(&text[..i]);
+            // 不能把后面正文的注音结束符误当成行内动作的结尾。
+            let Some((params, tail)) = rest.split_once('}').filter(|(p,_)| !p.contains('{')) else {
+                args.push("");
+                text = rest;
+                continue;
+            };
+            args.push(params);
+            text = tail;
+        } else {
+            out.push_str(&text[..i+len]);
+            text = &text[i+len..];
+        }
+    }
+    out.push_str(text);
+    (out, args)
+}
+
+#[test]
+fn broken_inline_does_not_consume_text_or_ruby() {
+    for (text, body) in [(r"甲\x{pos,2正文", "甲pos,2正文"),
+                         (r"甲\x{load,乙{おつ}丙", "甲load,乙{おつ}丙")] {
+        let (clean, ops) = split_inline(text);
+        assert_eq!(clean, body);
+        assert_eq!(ops, [""]);
     }
 }

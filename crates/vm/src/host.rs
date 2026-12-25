@@ -29,7 +29,10 @@ impl StageFilters {
 }
 pub trait Host {
     fn message(&mut self, msg: &Message, is_read: bool);
-    fn message_is_read(&self, _message_no: u32) -> bool {
+    fn capture_view(&self, _view: &mut crate::MessageView) {}
+    fn finish_message(&mut self) {}
+    fn finish_script(&mut self) {}
+    fn message_is_read(&mut self, _script: &str, _message_no: u32) -> bool {
         false
     }
     fn message_complete(&self) -> bool {
@@ -38,6 +41,7 @@ pub trait Host {
     fn voice_playing(&self) -> bool {
         false
     }
+    fn set_cg_registration(&mut self, _enabled: bool) {}
     fn stage(&mut self, s: &Stage);
     fn char_cmd(&mut self, _c: &CharCmd) {}
     fn select(&mut self, _s: &Select) {}

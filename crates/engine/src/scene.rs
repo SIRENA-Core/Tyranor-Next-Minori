@@ -21,6 +21,16 @@ pub struct SceneStand {
     #[serde(default)]
     pub seq: Option<FrameSeq>,
 }
+#[derive(Debug, Clone, PartialEq)]
+struct InlineFade {
+    id: i64,
+    start: u8,
+    target: u8,
+    elapsed: u32,
+    duration: u32,
+    replacement: Option<String>,
+}
+
 /// `.char seq` 的连号逐帧动画状态。`resource` 第一帧取自 `.char load` 给的文件名
 /// （`xxx_0001.png`），之后按 `{prefix}{帧号:04}{ext}` 换图，帧号从 1 起循环。
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -193,6 +203,7 @@ impl BackgroundCrossFade {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActiveTr {
+    pub speed: u32,
     pub spec: TrSpec,
     pub t: u32,
 }
@@ -214,8 +225,8 @@ pub struct MessageState {
     pub visible_total: usize,
     pub is_read: bool,
     pub char_interval: u32,
-    /// `\p` 断点（可见字数），原程序在这里停下等点击再接着显示后面的字。
-    pub pauses: Vec<usize>,
+    /// 可见字数和放行条件；允许同一位置有多个停顿。
+    pub pauses: Vec<(usize, crate::render::text::Pause)>,
     /// 已经点过的断点个数。
     pub pause_cursor: usize,
 }
@@ -228,7 +239,7 @@ impl MessageState {
         voice: Option<String>,
     ) {
         let base = self.visible_total;
-        self.pauses.extend(crate::render::text::pause_points(body).into_iter().map(|p| base + p));
+        self.pauses.extend(crate::render::text::pause_points(body).into_iter().map(|(p,kind)| (base + p,kind)));
         self.body.push_str(body);
         self.visible_total = self.visible_total.saturating_add(visible);
         if speaker.is_some() {
@@ -237,20 +248,42 @@ impl MessageState {
         self.voice = voice;
     }
     pub fn done(&self) -> bool {
-        self.revealed >= self.visible_total
+        self.revealed >= self.visible_total && self.pause_cursor >= self.pauses.len()
     }
     /// 当前这一段能显示到的字数。
     fn segment_limit(&self) -> usize {
-        self.pauses.get(self.pause_cursor).copied().unwrap_or(self.visible_total).min(self.visible_total)
+        self.pauses.get(self.pause_cursor).map(|p| p.0).unwrap_or(self.visible_total).min(self.visible_total)
     }
     /// 停在 `\p` 断点上等点击。
     pub fn paused(&self) -> bool {
-        !self.done() && self.revealed >= self.segment_limit()
+        self.at_pause() && matches!(self.pauses[self.pause_cursor].1, crate::render::text::Pause::Click)
+    }
+    fn at_pause(&self) -> bool {
+        self.pause_cursor < self.pauses.len() && self.revealed >= self.segment_limit()
+    }
+    pub(crate) fn release_voice(&mut self) {
+        if self.at_pause() && matches!(self.pauses[self.pause_cursor].1, crate::render::text::Pause::Voice) {
+            self.pause_cursor += 1;
+            self.char_timer = 0;
+        }
+    }
+    pub(crate) fn skip_text(&mut self) {
+        self.pause_cursor = self.pauses.len();
+        self.revealed = self.visible_total;
+        self.char_timer = 0;
     }
     fn type_tick(&mut self) {
-        if self.done() || self.paused() {
+        if self.at_pause() {
+            if let crate::render::text::Pause::Delay(remaining) = &mut self.pauses[self.pause_cursor].1 {
+                *remaining = remaining.saturating_sub(1);
+                if *remaining == 0 {
+                    self.pause_cursor += 1;
+                    self.char_timer = 0;
+                }
+            }
             return;
         }
+        if self.done() { return; }
         if self.char_timer > 0 {
             self.char_timer -= 1;
             return;
@@ -722,9 +755,10 @@ impl FireflyParticle {
     }
     fn reset(&mut self, base_life: i64) {
         let base_life = base_life.max(1);
+        let (w, h) = crate::stage_fx::canvas();
         for point in &mut self.points {
-            point[0] = (rand_u32() % 2048) as f64 - 512.0;
-            point[1] = (rand_u32() % 1280) as f64 - 320.0;
+            point[0] = (rand_u32() % (2 * w as u32)) as f64 - w as f64 / 2.0;
+            point[1] = (rand_u32() % (2 * h as u32)) as f64 - h as f64 / 2.0;
         }
         self.texture = (rand_u32() % 3) as usize;
         self.age = 0;
@@ -836,12 +870,38 @@ pub const FIREFLY_IMAGES: [&str; 3] = ["FireflyS.png", "FireflyM.png", "FireflyL
 pub const SNOW_IMAGES: [&str; 3] = ["snowS.png", "snowM.png", "snowL.png"];
 #[derive(Debug, Clone, PartialEq)]
 pub struct SnowParticle {
-    pub x: f32,
-    pub y: f32,
-    pub vx: f32,
-    pub vy: f32,
+    pub x: i32,
+    pub y: i32,
     pub texture: usize,
+    fixed: [i64; 2],
+    velocity: [i64; 2],
 }
+impl SnowParticle {
+    // 0x42e5d0：初始散布，重生从上沿开始；主方向速度决定图片。
+    fn spawn(top: bool, random: &mut impl FnMut() -> u32) -> Self {
+        let (w, h) = crate::stage_fx::canvas();
+        let x = (random() % (w as u32 + 100)) as i32;
+        let y = if top { 0 } else { (random() % (h as u32 + 60)) as i32 };
+        let drift = i64::from(random() % 0x2000);
+        let vx = if random() > 0x3fff { drift } else { -drift };
+        let vy = 0x4000 + i64::from(random()) * 2;
+        let texture = if vy < 0x5000 { 0 } else if vy < 0xa000 { 1 } else { 2 };
+        Self {
+            x: x - 50, y: y - 50, texture,
+            fixed: [i64::from(x) << 16, i64::from(y) << 16],
+            velocity: [vx, vy],
+        }
+    }
+
+    fn advance(&mut self, ticks: i64) {
+        // 0x42f490：运动时 y 的偏置为 30，初始化时为 50。
+        self.fixed[0] += self.velocity[0] * ticks;
+        self.fixed[1] += self.velocity[1] * ticks;
+        self.x = (self.fixed[0] / 65536) as i32 - 50;
+        self.y = (self.fixed[1] / 65536) as i32 - 30;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SnowEffect {
     pub particles: Vec<SnowParticle>,
@@ -849,48 +909,29 @@ pub struct SnowEffect {
     pub fading_out: bool,
 }
 impl SnowEffect {
-    pub fn new(count: usize) -> Self {
-        let particles = (0..count)
-            .map(|_| {
-                let tex = (rand_u32() % 3) as usize;
-                SnowParticle {
-                    x: (rand_u32() % 1400) as f32 - 60.0,
-                    y: (rand_u32() % 800) as f32 - 40.0,
-                    vx: -0.35 - (rand_u32() % 40) as f32 * 0.015,
-                    vy: 0.7 + (tex as f32) * 0.45 + (rand_u32() % 20) as f32 * 0.02,
-                    texture: tex,
-                }
-            })
-            .collect();
-        SnowEffect {
-            particles,
-            alpha: 0,
-            fading_out: false,
+    fn new(mut random: impl FnMut() -> u32) -> Self {
+        Self {
+            particles: (0..50).map(|_| SnowParticle::spawn(false, &mut random)).collect(),
+            alpha: 0, fading_out: false,
         }
     }
     pub fn tick(&mut self) -> bool {
         if self.fading_out {
             self.alpha = self.alpha.saturating_sub(4);
-            if self.alpha == 0 {
-                return false;
-            }
+            if self.alpha == 0 { return false; }
         } else {
             self.alpha = self.alpha.saturating_add(4).min(255);
         }
+        // 先行篇 0x451d85 传入 100 Hz 计数，0x423234 直接乘以差值。
+        let (_, h) = crate::stage_fx::canvas();
         for p in &mut self.particles {
-            p.x += p.vx;
-            p.y += p.vy;
-            if p.y > 760.0 {
-                p.y = -24.0;
-                p.x = (rand_u32() % 1400) as f32;
-            }
-            if p.x < -40.0 {
-                p.x = 1320.0;
-            }
+            p.advance(1);
+            if p.y >= h { *p = SnowParticle::spawn(true, &mut rand_u32); }
         }
         true
     }
 }
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scene {
     pub runtime_error: Option<String>,
@@ -905,6 +946,7 @@ pub struct Scene {
     pub prev_stage: Option<StageLayers>,
     pub pending_chars: std::collections::BTreeMap<i64, PendingChar>,
     pub active_chars: std::collections::BTreeMap<i64, SceneStand>,
+    inline_fades: Vec<InlineFade>,
     pub(crate) layer_anims: Vec<LayerMoveAnim>,
     pub walk: Option<crate::stage_fx::WalkScroll>,
     resume_walk: bool,
@@ -934,6 +976,7 @@ pub struct Scene {
     /// `.effect Snow` / `.effect SnowH`（与 `.effect2` 的雪分开，占 `.effect` 槽位）。
     pub effect_snow: Option<SnowEffect>,
     pub snow2: Option<crate::stage_fx::Snow2Effect>,
+    pub rain: Option<crate::stage_fx::RainEffect>,
     /// 特效触发、待宿主播放的音效。
     pub pending_sounds: Vec<String>,
     /// 最近一次写回局部变量 `finderCounter` 的秒数。
@@ -958,6 +1001,7 @@ impl Default for Scene {
             prev_stage: None,
             pending_chars: std::collections::BTreeMap::new(),
             active_chars: std::collections::BTreeMap::new(),
+            inline_fades: Vec::new(),
             layer_anims: Vec::new(),
             walk: None,
             resume_walk: false,
@@ -988,6 +1032,7 @@ impl Default for Scene {
             effect_cutin: None,
             effect_snow: None,
             snow2: None,
+            rain: None,
             pending_sounds: Vec::new(),
             finder_written: 0,
             wscroll2_ratio: 5,
@@ -1141,6 +1186,7 @@ impl Scene {
     ) {
         self.finish_scroll();
         self.cg_anim = None;
+        self.finish_inline_char_ops();
         let old_stage = self.stage_snapshot();
         let pending = std::mem::take(&mut self.pending_chars);
         let mut new_active = std::collections::BTreeMap::new();
@@ -1209,11 +1255,14 @@ impl Scene {
             || !old_stage.stands.is_empty()
             || !old_stage.fg_layers.is_empty()
             || old_stage.fg_prefix.is_some();
-        if self.tr.frames > 0 && old_has_content && changed {
-            let duration_ticks = transition_duration_ticks(self.tr.kind, self.tr.frames);
+        let duration_ticks = transition_duration_ticks(self.tr.kind, self.tr.frames);
+        if duration_ticks > 0 && old_has_content && changed
+            && (!matches!(self.tr.kind, 1 | 18) || self.tr.mask.is_some()) {
+
             self.prev_bg = old_stage.bg.clone();
             self.prev_stage = Some(old_stage);
             self.active_tr = Some(ActiveTr {
+                speed: self.tr.frames,
                 spec: TrSpec {
                     kind: self.tr.kind,
                     mask: self.tr.mask.clone(),
@@ -1240,6 +1289,36 @@ impl Scene {
             if !self.stands.iter().any(|s| s.resource == active.resource && s.z == active.z) {
                 let _ = id;
                 combined.push(active.clone());
+            }
+        }
+        // 源上混合时两个互补的半透明层只覆盖 75%。同位、同一时刻
+        // 收尾的全不透明换图只淡上层；不改变槽位进度、存档或独立淡出。
+        for fade in &self.inline_fades {
+            let Some(base) = self.active_chars.get(&fade.id).filter(|s| s.visible) else { continue };
+            let covered = if fade.replacement.is_some() {
+                (fade.start, fade.target) == (255, 255)
+            } else {
+                matches!((fade.start, fade.target), (0, 255) | (255, 0))
+                    && self.inline_fades.iter().any(|other| {
+                        other.replacement.is_none()
+                            && (other.start, other.target) == (fade.target, fade.start)
+                            && other.duration - other.elapsed == fade.duration - fade.elapsed
+                            && self.active_chars.get(&other.id).is_some_and(|top|
+                                top.visible && top.z > base.z && (top.x, top.y_off) == (base.x, base.y_off))
+                    })
+            };
+            if covered {
+                if let Some(layer) = combined.iter_mut().find(|s| **s == *base) {
+                    layer.alpha = 255;
+                }
+            }
+        }
+        for fade in &self.inline_fades {
+            if let (Some(file), Some(stand)) = (&fade.replacement, self.active_chars.get(&fade.id)) {
+                let alpha = (u64::from(fade.target) * u64::from(fade.elapsed) / u64::from(fade.duration)) as u8;
+                combined.push(SceneStand {
+                    resource: file.clone(), alpha, movie: None, seq: None, ..stand.clone()
+                });
             }
         }
         combined.sort_by_key(|stand| stand.z);
@@ -1324,6 +1403,86 @@ impl Scene {
         }
     }
 
+    // 台词前可直接 load 正号槽而不再 stage。首次行内调用时消费该槽，
+    // 避免下一次 stage 把已换走的表情再带回来。
+    fn inline_slot(&mut self, key: i64) -> bool {
+        if !self.active_chars.contains_key(&key) {
+            self.char_available(key);
+            if !self.active_chars.contains_key(&key) { return false; }
+            self.pending_chars.remove(&key);
+        }
+        true
+    }
+
+    // stage_layers 也保留了一份已提交的槽；替换资源前按旧键定位它。
+    fn edit_inline(&mut self, key: i64, edit: impl FnOnce(&mut SceneStand)) -> bool {
+        if !self.inline_slot(key) { return false; }
+        let active = self.active_chars.get_mut(&key).unwrap();
+        let copy = self.stands.iter_mut().find(|s| s.z == active.z && s.resource == active.resource);
+        edit(active);
+        if let Some(copy) = copy { copy.clone_from(active); }
+        true
+    }
+
+    pub fn char_move_to(&mut self, id: i64, x: i32, y: i32) -> bool {
+        self.edit_inline(id.saturating_abs(), |s| { s.x = x; s.y_off = y.saturating_neg(); })
+    }
+
+    pub fn char_set_visible(&mut self, id: i64, visible: bool) -> bool {
+        self.edit_inline(id.saturating_abs(), |s| s.visible = visible)
+    }
+
+    /// 时长为 10 ms tick，零时长同步提交。
+    pub fn char_fade_to(&mut self, id: i64, duration: u32, alpha: u8) -> bool {
+        self.start_inline(id, duration, alpha, None)
+    }
+
+    pub fn char_replace(&mut self, id: i64, file: &str, duration: u32, alpha: u8) -> bool {
+        self.start_inline(id, duration, alpha, Some(file.to_owned()))
+    }
+
+    fn start_inline(&mut self, id: i64, duration: u32, target: u8, replacement: Option<String>) -> bool {
+        let id = id.saturating_abs();
+        if !self.inline_slot(id) { return false; }
+        let start = self.active_chars[&id].alpha;
+        self.inline_fades.retain(|a| a.id != id);
+        let fade = InlineFade { id, start, target, duration, elapsed: 0, replacement };
+        if duration == 0 { self.commit_inline(fade); } else { self.inline_fades.push(fade); }
+        true
+    }
+
+    fn commit_inline(&mut self, fade: InlineFade) {
+        self.edit_inline(fade.id, |s| {
+            s.alpha = fade.target;
+            if let Some(file) = fade.replacement {
+                s.resource = file;
+                s.movie = None;
+                s.seq = None;
+            }
+        });
+    }
+
+    pub fn finish_inline_char_ops(&mut self) {
+        while let Some(fade) = self.inline_fades.pop() { self.commit_inline(fade); }
+    }
+
+    fn tick_inline(&mut self) {
+        for i in (0..self.inline_fades.len()).rev() {
+            let a = &mut self.inline_fades[i];
+            a.elapsed += 1;
+            if a.elapsed == a.duration {
+                let fade = self.inline_fades.swap_remove(i);
+                self.commit_inline(fade);
+            } else {
+                let end = if a.replacement.is_some() { 0 } else { a.target };
+                let alpha = (u64::from(a.start) * u64::from(a.duration - a.elapsed)
+                    + u64::from(end) * u64::from(a.elapsed)) / u64::from(a.duration);
+                let id = a.id;
+                self.edit_inline(id, |s| s.alpha = alpha as u8);
+            }
+        }
+    }
+
     pub fn char_load(&mut self, id: i64, file: &str) {
         self.char_load_ex(id, file, None);
     }
@@ -1361,6 +1520,24 @@ impl Scene {
                 },
             );
         }
+    }
+    /// 先行篇 0x437a60：只改待上屏那份的层级，与 `pos` 走同一份数据，下次 `.stage` 才生效。
+    pub fn char_order(&mut self, id: i64, z: i64) {
+        self.pending_chars.entry(id.abs()).or_default().z_override = Some(z);
+    }
+    /// 先行篇 0x436b30：立即删掉一段槽位（连同待上屏的内容），首参为 0 时全清（0x436e40）。
+    pub fn char_clear(&mut self, from: i64, to: i64) {
+        let (a, mut b) = (from.saturating_abs(), to.saturating_abs());
+        if b == 0 { b = a; }
+        let range = if from == 0 { 0..=i64::MAX } else { a.min(b)..=a.max(b) };
+        self.finish_inline_char_ops();
+        self.pending_chars.retain(|id, _| !range.contains(id));
+        let stands = &mut self.stands;
+        self.active_chars.retain(|id, gone| {
+            if !range.contains(id) { return true; }
+            stands.retain(|s| s.z != gone.z || s.resource != gone.resource);
+            false
+        });
     }
     pub fn char_order2(&mut self, id: i64, z: i64) {
         let key = id.abs();
@@ -1656,6 +1833,9 @@ impl Scene {
         if let Some(snow2) = &mut self.snow2 {
             snow2.fadeout();
         }
+        if let Some(rain) = &mut self.rain {
+            rain.fading = true;
+        }
         if let Some(cutin) = &mut self.effect_cutin {
             cutin.fadeout();
         }
@@ -1673,12 +1853,17 @@ impl Scene {
         self.effect_cutin = None;
         self.effect_snow = None;
         self.snow2 = None;
+        self.rain = None;
+    }
+    pub fn start_rain(&mut self) {
+        self.end_effect();
+        self.rain = Some(crate::stage_fx::RainEffect::new());
     }
     /// `.effect Snow` / `.effect SnowH`：50 个 snowS/M/L 粒子（ef first 0x50be70，SnowH 0x542320
     /// 只是换了贴图载入方式，运动相同）；参数一律不用（latter 0x46002d 同样无参）。
     pub fn start_effect_snow(&mut self) {
         self.end_effect();
-        self.effect_snow = Some(SnowEffect::new(50));
+        self.effect_snow = Some(SnowEffect::new(rand_u32));
     }
     pub fn start_snow2(&mut self, effect: crate::stage_fx::Snow2Effect) {
         if let Some(current) = &mut self.snow2 {
@@ -1698,7 +1883,7 @@ impl Scene {
         self.effect_cutin = Some(cutin);
     }
     pub fn start_snow(&mut self) {
-        self.snow = Some(SnowEffect::new(48));
+        self.snow = Some(SnowEffect::new(rand_u32));
     }
     pub fn fadeout_snow(&mut self) {
         if let Some(snow) = &mut self.snow {
@@ -1760,6 +1945,7 @@ impl Scene {
                 self.named_layers.commit();
             }
         }
+        self.tick_inline();
         if !self.msg_type_paused {
             if let Some(msg) = &mut self.message {
                 msg.type_tick();
@@ -1948,6 +2134,9 @@ impl Scene {
                     self.snow2 = None;
                 }
             }
+            if self.rain.as_mut().is_some_and(|rain| !rain.tick()) {
+                self.rain = None;
+            }
         }
         if let Some(cutin) = &mut self.effect_cutin {
             if let Some(sound) = cutin.tick() {
@@ -1975,6 +2164,43 @@ impl Scene {
             }
         }
     }
+    /// 单页回看只取画面变量，不允许回看条目的滤镜字段注入其他存档状态。
+    pub(crate) fn from_message_view(view: &eden_vm::MessageView) -> Self {
+        use crate::image_fx::LayerKind;
+        use eden_vm::host::StageFilters;
+        let mut fields = std::collections::BTreeMap::from([
+            ("stage_BGFilename".into(), view.bg.clone()),
+            ("stage_BGX".into(), view.bg_x.clone()),
+            ("stage_BGY".into(), view.bg_y.clone()),
+            ("panel_Mode".into(), view.panel_mode.clone()),
+        ]);
+        for (key, value) in &view.filters {
+            if StageFilters::SCREEN_KEYS.contains(&key.as_str())
+                || StageFilters::OVERLAY_KEYS.contains(&key.as_str())
+                || StageFilters::HSV_KEYS.contains(&key.as_str())
+            {
+                fields.insert(key.clone(), value.clone());
+            }
+        }
+        let mut scene = Self::rebuild_from_system(&fields);
+        scene.panel_override = (!view.panel_resource.is_empty() && view.panel_resource != "*")
+            .then(|| view.panel_resource.clone());
+        scene.fg_layers = view.fg.iter()
+            .filter(|name| !name.is_empty() && *name != "*")
+            .map(|name| scene.fx_name(name, LayerKind::Foreground, None)).collect();
+        scene.fg_x = view.fg_x.parse().unwrap_or(0);
+        scene.fg_y = view.fg_y.parse().unwrap_or(0);
+        scene.stands = view.stands.iter()
+            .filter(|s| !s.resource.is_empty() && s.resource != "*")
+            .map(|s| SceneStand {
+                resource: scene.fx_name(&s.resource, LayerKind::Stand, None),
+                x: s.x, y_off: s.y_off, z: s.z, alpha: s.alpha,
+                visible: true, movie: None, seq: None,
+            }).collect();
+        scene.stands.sort_by_key(|s| s.z);
+        scene
+    }
+
     pub fn rebuild_from_system(
         system: &std::collections::BTreeMap<String, String>,
     ) -> Scene {
@@ -2039,8 +2265,44 @@ impl Scene {
                 Err(error) => log::warn!("无法恢复存档活动立绘图层：{error}"),
             }
         }
+        s.restore_effects(system);
         s
     }
+
+    fn restore_effects(&mut self, fields: &std::collections::BTreeMap<String,String>) {
+        let get = |k: &str| fields.get(k).map_or("", String::as_str);
+        let num = |k: &str, default| get(k).parse::<i64>().unwrap_or(default);
+        let file = get("eff_Filename");
+        let valid = !file.is_empty() && file != "*";
+        let count = num("eff_Count",0);
+        let speed = num("eff_Speed",0);
+        match get("eff_Method") {
+            "CrossFade" | "CrossFade2" => {
+                self.cross_fade = BackgroundCrossFade::parse(file, count, speed);
+            }
+            "Firefly" => self.start_firefly_prefix(
+                if valid { file } else { "Firefly" }, num("eff_Count",45), num("eff_Speed",6000),
+            ),
+            "Snow" | "SnowH" => self.start_effect_snow(),
+            "Rain" => self.start_rain(),
+            kind @ ("Snow2" | "Snow2H" | "Snow2HR") => {
+                if let Some(fx) = crate::stage_fx::Snow2Effect::new(kind,file,count,speed) {
+                    self.start_snow2(fx);
+                }
+            }
+            "Cutin" if valid => {
+                let (w,h) = crate::stage_fx::canvas();
+                let dim = |key, fallback| get(key).parse::<i32>().ok()
+                    .filter(|n| (1..=65536).contains(n)).unwrap_or(fallback);
+                self.start_effect_cutin(crate::stage_fx::EffectCutin::new(
+                    file, dim("eff_Width", w), dim("eff_Height", h), count, speed,
+                ));
+            }
+            _ => {}
+        }
+        if matches!(get("eff2_Method"), "Snow" | "SnowH") { self.start_snow(); }
+    }
+
     pub fn transition_alpha(&self) -> f32 {
         match &self.active_tr {
             None => 1.0,
@@ -2068,11 +2330,7 @@ impl Scene {
 /// `kind == 1`（遮罩过渡）满值 512（`0x43cd1d`）→ `ceil(5120 / speed)` ticks。
 /// 例如 `T 0 40` 为 64 ticks（640 ms）、`T 0 30` 为 86 ticks（860 ms）、`T 0 900` 为 3 ticks（30 ms）。
 fn transition_duration_ticks(kind: i64, speed: u32) -> u32 {
-    if speed == 0 {
-        return 0;
-    }
-    let target: u64 = if kind == 1 { 5120 } else { 2560 };
-    target.div_ceil(u64::from(speed)) as u32
+    crate::transition::duration(kind, speed, crate::stage_fx::canvas())
 }
 fn rand_u32() -> u32 {
     use std::cell::Cell;
@@ -2269,6 +2527,135 @@ mod compat_scene_tests {
     use eden_formats::script::NamedLayerCommand;
 
     #[test]
+    fn inline_trans_promotes_pending_load_without_leaking_to_next_stage() {
+        let mut s = Scene::default();
+        s.char_load(-5, "old");
+        s.stage("bg", 0, 0);
+        s.char_load(6, "new");
+        s.char_blendrate("6", 0);
+        s.char_pos(6, 350, -50);
+        assert!(s.char_fade_to(6, 35, 255));
+        assert!(s.char_fade_to(5, 45, 0));
+        s.finish_inline_char_ops();
+        assert_eq!(s.active_chars[&6].alpha, 255);
+        assert_eq!(s.active_chars[&6].y_off, 50);
+        assert_eq!(s.active_chars[&5].alpha, 0);
+        s.stage("next", 0, 0);
+        assert!(s.visible_stands().is_empty());
+    }
+
+    #[test]
+    fn opaque_inline_expression_keeps_a_backing_layer() {
+        let mut s = Scene::default();
+        s.char_load(105, "old");
+        s.stage_layers(None, vec![], vec![], None);
+        s.char_replace(105, "next", 2, 255);
+        s.tick();
+        let pair = s.visible_stands();
+        assert_eq!((pair[0].alpha, pair[1].alpha), (255, 127));
+        s.tick();
+        s.char_load(106, "new");
+        s.char_fade_to(106, 0, 0);
+        s.char_fade_to(106, 50, 255);
+        for _ in 0..20 { s.tick(); }
+        s.char_fade_to(105, 30, 0);
+        for _ in 0..29 {
+            s.tick();
+            assert_eq!(s.visible_stands()[0].alpha, 255);
+        }
+        s.tick();
+        assert_eq!((s.active_chars[&105].alpha, s.active_chars[&106].alpha), (0, 255));
+    }
+
+    #[test]
+    fn inline_actions_update_committed_slot_and_force_finish() {
+        let mut scene = Scene::default();
+        assert!(!scene.char_replace(1, "x", 1, 255));
+        assert!(!scene.char_fade_to(1, 0, 0));
+        assert!(!scene.char_move_to(1, 0, 0));
+        assert!(!scene.char_set_visible(1, true));
+        scene.char_load(-1, "a");
+        scene.stage_layers(None, vec![], vec![], None);
+        assert!(scene.char_move_to(1, 30, 15));
+        assert!(scene.char_set_visible(-1, false));
+        assert!(!scene.visible_stands()[0].visible);
+        scene.char_set_visible(1, true);
+        scene.char_fade_to(1, 0, 200);
+        scene.char_replace(1, "b", 2, 160);
+        scene.tick();
+        let pair = scene.visible_stands();
+        assert_eq!((pair.len(), pair[0].alpha, pair[1].alpha), (2, 100, 80));
+        scene.tick();
+        assert_eq!(scene.visible_stands().len(), 1);
+        assert_eq!(scene.stands[0].resource, "b");
+        scene.char_fade_to(1, 4, 0);
+        scene.tick();
+        assert_eq!(scene.stands[0].alpha, 120);
+        scene.finish_inline_char_ops();
+        assert_eq!(scene.stands[0].alpha, 0);
+        scene.char_replace(1, "c", 10, 255);
+        scene.finish_inline_char_ops();
+        let s = &scene.active_chars[&1];
+        assert_eq!((s.resource.as_str(), s.x, s.y_off, s.alpha), ("c", 30, -15, 255));
+        scene.char_replace(1, "d", 0, 123);
+        assert_eq!(scene.visible_stands()[0].resource, "d");
+    }
+
+    #[test]
+    fn particles_use_canvas_and_native_ticks() {
+        let saved = crate::stage_fx::canvas();
+        for (w,h) in [(800,600),(1024,640),(1280,720)] {
+            crate::stage_fx::set_canvas(w,h);
+            let mut fire = Firefly::new(30,6000);
+            for point in fire.particles.iter().flat_map(|p| p.points) {
+                assert!((-w/2..3*w/2).contains(&(point[0] as i32)));
+                assert!((-h/2..3*h/2).contains(&(point[1] as i32)));
+            }
+            fire.particles[0].life = 6000;
+            // 沿用原来的首次更新 1 tick，之后每累计 10 tick 更新一次。
+            for _ in 0..6000 { fire.tick(); }
+            assert_eq!(fire.particles[0].age,5991);
+            fire.tick();
+            assert_eq!(fire.particles[0].age,0);
+
+            let mut seed = 1u32;
+            let mut snow = SnowEffect::new(|| {
+                seed = seed.wrapping_mul(214013).wrapping_add(2531011);
+                (seed >> 16) & 0x7fff
+            });
+            assert_eq!(snow.particles.len(),50);
+            for p in &snow.particles {
+                assert!((-50..w+50).contains(&p.x) && (-50..h+10).contains(&p.y));
+                assert!(p.velocity[0].abs() < 0x2000);
+                assert!((0x4000..0x14000).contains(&p.velocity[1]));
+            }
+            for dir in [-1,1] {
+                assert!(snow.particles.iter().any(|p| p.velocity[0].signum()==dir));
+            }
+            for i in 0..3 { assert!(snow.particles.iter().any(|p| p.texture==i)); }
+            snow.particles[0].fixed[1] = 100 << 16; // 隔离重生路径
+            let first = snow.particles[0].clone();
+            snow.particles[1].fixed[1] = i64::from(h+30) << 16;
+            snow.tick();
+            assert_eq!(snow.particles[0].fixed[1], first.fixed[1]+first.velocity[1]);
+            assert_eq!(snow.particles[1].y,-50);
+        }
+        crate::stage_fx::set_canvas(saved.0,saved.1);
+    }
+
+    #[test]
+    fn cuts_for_unknown_or_absent_mask() {
+        for kind in [1, 18, 22, -1, 100] {
+            let mut s = Scene::default();
+            s.set_transition(kind, None, 10);
+            for name in ["old", "new"] {
+                s.stage_layers(Some(BgSlot { name: name.into(), win_x: 0, win_y: 0 }), vec![], vec![], None);
+            }
+            assert!(s.active_tr.is_none() && s.prev_stage.is_none());
+        }
+    }
+
+    #[test]
     fn transition_duration_follows_native_speed_formula() {
         assert_eq!(transition_duration_ticks(0, 0), 0);
         assert_eq!(transition_duration_ticks(0, 40), 64);
@@ -2400,6 +2787,24 @@ mod compat_scene_tests {
     }
 
     #[test]
+    fn char_order_waits_for_stage_and_clear_removes_only_its_slot() {
+        let mut scene = Scene::default();
+        scene.char_load_ex(-1, "a.png", None);
+        scene.char_load_ex(-2, "b.png", None);
+        scene.char_order(-1, 940000);
+        scene.stage("bg.png", 0, 0);
+        assert_eq!(scene.active_chars[&1].z, 940000);
+        assert_eq!(scene.visible_stands().last().unwrap().resource, "a.png");
+        scene.char_order(-1, 5);
+        assert_eq!(scene.active_chars[&1].z, 940000);
+        scene.char_clear(-1, -1);
+        let left: Vec<_> = scene.visible_stands().into_iter().map(|s| s.resource).collect();
+        assert_eq!(left, ["b.png"]);
+        assert!(!scene.pending_chars.contains_key(&1));
+        scene.char_clear(0, 0);
+        assert!(scene.visible_stands().is_empty());
+    }
+    #[test]
     fn named_layer_and_char_extensions_animate_offset_alpha_and_visibility() {
         let mut scene = Scene::default();
         scene.named_layer(&NamedLayerCommand::Define {
@@ -2511,9 +2916,27 @@ mod pause_and_seq_tests {
         }
     }
     #[test]
+    fn timed_and_voice_pauses_block_only_until_release() {
+        let mut m = msg(r"a\wb\vc");
+        m.type_tick();
+        for _ in 0..10 { m.type_tick(); assert_eq!(m.revealed,1); }
+        m.type_tick();
+        for _ in 0..15 { m.type_tick(); assert_eq!(m.revealed,2); }
+        m.release_voice();
+        m.type_tick();
+        assert!(m.done());
+        let mut silent = msg(r"\vX");
+        silent.release_voice();
+        silent.type_tick();
+        assert!(silent.done());
+        let mut skip = msg(r"\wX\vY");
+        skip.skip_text();
+        assert!(skip.done());
+    }
+    #[test]
     fn backslash_p_pauses_until_click() {
         let mut m = msg("ab\\pcd");
-        assert_eq!(m.pauses, vec![2]);
+        assert_eq!(m.pauses, vec![(2,crate::render::text::Pause::Click)]);
         for _ in 0..10 {
             m.type_tick();
         }

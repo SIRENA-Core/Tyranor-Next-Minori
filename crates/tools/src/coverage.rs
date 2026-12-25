@@ -232,6 +232,7 @@ fn classify_node(kind: &NodeKind) -> Option<(String, SupportStatus, String, Opti
             let s = if m.speaker.is_some() { "S" } else { "-" };
             Some(("message".into(), SupportStatus::Implemented, format!("{v}{s}"), None))
         }
+        NodeKind::DeleteVar(_) => Some(("deleteVar".into(), SupportStatus::Implemented, "name".into(), None)),
         NodeKind::SetGlobal(a) => {
             let shape = match &a.value {
                 eden_formats::script::AssignValue::Simple(v) => format!("simple({})", classify_arg(v)),
@@ -300,6 +301,12 @@ fn classify_node(kind: &NodeKind) -> Option<(String, SupportStatus, String, Opti
             CharCmd::Keep { .. } => {
                 Some(("char".into(), SupportStatus::Implemented, "keep(1)".into(), None))
             }
+            CharCmd::Order { .. } => {
+                Some(("char".into(), SupportStatus::Implemented, "order(2)".into(), None))
+            }
+            CharCmd::Clear { .. } => {
+                Some(("char".into(), SupportStatus::Implemented, "clear".into(), None))
+            }
             CharCmd::Order2 { .. } => {
                 Some(("char".into(), SupportStatus::Implemented, "order2(2)".into(), None))
             }
@@ -338,12 +345,16 @@ fn classify_node(kind: &NodeKind) -> Option<(String, SupportStatus, String, Opti
         NodeKind::Transition(t) => {
             let mask_ty = classify_arg(&t.mask);
             let shape = format!("kind={},mask={mask_ty}", t.kind);
-            // Other kinds currently fall back to a dissolve in the renderer.
+            // 2 型已按原曲线缩放，历史帧混合仍缺，3–13 暂用淡化；未知整数（含 22）按原程序直切。
             let status = match t.kind {
-                Arg::Int(0 | 1) => SupportStatus::Implemented,
+                Arg::Int(2..=13) => SupportStatus::Partial,
+                Arg::Int(_) => SupportStatus::Implemented,
                 _ => SupportStatus::Partial,
             };
-            let detail = (status == SupportStatus::Partial).then(|| shape.clone());
+            let detail = (status == SupportStatus::Partial).then(|| match t.kind {
+                Arg::Int(2) => format!("{shape}（原曲线，未混合上一帧）"),
+                _ => shape.clone(),
+            });
             Some(("transition".into(), status, shape, detail))
         }
         NodeKind::Wait(w) => Some((
@@ -405,7 +416,7 @@ fn classify_node(kind: &NodeKind) -> Option<(String, SupportStatus, String, Opti
         NodeKind::Pragma(p) => {
             let known = matches!(
                 p.name.as_str(),
-                "monologue" | "monologue_end" | "clear_global_var" | "clear_local_var"
+                "skip_enable" | "skip_disable" | "monologue" | "monologue_end" | "clear_global_var" | "clear_local_var"
             ) || p.name.starts_with("enable_")
                 || p.name.starts_with("disable_");
             let status = if known {
@@ -468,7 +479,7 @@ fn classify_node(kind: &NodeKind) -> Option<(String, SupportStatus, String, Opti
             let known = matches!(
                 name.as_str(),
                 "CrossFade" | "CrossFade2" | "Firefly" | "WScroll2" | "WScrollST" | "Snow" | "SnowH" | "Snow2"
-                    | "Snow2H" | "Snow2HR" | "Cutin" | "fadeout" | "end" | "*"
+                    | "Snow2H" | "Snow2HR" | "Rain" | "Cutin" | "fadeout" | "end" | "*"
             );
             let status = if known {
                 SupportStatus::Implemented
@@ -576,11 +587,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recognizes_skip_and_variable_commands() {
+        let ir = ScriptIr::parse(".pragma skip_disable\n.deleteVar x\n.pragma skip_enable");
+        let mut report = CoverageReport::new("synthetic","ja");
+        report.analyze_script("a",&ir);
+        assert_eq!(report.implemented_lines,3);
+    }
+
+    #[test]
     fn reports_fallback_transitions_separately() {
-        let ir = ScriptIr::parse(".transition 0 * 40\n.transition 1 mask.png 30\n.transition 17 * 40");
+        let ir = ScriptIr::parse(".transition 0 * 40\n.transition 1 mask.png 30\n.transition 17 * 40\n.transition 22 * 40\n.transition 2 * 40");
         let mut report = CoverageReport::new("test", "ja");
         report.analyze_script("test.sc", &ir);
-        assert_eq!((report.implemented_lines, report.partial_lines), (2, 1));
+        assert_eq!((report.implemented_lines, report.partial_lines), (4, 1));
     }
 
     #[test]
@@ -589,7 +608,7 @@ mod tests {
             "\
 .stage * bg.png 0 0\n\
 .char custom 1 2\n\
-.effect Rain 30\n\
+.effect Unknown 30\n\
 .pragma custom_flag\n\
 @unknown_cmd foo 10 20\n\
 .end\n",

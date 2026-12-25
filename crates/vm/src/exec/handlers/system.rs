@@ -3,6 +3,10 @@ use crate::host::Host;
 use eden_formats::script::NodeKind;
 pub fn exec<H: Host>(vm: &mut Vm<H>) -> crate::Step {
     match &vm.ir.nodes[vm.pc as usize - 1].kind {
+        NodeKind::DeleteVar(name) => {
+            vm.locals.remove(name);
+            vm.globals.remove(name);
+        }
         NodeKind::SetGlobal(a) => {
             let (var, val) = (a.var.clone(), a.value.clone());
             vm.set_var(true, &var, &val)
@@ -36,6 +40,11 @@ pub fn exec<H: Host>(vm: &mut Vm<H>) -> crate::Step {
         NodeKind::Pragma(p) => {
             let name = p.name.clone();
             vm.pragmas.insert(name.clone());
+            match name.as_str() {
+                "skip_enable" => { vm.pragmas.remove("skip_disable"); }
+                "skip_disable" => { vm.pragmas.remove("skip_enable"); }
+                _ => {}
+            }
             if let Some(base) = name.strip_prefix("enable_") {
                 vm.pragmas.remove(&format!("disable_{base}"));
             }

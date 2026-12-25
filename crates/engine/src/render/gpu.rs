@@ -87,12 +87,42 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, @l
 @group(0) @binding(0) var samp: sampler;
 @group(0) @binding(1) var tex_new: texture_2d<f32>;
 @group(0) @binding(2) var tex_mask: texture_2d<f32>;
-@group(0) @binding(3) var prog: texture_2d<f32>; // 1x1 R32Float 进度
+@group(0) @binding(3) var tex_old: texture_2d<f32>;
 @fragment fn fs(in: VSOut) -> @location(0) vec4<f32> {
-    let m = textureSample(tex_mask, samp, in.uv).r;
-    let p = textureLoad(prog, vec2<i32>(0, 0), 0).r;
-    let on = select(0.0, 1.0, m <= p);
-    return textureSample(tex_new, samp, in.uv) * vec4<f32>(1.0, 1.0, 1.0, on);
+    let size = vec2<f32>(textureDimensions(tex_old));
+    let uv = in.pos.xy / size;
+    let old = textureSample(tex_old, samp, uv);
+    let next = textureSample(tex_new, samp, uv);
+    let kind = i32(round(in.color.x));
+    let p = round(in.color.y);
+    let m = round(textureSample(tex_mask, samp, in.uv).r * 255.0);
+    var a = min(p / 256.0, 1.0);
+    if kind == 1 { a = clamp(p - m - 1.0, 0.0, 255.0) / 255.0; }
+    if kind == 18 { a = select(0.0, 1.0, 255.0 - m <= p); }
+    // 从逻辑画布坐标映射到离屏纹理，跳过信箱黑边。
+    let span = 1.0 / (size * vec2<f32>(dpdx(in.uv.x), dpdy(in.uv.y)));
+    let origin = (vec2<f32>(1.0) - span) * 0.5;
+    if kind >= 14 && kind <= 17 {
+        let extent = in.color.zw;
+        if all(in.uv < extent) {
+            return textureSampleLevel(tex_new, samp, origin + span * in.uv / extent, 0.0);
+        }
+        if kind == 15 {
+            if all(in.uv >= extent) {
+                let q = (in.uv - extent) / (vec2<f32>(1.0) - extent);
+                return textureSampleLevel(tex_old, samp, origin + span * q, 0.0);
+            }
+            return vec4<f32>(0.0,0.0,0.0,1.0);
+        }
+        return old;
+    }
+    if kind == 2 {
+        // 部分实现：缩放比例来自原曲线，未混入前一帧。
+        let q = vec2<f32>(0.5) + (uv - vec2<f32>(0.5)) * in.color.zw;
+        if p < 200.0 { return textureSampleLevel(tex_old, samp, q, 0.0); }
+        return textureSampleLevel(tex_new, samp, q, 0.0);
+    }
+    return mix(old, next, a);
 }
 "#;
 const MOVIE_WGSL: &str = r#"
@@ -146,28 +176,17 @@ struct TextureEntry {
     last_used: u64,
 }
 struct StageTarget {
-    view: wgpu::TextureView,
-    bind: wgpu::BindGroup,
+    old: wgpu::TextureView,
+    new: wgpu::TextureView,
     size: wgpu::Extent3d,
 }
+/// 舞台之外的面板、文字和叠加层不参与过渡。
 #[derive(Clone)]
 pub(crate) struct StageFade {
-    layers: std::ops::Range<usize>,
-    progress: f32,
-}
-impl StageFade {
-    /// 逐层淡入会让新背景透过立绘。保留图层自身的不透明度，只对合成结果淡入。
-    pub(crate) fn compose<T>(
-        sprites: &mut Vec<SpriteDraw>,
-        progress: f32,
-        has_stands: bool,
-        push: impl FnOnce(&mut Vec<SpriteDraw>, f32) -> T,
-    ) -> (T, Option<Self>) {
-        let start = sprites.len();
-        let result = push(sprites, if has_stands { 1.0 } else { progress });
-        let fade = has_stands.then_some(Self { layers: start..sprites.len(), progress });
-        (result, fade)
-    }
+    pub old: std::ops::Range<usize>,
+    pub new: std::ops::Range<usize>,
+    pub kind: i64,
+    pub progress: u32,
 }
 struct EffectTexture {
     texture: wgpu::Texture,
@@ -276,10 +295,8 @@ fn max_effect_pixel(
 }
 #[derive(Clone)]
 pub struct MaskTransitionDraw {
-    pub image: String,
     pub mask: String,
     pub rect: [f32; 4],
-    pub progress: f32,
 }
 /// 宿主控件位图（预乘 alpha 的 RGBA8）。`id` 相同视为内容相同。
 pub struct OverlayBitmap {
@@ -317,9 +334,6 @@ pub struct Renderer {
     mask_bgl: wgpu::BindGroupLayout,
     movie_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    progress_tex: wgpu::Texture,
-    progress_view: wgpu::TextureView,
-    progress_bind: Option<wgpu::BindGroup>,
     stage_target: Option<StageTarget>,
     effect_texture: Option<EffectTexture>,
     movie_texture: Option<MovieTexture>,
@@ -362,6 +376,13 @@ impl Renderer {
         );
         let surface = instance
             .create_surface(wgpu::SurfaceTarget::Window(Box::new(window)))?;
+        Self::with_surface(instance, Some(surface), phys_w, phys_h).await
+    }
+
+    async fn with_surface(
+        instance: wgpu::Instance, surface: Option<wgpu::Surface<'static>>,
+        phys_w: u32, phys_h: u32,
+    ) -> anyhow::Result<Self> {
         let adapter = instance
             .request_adapter(
                 &wgpu::RequestAdapterOptions {
@@ -374,7 +395,7 @@ impl Renderer {
                             }
                         })
                         .unwrap_or(wgpu::PowerPreference::LowPower),
-                    compatible_surface: Some(&surface),
+                    compatible_surface: surface.as_ref(),
                     force_fallback_adapter: false,
                 },
             )
@@ -387,7 +408,7 @@ impl Renderer {
                 },
             )
             .await?;
-        let caps = surface.get_capabilities(&adapter);
+        let caps = surface.as_ref().map(|s| s.get_capabilities(&adapter)).unwrap_or_default();
         let format = caps
             .formats
             .iter()
@@ -397,7 +418,7 @@ impl Renderer {
                     f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
                 )
             })
-            .unwrap_or(caps.formats[0]);
+            .or_else(|| caps.formats.first().copied()).unwrap_or(wgpu::TextureFormat::Rgba8Unorm);
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -405,10 +426,10 @@ impl Renderer {
             height: phys_h.max(1),
             present_mode: wgpu::PresentMode::Fifo,
             desired_maximum_frame_latency: 2,
-            alpha_mode: caps.alpha_modes[0],
+            alpha_mode: caps.alpha_modes.first().copied().unwrap_or(wgpu::CompositeAlphaMode::Auto),
             view_formats: vec![],
         };
-        surface.configure(&device, &config);
+        if let Some(surface) = &surface { surface.configure(&device, &config); }
         let sampler = device
             .create_sampler(
                 &wgpu::SamplerDescriptor {
@@ -490,7 +511,7 @@ impl Renderer {
                             visibility: wgpu::ShaderStages::FRAGMENT,
                             ty: wgpu::BindingType::Texture {
                                 sample_type: wgpu::TextureSampleType::Float {
-                                    filterable: false,
+                                    filterable: true,
                                 },
                                 view_dimension: wgpu::TextureViewDimension::D2,
                                 multisampled: false,
@@ -697,32 +718,13 @@ impl Renderer {
             wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
             "fs",
         );
-        let progress_tex = device
-            .create_texture(
-                &wgpu::TextureDescriptor {
-                    label: Some("progress"),
-                    size: wgpu::Extent3d {
-                        width: 1,
-                        height: 1,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::R32Float,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING
-                        | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                },
-            );
-        let progress_view = progress_tex.create_view(&Default::default());
         Ok(Renderer {
             overlay: Vec::new(),
             overlay_textures: HashMap::new(),
             overlay_vertex_buffer: None,
             device,
             queue,
-            surface: Some(surface),
+            surface,
             instance,
             config,
             sprite_pipe,
@@ -738,9 +740,6 @@ impl Renderer {
             mask_bgl,
             movie_bgl,
             sampler,
-            progress_tex,
-            progress_view,
-            progress_bind: None,
             stage_target: None,
             effect_texture: None,
             movie_texture: None,
@@ -1645,6 +1644,22 @@ impl Renderer {
         resources: &dyn ResourceStore,
         out: &Path,
     ) -> anyhow::Result<()> {
+        let rgba = self.offscreen_pixels(vp, draw, mask_tr, atlas, resources)?;
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, vp.phys_w, vp.phys_h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header()?;
+            writer.write_image_data(&rgba)?;
+        }
+        std::fs::write(out, png_bytes)?;
+        log::info!("离屏截图 → {}", out.display());
+        Ok(())
+    }
+
+    fn offscreen_pixels(&mut self, vp: &Viewport, draw: &FrameDraw, mask_tr: Option<&MaskTransitionDraw>,
+        atlas: &mut GlyphAtlas, resources: &dyn ResourceStore) -> anyhow::Result<Vec<u8>> {
         let size = wgpu::Extent3d {
             width: vp.phys_w,
             height: vp.phys_h,
@@ -1720,17 +1735,7 @@ impl Renderer {
                 }
             }
         }
-        let mut png_bytes = Vec::new();
-        {
-            let mut enc = png::Encoder::new(&mut png_bytes, vp.phys_w, vp.phys_h);
-            enc.set_color(png::ColorType::Rgba);
-            enc.set_depth(png::BitDepth::Eight);
-            let mut writer = enc.write_header()?;
-            writer.write_image_data(&rgba)?;
-        }
-        std::fs::write(out, png_bytes)?;
-        log::info!("离屏截图 → {}", out.display());
-        Ok(())
+        Ok(rgba)
     }
     pub fn render_thumbnail_png(
         &mut self,
@@ -1918,7 +1923,7 @@ impl Renderer {
         if self.stage_target.as_ref().is_some_and(|target| target.size == size) {
             return;
         }
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+        let make = || self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("stage-fade"),
             size,
             mip_level_count: 1,
@@ -1927,23 +1932,8 @@ impl Renderer {
             format: self.config.format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
-        });
-        let view = texture.create_view(&Default::default());
-        let bind = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("stage-fade"),
-            layout: &self.tex_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-            ],
-        });
-        self.stage_target = Some(StageTarget { view, bind, size });
+        }).create_view(&Default::default());
+        self.stage_target = Some(StageTarget { old: make(), new: make(), size });
     }
 
     fn submit_to(
@@ -1986,15 +1976,17 @@ impl Renderer {
             ];
             verts.extend_from_slice(&Self::quad_verts(vp, g.rect, uv, g.color));
         }
-        let mask_range = mask_tr
-            .map(|m| {
-                let start = verts.len();
-                verts
-                    .extend_from_slice(
-                        &Self::quad_verts(vp, m.rect, [0.0, 0.0, 1.0, 1.0], [1.0; 4]),
-                    );
-                start..verts.len()
-            });
+        let composite = draw.stage_fade.as_ref().map(|fade| {
+            self.ensure_stage_target(vp);
+            let start = verts.len() as u32;
+            let rect = mask_tr.map_or([0.0, 0.0, vp.logical_w, vp.logical_h], |m| m.rect);
+            let missing = matches!(fade.kind, 1 | 18)
+                && !mask_tr.is_some_and(|m| self.textures.contains_key(&m.mask));
+            let params = if missing { [0.0, 256.0, 1.0, 1.0] }
+                else { crate::transition::params(fade.kind, fade.progress, vp.logical_w, vp.logical_h) };
+            verts.extend(Self::quad_verts(vp, rect, [0.0, 0.0, 1.0, 1.0], params));
+            (fade, start..verts.len() as u32)
+        });
         let effect_range = if draw.effects.is_empty() {
             None
         } else {
@@ -2042,25 +2034,11 @@ impl Renderer {
             let end = movie_range.as_ref().map_or(verts.len(), |r| r.start);
             rotate_ndc(vp, &mut verts[..end], draw.rotation);
         }
-        // 震屏和旋转已经作用于舞台顶点，合成时按物理像素一对一采样。
-        let composite = draw.stage_fade.as_ref().map(|fade| {
-            self.ensure_stage_target(vp);
-            let start = verts.len() as u32;
-            let (w, h) = (vp.phys_w as f32, vp.phys_h as f32);
-            verts.extend(Self::quad_verts(
-                &Viewport::with_logical(vp.phys_w, vp.phys_h, w, h),
-                [0.0, 0.0, w, h],
-                [0.0, 0.0, 1.0, 1.0],
-                [fade.progress; 4],
-            ));
-            (fade, start..verts.len() as u32)
-        });
         let mut pinned: std::collections::HashSet<String> = sprite_ranges
             .iter()
             .map(|(_, name)| name.clone())
             .collect();
         if let Some(mask) = mask_tr {
-            pinned.insert(mask.image.clone());
             pinned.insert(mask.mask.clone());
         }
         for name in &pinned {
@@ -2087,75 +2065,26 @@ impl Renderer {
                     )
             });
         self.queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&verts));
-        if let Some(m) = mask_tr {
-            self.queue
-                .write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self.progress_tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    bytemuck::cast_slice(&[m.progress.clamp(0.0, 1.0) + 1.0 / 255.0]),
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(4),
-                        rows_per_image: Some(1),
-                    },
-                    wgpu::Extent3d {
-                        width: 1,
-                        height: 1,
-                        depth_or_array_layers: 1,
-                    },
-                );
-        }
-        if let Some(m) = mask_tr {
-            if !self.textures.contains_key(&m.image) {
-                if let Some(img) = resources.request_image(&m.image).ready() {
-                    self.ensure_texture(&m.image, &img, true);
-                }
-            }
-            if !self.textures.contains_key(&m.mask) {
-                if let Some(img) = resources.request_image(&m.mask).ready() {
-                    self.ensure_texture(&m.mask, &img, false);
-                }
-            }
-            let new_view = self.textures.get(&m.image).map(|e| e.view.clone());
-            let mask_view = self.textures.get(&m.mask).map(|e| e.view.clone());
-            if let (Some(nv), Some(mv)) = (new_view, mask_view) {
-                self.progress_bind = Some(
-                    self
-                        .device
-                        .create_bind_group(
-                            &wgpu::BindGroupDescriptor {
-                                label: Some("mask-bind"),
-                                layout: &self.mask_bgl,
-                                entries: &[
-                                    wgpu::BindGroupEntry {
-                                        binding: 0,
-                                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                                    },
-                                    wgpu::BindGroupEntry {
-                                        binding: 1,
-                                        resource: wgpu::BindingResource::TextureView(&nv),
-                                    },
-                                    wgpu::BindGroupEntry {
-                                        binding: 2,
-                                        resource: wgpu::BindingResource::TextureView(&mv),
-                                    },
-                                    wgpu::BindGroupEntry {
-                                        binding: 3,
-                                        resource: wgpu::BindingResource::TextureView(
-                                            &self.progress_view,
-                                        ),
-                                    },
-                                ],
-                            },
-                        ),
-                );
-            }
-        }
         self.ensure_atlas(atlas);
+        let bind = composite.as_ref().map(|_| {
+            let target = self.stage_target.as_ref().unwrap();
+            let mask = mask_tr.and_then(|m| self.textures.get(&m.mask));
+            let texture = |binding, view| wgpu::BindGroupEntry {
+                binding, resource: wgpu::BindingResource::TextureView(view),
+            };
+            self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("stage-transition"),
+                layout: &self.mask_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0, resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    texture(1, &target.new),
+                    texture(2, mask.map_or(&target.new, |m| &m.view)),
+                    texture(3, &target.old),
+                ],
+            })
+        });
         self.vertex_buffer = Some(buffer);
         let mut enc = self
             .device
@@ -2165,25 +2094,28 @@ impl Renderer {
                 },
             );
         if let Some(fade) = &draw.stage_fade {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("stage-fade"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.stage_target.as_ref().unwrap().view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            let (x, y, w, h) = vp.scissor();
-            pass.set_scissor_rect(x, y, w.max(1), h.max(1));
-            pass.set_vertex_buffer(0, self.vertex_buffer.as_ref().unwrap().slice(..));
-            self.draw_sprites(&mut pass, &sprite_ranges[fade.layers.clone()]);
+            let target = self.stage_target.as_ref().unwrap();
+            for (view, range) in [(&target.old, &fade.old), (&target.new, &fade.new)] {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("stage-fade"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                let (x, y, w, h) = vp.scissor();
+                pass.set_scissor_rect(x, y, w.max(1), h.max(1));
+                pass.set_vertex_buffer(0, self.vertex_buffer.as_ref().unwrap().slice(..));
+                self.draw_sprites(&mut pass, &sprite_ranges[range.clone()]);
+            }
         }
         {
             let mut rpass = enc
@@ -2211,21 +2143,13 @@ impl Renderer {
             rpass.set_vertex_buffer(0, self.vertex_buffer.as_ref().unwrap().slice(..));
             let base = &sprite_ranges[..base_sprite_count];
             if let Some((fade, quad)) = composite {
-                self.draw_sprites(&mut rpass, &base[..fade.layers.start]);
-                rpass.set_pipeline(&self.sprite_pipe);
-                rpass.set_bind_group(0, &self.stage_target.as_ref().unwrap().bind, &[]);
+                self.draw_sprites(&mut rpass, &base[..fade.old.start]);
+                rpass.set_pipeline(&self.mask_pipe);
+                rpass.set_bind_group(0, bind.as_ref().unwrap(), &[]);
                 rpass.draw(quad, 0..1);
-                self.draw_sprites(&mut rpass, &base[fade.layers.end..]);
+                self.draw_sprites(&mut rpass, &base[fade.new.end..]);
             } else {
                 self.draw_sprites(&mut rpass, base);
-            }
-            if let (Some(range), Some(bind)) = (
-                mask_range,
-                self.progress_bind.as_ref(),
-            ) {
-                rpass.set_pipeline(&self.mask_pipe);
-                rpass.set_bind_group(0, bind, &[]);
-                rpass.draw(range.start as u32..range.end as u32, 0..1);
             }
             if let (Some(range), Some(effect)) = (
                 effect_range,
@@ -2301,33 +2225,7 @@ impl Renderer {
 
 #[cfg(test)]
 mod blend_tests {
-    use super::{sprite_blend, SpriteBlend, SpriteDraw, StageFade};
-
-    #[test]
-    fn stand_fade_groups_only_the_new_stage_and_preserves_layer_opacity() {
-        let mut sprites = vec![SpriteDraw::full("old")];
-        let (_, fade) = StageFade::compose(&mut sprites, 0.5, true, |sprites, opacity| {
-            for (name, alpha) in [("bg", 1.0), ("stand", 1.0), ("overlay", 0.3)] {
-                let mut sprite = SpriteDraw::full(name);
-                sprite.color = [alpha * opacity; 4];
-                sprites.push(sprite);
-            }
-        });
-        sprites.push(SpriteDraw::full("panel"));
-        let fade = fade.unwrap();
-        assert_eq!(fade.layers, 1..4);
-        assert_eq!(fade.progress, 0.5);
-        assert_eq!(sprites[1].color, [1.0; 4]);
-        assert_eq!(sprites[2].color, [1.0; 4]);
-        assert_eq!(sprites[3].color, [0.3; 4]);
-    }
-
-    #[test]
-    fn background_only_fade_keeps_direct_blending() {
-        let (opacity, fade) = StageFade::compose(&mut Vec::new(), 0.4, false, |_, a| a);
-        assert!(fade.is_none());
-        assert_eq!(opacity, 0.4);
-    }
+    use super::{sprite_blend, SpriteBlend};
 
     #[test]
     fn detects_blend_mode_from_resource_suffix_ignoring_case_and_fx() {
@@ -2348,3 +2246,84 @@ mod blend_tests {
     }
 }
 
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod transition_pixels {
+    use super::*;
+    use crate::resource::{ResourceGroup, ResourceState};
+    use std::rc::Rc;
+
+    struct Synthetic;
+    impl ResourceStore for Synthetic {
+        fn request_bytes(&self, _: ResourceGroup, _: &str) -> ResourceState<Rc<[u8]>> {
+            ResourceState::Missing
+        }
+        fn request_image(&self, name: &str) -> ResourceState<Rc<Image>> {
+            let rgba = match name {
+                "old" => vec![255, 0, 0, 255],
+                "bg" => vec![0, 255, 0, 255],
+                "stand" => vec![0, 0, 255, 255],
+                "mask" => vec![0,0,0,255, 128,128,128,255, 255,255,255,255],
+                _ => return ResourceState::Missing,
+            };
+            let w = rgba.len() as u32 / 4;
+            ResourceState::Ready(Rc::new(Image {
+                w, h: 1, logical_w: w as f32, logical_h: 1.0, rgba, offsets: [0; 4],
+            }))
+        }
+        fn script(&self, _: &str) -> Option<Rc<eden_formats::ScriptIr>> { None }
+        fn pump(&self) {}
+    }
+
+    #[test]
+    fn whole_stage_pixels() {
+        let instance = wgpu::Instance::new(&Default::default());
+        let Ok(mut gpu) = pollster::block_on(Renderer::with_surface(instance, None, 800, 600)) else {
+            eprintln!("无离屏 GPU，跳过像素对比");
+            return;
+        };
+        let mut atlas = GlyphAtlas::from_system().unwrap();
+        gpu.prefetch(&Synthetic, &["old", "bg", "stand", "mask"]);
+        for (w,h) in [(800,600), (1024,640), (1280,720)] {
+            let (x,y) = (w as f32,h as f32);
+            let vp = Viewport::with_logical(w,h,x,y);
+            let mut stand = SpriteDraw::full_sized("stand", x, y/2.0);
+            stand.rect[1] = y/2.0;
+            let mut frame = FrameDraw {
+                sprites: vec![SpriteDraw::full_sized("old",x,y), SpriteDraw::full_sized("bg",x,y), stand],
+                sprites2: vec![], glyphs: vec![], glyphs2: vec![], effects: vec![], movie: None,
+                layer_movies: vec![], rotation: 0.0, stage_fade: None, fg_rotation: None,
+            };
+            let mask = MaskTransitionDraw { mask: "mask".into(), rect: [0.0,0.0,x,y] };
+            let mut sample = |kind, progress, points: &[(u32,u32)]| {
+                frame.stage_fade = Some(StageFade { old: 0..1, new: 1..3, kind, progress });
+                let data = gpu.offscreen_pixels(&vp, &frame, Some(&mask), &mut atlas, &Synthetic).unwrap();
+                points.iter().map(|&(x,y)| {
+                    let i = ((y*w+x)*4) as usize;
+                    [data[i],data[i+1],data[i+2]]
+                }).collect::<Vec<_>>()
+            };
+            let points = [(1,h-2), (w/2,h-2), (w-2,h-2)];
+            let red = [255,0,0];
+            let blue = [0,0,255];
+            assert_eq!(sample(1,0,&points), [red;3]);
+            assert_eq!(sample(1,512,&points), [blue;3]);
+            let mid = sample(1,256,&points);
+            assert_eq!((mid[0],mid[2]), (blue, red));
+            assert!(mid[1][0].abs_diff(128)<=1 && mid[1][1]==0 && mid[1][2].abs_diff(127)<=1);
+            let half = sample(0,128,&points)[1];
+            // UNORM 的 127.5 在不同后端可能向任一侧舍入。
+            assert!(half[0].abs_diff(128)<=1 && half[1]==0 && half[2].abs_diff(128)<=1);
+            assert_eq!(sample(18,64,&points), [red,red,blue]);
+            assert_eq!(sample(18,255,&points), [blue;3]);
+            assert_eq!(sample(2,199,&points), [red;3]);
+            assert_eq!(sample(2,200,&points), [blue;3]);
+            // 立绘只占源图下半部，缩放后在上半屏也应看见它。
+            let corners = [(w/4,3*h/8),(3*w/4,3*h/8),(w/4,3*h/4),(3*w/4,3*h/4)];
+            assert_eq!(sample(14,w/2,&corners), [blue,red,red,red]);
+            assert_eq!(sample(15,w/2,&corners), [blue,[0;3],[0;3],red]);
+            assert_eq!(sample(16,h/2,&corners), [blue,blue,red,red]);
+            assert_eq!(sample(17,w/2,&corners), [[0,255,0],red,blue,red]);
+        }
+    }
+}
