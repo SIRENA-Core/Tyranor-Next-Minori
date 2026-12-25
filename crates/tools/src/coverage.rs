@@ -339,13 +339,16 @@ fn classify_node(kind: &NodeKind) -> Option<(String, SupportStatus, String, Opti
         NodeKind::Transition(t) => {
             let mask_ty = classify_arg(&t.mask);
             let shape = format!("kind={},mask={mask_ty}", t.kind);
-            // 2 型缩放为近似，3–13 暂用淡化；未知整数（含 22）按原程序直切。
+            // 2 型已按原曲线缩放，历史帧混合仍缺，3–13 暂用淡化；未知整数（含 22）按原程序直切。
             let status = match t.kind {
                 Arg::Int(2..=13) => SupportStatus::Partial,
                 Arg::Int(_) => SupportStatus::Implemented,
                 _ => SupportStatus::Partial,
             };
-            let detail = (status == SupportStatus::Partial).then(|| shape.clone());
+            let detail = (status == SupportStatus::Partial).then(|| match t.kind {
+                Arg::Int(2) => format!("{shape}（原曲线，未混合上一帧）"),
+                _ => shape.clone(),
+            });
             Some(("transition".into(), status, shape, detail))
         }
         NodeKind::Wait(w) => Some((

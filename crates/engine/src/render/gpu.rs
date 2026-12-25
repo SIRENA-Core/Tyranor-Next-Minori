@@ -117,9 +117,8 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, @l
         return old;
     }
     if kind == 2 {
-        // 近似：缺 0x4f5328 比例表及历史帧混合，先用对称线性放大。
-        let zoom = 2.0 - abs(p - 200.0) / 200.0;
-        let q = vec2<f32>(0.5) + (uv - vec2<f32>(0.5)) / zoom;
+        // 部分实现：缩放比例来自原曲线，未混入前一帧。
+        let q = vec2<f32>(0.5) + (uv - vec2<f32>(0.5)) * in.color.zw;
         if p < 200.0 { return textureSampleLevel(tex_old, samp, q, 0.0); }
         return textureSampleLevel(tex_new, samp, q, 0.0);
     }
