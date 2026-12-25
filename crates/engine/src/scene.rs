@@ -2130,6 +2130,8 @@ impl Scene {
             }
         }
         let mut scene = Self::rebuild_from_system(&fields);
+        scene.panel_override = (!view.panel_resource.is_empty() && view.panel_resource != "*")
+            .then(|| view.panel_resource.clone());
         scene.fg_layers = view.fg.iter()
             .filter(|name| !name.is_empty() && *name != "*")
             .map(|name| scene.fx_name(name, LayerKind::Foreground, None)).collect();

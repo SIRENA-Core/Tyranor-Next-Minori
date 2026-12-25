@@ -2006,9 +2006,11 @@ pub fn split_inline(mut text: &str) -> (String, Vec<&str>) {
         let len = text[i..].chars().next().unwrap().len_utf8();
         if let Some(rest) = text[i+len..].strip_prefix("x{") {
             out.push_str(&text[..i]);
-            let Some((params, tail)) = rest.split_once('}') else {
+            // 不能把后面正文的注音结束符误当成行内动作的结尾。
+            let Some((params, tail)) = rest.split_once('}').filter(|(p,_)| !p.contains('{')) else {
                 args.push("");
-                return (out, args);
+                text = rest;
+                continue;
             };
             args.push(params);
             text = tail;
@@ -2019,4 +2021,14 @@ pub fn split_inline(mut text: &str) -> (String, Vec<&str>) {
     }
     out.push_str(text);
     (out, args)
+}
+
+#[test]
+fn broken_inline_does_not_consume_text_or_ruby() {
+    for (text, body) in [(r"甲\x{pos,2正文", "甲pos,2正文"),
+                         (r"甲\x{load,乙{おつ}丙", "甲load,乙{おつ}丙")] {
+        let (clean, ops) = split_inline(text);
+        assert_eq!(clean, body);
+        assert_eq!(ops, [""]);
+    }
 }

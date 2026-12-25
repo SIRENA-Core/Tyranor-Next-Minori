@@ -192,7 +192,9 @@ impl Host for EngineHost {
         self.scene.borrow().message.as_ref().is_none_or(MessageState::done)
     }
     fn capture_view(&self, view: &mut eden_vm::MessageView) {
-        let s = self.scene.borrow();
+        let live = self.scene.borrow();
+        let settled = self.inline.settled(&live);
+        let s = settled.as_ref().unwrap_or(&live);
         view.panel_resource = s.panel_override.clone().unwrap_or_default();
         view.tr_resource = s.tr.mask.clone().unwrap_or_default();
         view.tr_method = s.tr.kind.to_string();
@@ -600,6 +602,37 @@ mod unsupported_script_tests {
             Rc::new(RefCell::new(crate::audio::NullAudio::default())),
             Rc::new(RefCell::new(CgSeen::default())),
             Rc::new(RefCell::new(Settings::default())))
+    }
+
+    #[test]
+    fn delayed_expression_survives_serialization_and_single_page_backlog() {
+        use eden_formats::save::{SaveFile, read_save_file, write_port_sav};
+        let scene = Rc::new(RefCell::new(Scene::default()));
+        let mut vm = eden_vm::Vm::new(host(scene.clone()), "a.sc",
+            eden_formats::ScriptIr::parse(concat!(
+                ".char load 105 old.png\n.stage front.png bg.png 0 0\n",
+                ".char load 106 new.png\n.char blendrate 106 0\n",
+                r".message 1 v @ \x{trans,220,106,50,255}\x{trans,240,105,30,0}OK")));
+        for _ in 0..5 { vm.step(); }
+        let before = scene.borrow().clone();
+        assert!(before.pending_chars.contains_key(&106));
+        let copy = vm.host().inline.settled(&before).unwrap();
+        assert_eq!(*scene.borrow(), before);
+        assert_eq!(copy.active_chars[&106].alpha, 255);
+        assert_eq!(copy.active_chars[&105].alpha, 0);
+        let mut body = vm.save_data();
+        body.variables.push((Scene::ACTIVE_CHARS_SAVE_KEY.into(),ron::to_string(&copy.active_chars).unwrap()));
+        let raw = write_port_sav(&SaveFile {header: Default::default(),body});
+        let saved = read_save_file(&raw).unwrap();
+        vm.restore_save(&saved.body);
+        let restored = Scene::rebuild_from_system(&vm.system_snapshot());
+        assert_eq!(restored.active_chars, copy.active_chars);
+        let pages = crate::backlog::BacklogView::new(vm.backlog().to_vec()).unwrap();
+        assert_eq!(pages.scene().fg_layers, ["front.png"]);
+        assert!(pages.scene().stands.iter().any(|s| s.resource == "new.png" && s.alpha == 255));
+        assert_eq!(pages.current().body, "OK");
+        vm.advance_input();
+        assert_eq!(scene.borrow().active_chars, copy.active_chars);
     }
 
     #[test]

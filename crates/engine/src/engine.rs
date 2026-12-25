@@ -4000,7 +4000,9 @@ impl Engine {
         let mut body = if automatic {
             vm.save_data_limited(self.settings.borrow().auto_save_backlog_limit.max(0) as usize)
         } else { vm.save_data() };
-        let scene = self.scene.borrow();
+        let live = self.scene.borrow();
+        let settled = vm.host().inline.settled(&live);
+        let scene = settled.as_ref().unwrap_or(&live);
         // 显示每秒才更新一次；落盘取本帧的百分秒，包含刚执行 .set 的情况。
         if scene.frame.as_deref() == Some(crate::stage_fx::FINDER_FRAME) {
             body.variables.retain(|(key, _)| key != "frameParam");
@@ -4027,7 +4029,7 @@ impl Engine {
                 ron::to_string(&scene.active_chars)?,
             ));
         }
-        drop(scene);
+        drop(live);
         let file = eden_formats::SaveFile {
             header: eden_formats::SaveHeader {
                 comment: comment.into(),

@@ -51,6 +51,13 @@ pub(crate) struct Timeline {
     active: bool,
 }
 impl Timeline {
+    /// 在副本上提交未到期动作，不能提前结束玩家看到的交叉淡化。
+    pub fn settled(&self, scene: &Scene) -> Option<Scene> {
+        if !self.active { return None; }
+        let mut result = scene.clone();
+        self.clone().advance(&mut result, true);
+        Some(result)
+    }
     pub fn start(&mut self, text: &str, scene: &mut Scene) -> String {
         self.advance(scene, true);
         self.now = 0;
