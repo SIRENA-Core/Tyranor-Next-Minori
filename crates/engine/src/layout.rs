@@ -46,9 +46,13 @@ impl UiFamily {
     }
 }
 
-/// 宿主自绘的回退界面按 1024x640 排版；画布更小时整体等比缩小居中。
+/// 按固定尺寸排版、再等比缩放居中的界面：宿主自绘的回退界面（1024x640，画布更小时缩小），
+/// 以及大画布作品沿用的 800x600 存读档套件（放大）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Stage {
+    /// 排版区尺寸。
+    pub w: f32,
+    pub h: f32,
     pub scale: f32,
     pub dx: f32,
     pub dy: f32,
@@ -59,12 +63,25 @@ pub const STAGE_H: f32 = 640.0;
 
 impl Stage {
     pub fn for_canvas(logical_w: f32, logical_h: f32) -> Option<Self> {
-        let scale = (logical_w / STAGE_W).min(logical_h / STAGE_H);
-        (scale < 0.999).then(|| Self {
-            scale,
-            dx: (logical_w - STAGE_W * scale) * 0.5,
-            dy: (logical_h - STAGE_H * scale) * 0.5,
-        })
+        let stage = Self::fit(STAGE_W, STAGE_H, logical_w, logical_h);
+        (stage.scale < 0.999).then_some(stage)
+    }
+
+    fn fit(w: f32, h: f32, logical_w: f32, logical_h: f32) -> Self {
+        let scale = (logical_w / w).min(logical_h / h);
+        Self { w, h, scale, dx: (logical_w - w * scale) * 0.5, dy: (logical_h - h * scale) * 0.5 }
+    }
+
+    /// 底图是 800x600、画布更大时的缩放参数；底图与画布配套时返回 None。
+    pub fn for_classic_sheet(sheet: (f32, f32), logical_w: f32, logical_h: f32) -> Option<Self> {
+        let classic = (sheet.0 - 800.0).abs() < 1.0 && (sheet.1 - 600.0).abs() < 1.0;
+        (classic && logical_w > 801.0 && logical_h > 601.0).then(|| Self::fit(800.0, 600.0, logical_w, logical_h))
+    }
+
+    /// 整块画布在排版坐标里的矩形，用来铺满等比缩放留下的边。
+    pub fn canvas_rect(&self) -> [f32; 4] {
+        let (x, y) = self.to_stage(0.0, 0.0);
+        [x, y, self.w - 2.0 * x, self.h - 2.0 * y]
     }
 
     /// 画布坐标 → 排版坐标（指针用）。
@@ -211,6 +228,22 @@ mod tests {
         assert!(x >= 0.0 && y >= 0.0 && x + w <= 800.01 && y + h <= 600.01);
         let (sx, sy) = stage.to_stage(x + w, y + h);
         assert!((sx - STAGE_W).abs() < 0.01 && (sy - STAGE_H).abs() < 0.01);
+    }
+
+    #[test]
+    fn classic_sheet_on_a_larger_canvas_is_letterboxed() {
+        assert_eq!(Stage::for_classic_sheet((1280.0, 720.0), 1280.0, 720.0), None);
+        assert_eq!(Stage::for_classic_sheet((800.0, 600.0), 800.0, 600.0), None);
+        let stage = Stage::for_classic_sheet((800.0, 600.0), 1280.0, 720.0).unwrap();
+        for (got, want) in stage.place([0.0, 0.0, 800.0, 600.0]).into_iter().zip([160.0, 0.0, 960.0, 720.0]) {
+            assert!((got - want).abs() < 0.01);
+        }
+        let (x, y) = stage.to_stage(160.0 + 38.4, 36.0);
+        assert!((x - 32.0).abs() < 0.01 && (y - 30.0).abs() < 0.01);
+        let canvas = stage.place(stage.canvas_rect());
+        for (got, want) in canvas.into_iter().zip([0.0, 0.0, 1280.0, 720.0]) {
+            assert!((got - want).abs() < 0.01);
+        }
     }
 
     #[test]

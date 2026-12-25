@@ -663,8 +663,20 @@ impl Engine {
     fn is_hd_ui(&self) -> bool {
         self.ui_family() == UiFamily::Hd
     }
-    /// 当前界面由宿主自绘且画布小于 1024x640 时，返回缩放参数。
+    /// 画布更大、存读档底图却仍是 800x600 套件（先行篇）时的缩放参数。
+    fn classic_sheet_stage(&self) -> Option<Stage> {
+        let base = self.resources.request_image("saveloadBase.png").ready()?;
+        Stage::for_classic_sheet(base.logical_size(), self.logical_w, self.logical_h)
+    }
+    /// 当前界面不按画布坐标排版时的缩放参数：800x600 存读档套件，或小画布上宿主自绘的界面。
     fn fallback_stage(&self) -> Option<Stage> {
+        if let Phase::SaveLoad(menu) = &self.phase {
+            if !menu.subdir && menu.family == UiFamily::Classic {
+                if let Some(stage) = self.classic_sheet_stage() {
+                    return Some(stage);
+                }
+            }
+        }
         let stage = Stage::for_canvas(self.logical_w, self.logical_h)?;
         let missing = |name: &str| menu_asset_missing(&*self.resources, name);
         let host_drawn = match &self.phase {
@@ -2710,6 +2722,9 @@ impl Engine {
             )
         };
         menu.family = self.ui_family();
+        if menu.family == UiFamily::Hd && self.classic_sheet_stage().is_some() {
+            menu.family = UiFamily::Classic;
+        }
         if !menu_asset_missing(&*self.resources, "saveload/loadScreen.png")
             && !menu_asset_missing(&*self.resources, "saveload/thumbAreaBase.png")
         {
@@ -4920,7 +4935,7 @@ impl Engine {
             .and_then(|l| self.flat_voice_rows(l));
         let voice_keys = Rc::clone(&self.voice_keys);
         let (lw, lh) = match stage {
-            Some(_) => (crate::layout::STAGE_W, crate::layout::STAGE_H),
+            Some(stage) => (stage.w, stage.h),
             None => (self.logical_w, self.logical_h),
         };
         let (gm_dx, gm_dy) = self.game_menu_offset();
@@ -5132,6 +5147,14 @@ impl Engine {
                 let slot_rects = crate::saveload::slot_rects(menu.family);
                 let sheet = crate::saveload::sheet_geometry(menu.family);
                 if menu.family != UiFamily::Standard {
+                    if let Some(stage) = stage {
+                        sprites2.push(SpriteDraw {
+                            image: "~host-panel".into(),
+                            rect: stage.canvas_rect(),
+                            uv: [0.0, 0.0, 1.0, 1.0],
+                            color: [0.0, 0.0, 0.0, a],
+                        });
+                    }
                     sprites2.push(SpriteDraw {
                         image: save_load_base(menu).into(),
                         rect: [0.0, 0.0, lw, lh],
@@ -5215,7 +5238,7 @@ impl Engine {
                     if menu.slots.get(menu.selection as usize).is_some_and(|s| s.exists) {
                         let dr = crate::saveload::delete_btn_rect(menu.family);
                         let (pad, size) = if menu.family == UiFamily::Classic {
-                            (6.0, 15.0)
+                            (3.0, 14.0)
                         } else {
                             (10.0, 20.0)
                         };
@@ -6311,11 +6334,11 @@ impl Engine {
         }
         self.push_subdir_overlays(&mut sprites2);
         if let Some(stage) = stage {
-            // 铺满排版区的背景仍铺满画布，其余按比例摆放。
+            // 宿主自绘界面铺满排版区的背景仍铺满画布，其余（含 800x600 底图）按比例摆放。
             let canvas = [0.0, 0.0, self.logical_w, self.logical_h];
             let full = [0.0, 0.0, crate::layout::STAGE_W, crate::layout::STAGE_H];
             for sprite in sprites.iter_mut().skip(drawn.0).chain(sprites2.iter_mut().skip(drawn.1)) {
-                sprite.rect = if sprite.rect == full { canvas } else { stage.place(sprite.rect) };
+                sprite.rect = if stage.w == crate::layout::STAGE_W && sprite.rect == full { canvas } else { stage.place(sprite.rect) };
             }
             for glyph in glyphs.iter_mut().skip(drawn.2).chain(glyphs2.iter_mut().skip(drawn.3)) {
                 glyph.rect = stage.place(glyph.rect);
