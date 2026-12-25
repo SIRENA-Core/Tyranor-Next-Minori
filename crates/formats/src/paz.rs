@@ -1112,6 +1112,26 @@ mod scheme_tests {
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
+    /// 先行篇是 v1：资源不做 v2 的 RC4 跳过；中日两版 exe 的表相同，只收一条方案。
+    #[test]
+    fn supipara_prologue_scheme_reads_v1_scripts_without_shadowing_the_chapters() {
+        let scheme = &crate::paz_schemes::SCHEMES[scheme_index("Supipara - NICE TO MEET YOU! (sppl_nice)")];
+        assert_eq!(scheme.version, 1);
+        let chapters = &crate::paz_schemes::SCHEMES[scheme_index("Supipara - Chapter 01/02 (sppl_en)")];
+        assert_ne!(scheme.keys, chapters.keys);
+        let plain = b".chain synthetic.sc\r\n.end\r\n";
+        let dir = temp_dir("prologue");
+        let path = build_archive(&dir, "scr", &scheme.keys[0].0, &scheme.keys[0].1, plain, 0, scheme.passwords[0]);
+        {
+            let archive = PazArchive::open_auto(&path, 0, false).unwrap();
+            assert_eq!(archive.scheme_title(), scheme.title);
+            let mut data = archive.read(NAME).unwrap();
+            let size = data.len() as u32;
+            archive.decode_resource(NAME, size, ResourceKind::Script, &mut data);
+            assert_eq!(data, padded(plain));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     #[test]
     fn archive_no_recorded_key_decrypts_is_rejected_without_panicking() {
         let foreign = [0x5a; 32];

@@ -9,6 +9,7 @@
 - `ef - the first tale`：密钥与口令从游戏自带可执行文件的密钥表读出（索引密钥与数据密钥各 10 行，按字节取负存放）。
 - 《永不落幕的前奏诗 序曲》（BugBug 附录）：方案按原版程序核对。
 - 《魔女爱丽丝 STORY #01 / #02》官方中文版（`sppl1_en.exe` / `sppl2_en.exe`）：两章共用同一套密钥方案；32 字节索引/数据密钥按字节取负存放在 `.data` 段，4 个资源口令在可执行文件中以同目录 `.chm` 文件名为密钥经 RC4 加密存放，静态逆向解密得到明文口令后收录。
+- 《すぴぱら - NICE TO MEET YOU !》（先行篇，`sppl_nice.exe` / `sppl_nice_cn.exe`）：存放方式同上，日文版与汉化版 exe 的密钥表、口令逐字节相同，中日两套封包共用一条方案；格式是 v1，资源没有 v2 的 RC4 跳过。
 
 算法参考 [Musica/ArcPAZ.cs](https://github.com/morkt/GARbro/blob/master/ArcFormats/Musica/ArcPAZ.cs)。本仓库不包含游戏脚本、图片、声音、字体或存档。
 
@@ -78,6 +79,7 @@
 | ef - the latter tale | 1 | 已验证（官方日文版与音羽教会 V3.5 汉化版）；汉化封包为明文 PAZ 加外层整文件加密 |
 | eden\* | 1 | 已验证（官方日文版与音羽教会 v1.0 汉化版） |
 | Supipara - Chapter 01/02 (sppl_en) | 2 | 已验证（STORY #01 / #02 官方中文版共用）；密钥取负存放，资源口令经 `.chm` 文件名 RC4 解密 |
+| Supipara - NICE TO MEET YOU! (sppl_nice) | 1 | 宿主可运行，见[验收记录](validation.md)；日文原版与 `*_cn.paz` 汉化共用 |
 | Natsuzora no Perseus | 2 | 已验证（官方日文版与 `.mys` 汉化版） |
 | Soreyori no Prologue | 2 | 已验证（官方日文版与 `cn*.paz` 汉化版） |
 | Soreyori no Prologue [BugBug] | 2 | 已验证（BugBug 附录官方日文版与 `cn*.paz` 汉化版） |
