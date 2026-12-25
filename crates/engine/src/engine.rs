@@ -717,6 +717,10 @@ impl Engine {
     }
     /// 舞台附加层每帧的副作用：`.effect Cutin` 到位时的音效，以及取景框计时写回脚本变量。
     fn sync_stage_fx(&mut self) {
+        if let Some(vm) = &mut self.vm {
+            let scene = self.scene.borrow();
+            vm.sync_effect_cutin(scene.effect_cutin.as_ref().map(|c| (c.w, c.h)));
+        }
         let sounds = std::mem::take(&mut self.scene.borrow_mut().pending_sounds);
         for name in sounds {
             if !matches!(
@@ -4757,10 +4761,6 @@ impl Engine {
         }
     }
     fn compose(&mut self, vp: &Viewport) -> (FrameDraw, Option<MaskTransitionDraw>) {
-        if let Some(vm) = &mut self.vm {
-            let scene = self.scene.borrow();
-            vm.sync_effect_cutin(scene.effect_cutin.as_ref().map(|c| (c.w,c.h)));
-        }
         let mut sprites: Vec<SpriteDraw> = Vec::new();
         let mut glyphs: Vec<GlyphQuad> = Vec::new();
         let mut sprites2: Vec<SpriteDraw> = Vec::new();
