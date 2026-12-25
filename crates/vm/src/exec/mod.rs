@@ -322,6 +322,7 @@ impl<H: Host> Vm<H> {
         m
     }
     pub fn restore_save(&mut self, data: &eden_formats::save::SaveData) {
+        self.locals = data.script_variables.iter().cloned().collect();
         let mut line = self.pc;
         for (k, v) in &data.variables {
             match k.as_str() {
@@ -356,6 +357,7 @@ impl<H: Host> Vm<H> {
     }
     pub fn save_data_limited(&self, limit: usize) -> eden_formats::save::SaveData {
         eden_formats::save::SaveData {
+            script_variables: self.locals.iter().map(|(k,v)| (k.clone(),v.clone())).collect(),
             variables: self.system_snapshot().into_iter().collect(),
             backlog: self.backlog[self.backlog.len().saturating_sub(limit)..].iter().map(|e| e.to_raw()).collect(),
         }
@@ -794,6 +796,23 @@ mod edition_and_filter_tests {
         let j = run('j', src);
         assert_eq!(j.locals().get("a").map(String::as_str), Some("2"));
         assert_eq!(j.locals().get("b"), None);
+    }
+    #[test]
+    fn local_save_roundtrip_preserves_current_global_state() {
+        use eden_formats::save::{parse_body, write_body};
+        let mut vm = run('e', ".set flag = 7\n.message 1 v @ test");
+        let save = parse_body(&write_body(&vm.save_data())).unwrap();
+        vm.locals.clear();
+        vm.globals.insert("flag".into(),"99".into());
+        vm.restore_save(&save);
+        assert_eq!(vm.locals()["flag"],"7");
+        assert_eq!(vm.globals()["flag"],"99");
+        let native = parse_body("<begin variables>\n!script_Pointer\t1\nlocal\t-2\n<end variables>").unwrap();
+        vm.restore_save(&native);
+        assert_eq!(vm.locals()["local"],"-2");
+        let old = parse_body("<begin variables>\n!script_Pointer\t1\n<end variables>").unwrap();
+        vm.restore_save(&old);
+        assert!(vm.locals().is_empty());
     }
     #[test]
     fn checkpoints_use_command_count_events_and_flags() {

@@ -71,6 +71,8 @@ impl std::fmt::Display for SaveError {
 impl std::error::Error for SaveError {}
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SaveData {
+    #[serde(default)]
+    pub script_variables: Vec<(String, String)>,
     pub variables: Vec<(String, String)>,
     pub backlog: Vec<BacklogEntryRaw>,
 }
@@ -104,6 +106,7 @@ pub fn read_sav(bytes: &[u8]) -> Result<SaveData, SaveError> {
     }
 }
 pub fn parse_body(text: &str) -> Result<SaveData, SaveError> {
+    let mut script_variables = Vec::new();
     let mut variables = Vec::new();
     let mut backlog = Vec::new();
     let mut section = 0u8;
@@ -129,10 +132,11 @@ pub fn parse_body(text: &str) -> Result<SaveData, SaveError> {
                     })
             }
             _ if section == 1 => {
-                if let Some(rest) = line.strip_prefix('!') {
-                    if let Some(i) = rest.find('\t') {
-                        variables
-                            .push((rest[..i].to_string(), rest[i + 1..].to_string()));
+                if let Some((key, value)) = line.split_once('\t') {
+                    if let Some(system) = key.strip_prefix('!') {
+                        variables.push((system.into(), value.into()));
+                    } else if !key.is_empty() {
+                        script_variables.push((key.into(), value.into()));
                     }
                 }
             }
@@ -149,7 +153,7 @@ pub fn parse_body(text: &str) -> Result<SaveData, SaveError> {
     if variables.is_empty() {
         return Err(SaveError::Section("<begin variables>"));
     }
-    Ok(SaveData { variables, backlog })
+    Ok(SaveData { variables, script_variables, backlog })
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SaveHeader {
@@ -271,6 +275,12 @@ pub fn write_body(data: &SaveData) -> String {
         s.push('\t');
         s.push_str(v);
         s.push('\n');
+    }
+    for (key, value) in &data.script_variables {
+        if key.is_empty() || key.starts_with('!') || key.contains(['\t','\r','\n']) || value.contains(['\r','\n']) {
+            continue;
+        }
+        s.push_str(&format!("{key}\t{value}\n"));
     }
     s.push_str("<end variables>\n");
     s.push_str("<<begin backlog>>\n");
