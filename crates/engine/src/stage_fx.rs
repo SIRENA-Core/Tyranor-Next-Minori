@@ -280,7 +280,7 @@ impl EffectCutin {
 /// - `Snow2` 竖直下落，`Snow2H` 向右横飞，`Snow2HR` 是 `Snow2H` 上下左右镜像。
 /// - 数量是目标粒子数：每帧最多新增一个（新粒子随机出现在画面内并从透明渐显），
 ///   减少时等粒子飞出画面再减。
-/// - 速度的绝对值决定主方向速度 `(|v|*256 + rand)/65536` 像素/毫秒，负数每帧清空画布，
+/// - 速度的绝对值决定主方向速度 `(|v|*256 + rand)/65536` 像素/10 ms tick，负数每帧清空画布，
 ///   非负时画布不清空、每帧 alpha 减 0x30，留下拖尾。
 /// - 同名、同前缀、同速度再次执行时只改数量。
 #[derive(Debug, Clone, PartialEq)]
@@ -296,8 +296,6 @@ pub struct Snow2Effect {
     pub alpha: i32,
     acc: i64,
     pub fading: bool,
-    clock: MsClock,
-    pending_ms: i64,
     /// 拖尾模式下留在画布上的旧印记：(图层档, x, y, alpha)。
     pub stamps: Vec<(u8, i32, i32, i32)>,
 }
@@ -336,8 +334,6 @@ impl Snow2Effect {
             alpha: 0,
             acc: 0,
             fading: false,
-            clock: MsClock::default(),
-            pending_ms: 0,
             stamps: Vec::new(),
         })
     }
@@ -435,12 +431,8 @@ impl Snow2Effect {
     }
     /// 前进一个 tick；返回 false 表示淡出结束、可以移除。
     pub fn tick(&mut self) -> bool {
-        self.pending_ms += self.clock.advance();
-        // 原程序：与上次相隔不足一帧不更新，超过 20ms 按一帧算。
-        if self.pending_ms < 16 {
-            return true;
-        }
-        let dt = std::mem::take(&mut self.pending_ms).min(20);
+        // sppl1 0x42fd67 → 0x42fe91：传入的是 100 Hz 计数差。
+        let dt = 1;
         if self.trails {
             for stamp in &mut self.stamps {
                 stamp.3 -= 0x30;
@@ -900,18 +892,39 @@ mod tests {
     }
 
     #[test]
+    fn snow2_uses_one_motion_unit_per_vm_tick() {
+        set_canvas(800, 600);
+        for name in ["Snow2", "Snow2H", "Snow2HR"] {
+            let mut s = Snow2Effect::new(name, "p", 1, 32).unwrap();
+            let mut p = s.spawn(false);
+            p.fx = 100 << 16;
+            p.fy = 100 << 16;
+            p.dir = true;
+            p.vx = 123;
+            p.vy = 456;
+            s.particles.push(p);
+            for tick in 1..=16 {
+                s.tick();
+                let p = &s.particles[0];
+                assert_eq!((p.fx, p.fy), ((100 << 16) + 123*tick, (100 << 16) + 456*tick));
+            }
+            assert_eq!(s.alpha, 1);
+        }
+    }
+
+    #[test]
     fn snow2_ramps_count_and_fades_out() {
         set_canvas(800, 600);
         let mut s = Snow2Effect::new("Snow2H", "p", 10, -32).unwrap();
         assert!(s.horizontal && !s.mirrored && !s.trails);
-        for _ in 0..80 {
+        for _ in 0..110 {
             assert!(s.tick());
         }
         assert_eq!(s.particles.len(), 10);
         assert_eq!(s.alpha, 256);
         assert!(s.particles.iter().all(|p| p.tier <= 2));
         s.target = 3;
-        for _ in 0..600 {
+        for _ in 0..12000 {
             s.tick();
         }
         assert_eq!(s.particles.len(), 3);
