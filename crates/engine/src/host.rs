@@ -25,6 +25,7 @@ pub struct EngineHost {
     pub settings: Rc<RefCell<Settings>>,
     pub read_history: Rc<RefCell<ReadHistory>>,
     pub storage: Rc<dyn StorageBackend>,
+    pending_read: Option<(String, u32)>,
     pub strict_mode: bool,
     pub voice_keys: Rc<Vec<String>>,
 }
@@ -64,6 +65,7 @@ impl EngineHost {
             settings,
             read_history,
             storage,
+            pending_read: None,
             strict_mode: strict_mode_from_env(),
             voice_keys: Rc::new(Vec::new()),
         }
@@ -72,12 +74,9 @@ impl EngineHost {
         self.voice_keys = voice_keys;
         self
     }
-    fn persist_read_history(&self) {
-        if let Err(error) = self
-            .storage
-            .write("readflags.bin", &self.read_history.borrow().to_bytes())
-        {
-            log::warn!("已读表持久化失败: {error}");
+    fn finish_read(&mut self) {
+        if let Some((script, no)) = self.pending_read.take() {
+            self.read_history.borrow_mut().mark(&*self.storage, &script, no);
         }
     }
     fn persist_cg_seen(&self) {
@@ -138,18 +137,13 @@ impl EngineHost {
         }
     }
 }
+impl Drop for EngineHost {
+    fn drop(&mut self) {
+        self.finish_script();
+    }
+}
 impl Host for EngineHost {
     fn message(&mut self, msg: &Message, is_read: bool) {
-        let previous = self
-            .scene
-            .borrow()
-            .message
-            .as_ref()
-            .map(|message| message.message_no);
-        if let Some(previous) = previous.filter(|&no| no != msg.no) {
-            self.read_history.borrow_mut().mark(previous);
-            self.persist_read_history();
-        }
         let body = msg.body_text();
         let visible = crate::render::text::visible_chars(&body);
         let speaker = msg.speaker.as_ref().map(|s| s.token());
@@ -191,8 +185,20 @@ impl Host for EngineHost {
     fn message_complete(&self) -> bool {
         self.scene.borrow().message.as_ref().is_none_or(MessageState::done)
     }
-    fn message_is_read(&self, message_no: u32) -> bool {
-        self.read_history.borrow().contains(message_no)
+    fn finish_script(&mut self) {
+        self.finish_read();
+        self.read_history.borrow_mut().flush(&*self.storage);
+    }
+    fn message_is_read(&mut self, script: &str, no: u32) -> bool {
+        if self.pending_read.as_ref().is_none_or(|(s, n)| s != script || *n != no) {
+            self.finish_read();
+            self.pending_read = Some((script.to_owned(), no));
+            // 跨脚本同号不能当成续行。
+            if self.scene.borrow().message.as_ref().is_some_and(|m| m.message_no == no) {
+                self.scene.borrow_mut().message = None;
+            }
+        }
+        self.read_history.borrow_mut().contains(&*self.storage, script, no)
     }
     fn voice_playing(&self) -> bool {
         self.audio.borrow().voice_playing()
@@ -467,16 +473,7 @@ impl Host for EngineHost {
         log::debug!("pragma: {name}");
     }
     fn end(&mut self) {
-        if let Some(no) = self
-            .scene
-            .borrow()
-            .message
-            .as_ref()
-            .map(|message| message.message_no)
-        {
-            self.read_history.borrow_mut().mark(no);
-            self.persist_read_history();
-        }
+        self.finish_script();
         log::info!("脚本结束（.end）");
     }
     fn load_script(&mut self, name: &str) -> Option<eden_formats::ScriptIr> {
@@ -554,7 +551,9 @@ mod unsupported_script_tests {
     impl ResourceStore for EmptyResources {
         fn request_bytes(&self, _: ResourceGroup, _: &str) -> ResourceState<Rc<[u8]>> { ResourceState::Missing }
         fn request_image(&self, _: &str) -> ResourceState<Rc<crate::vfs::Image>> { ResourceState::Missing }
-        fn script(&self, _: &str) -> Option<Rc<eden_formats::ScriptIr>> { None }
+        fn script(&self, name: &str) -> Option<Rc<eden_formats::ScriptIr>> {
+            (name == "second.sc").then(|| Rc::new(eden_formats::ScriptIr::parse(".message 7 v @ test")))
+        }
         fn pump(&self) {}
     }
     fn host(scene: Rc<RefCell<Scene>>) -> EngineHost {
@@ -562,6 +561,28 @@ mod unsupported_script_tests {
             Rc::new(RefCell::new(crate::audio::NullAudio::default())),
             Rc::new(RefCell::new(CgSeen::default())),
             Rc::new(RefCell::new(Settings::default())))
+    }
+
+    #[test]
+    fn read_flags_follow_chain_and_ignore_legacy() {
+        let scene = Rc::new(RefCell::new(Scene::default()));
+        let h = host(scene.clone());
+        let store = h.storage.clone();
+        store.write("readflags.bin", &[255; 8192]).unwrap();
+        let mut vm = eden_vm::Vm::new(h, "ja/FIRST.sc",
+            eden_formats::ScriptIr::parse(".message 7 v @ test\n.chain second.sc"));
+        vm.step();
+        assert!(!scene.borrow().message.as_ref().unwrap().is_read);
+        vm.advance_input();
+        assert!(matches!(vm.step(), eden_vm::Step::Chain { .. }));
+        vm.step();
+        assert!(!scene.borrow().message.as_ref().unwrap().is_read);
+        let mut history = ReadHistory::default();
+        assert!(history.contains(&*store, "zh/first.sc", 7));
+        assert!(!history.contains(&*store, "second.sc", 7));
+        drop(vm);
+        assert!(ReadHistory::default().contains(&*store, "second.sc", 7));
+        assert_eq!(store.read("readflags.bin").unwrap().unwrap(), vec![255;8192]);
     }
 
     /// 只记录 `play_voice` 收到的文件名，其余后端调用全部忽略。

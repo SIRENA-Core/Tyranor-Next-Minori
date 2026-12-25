@@ -21,6 +21,7 @@ pub fn exec<H: Host>(vm: &mut Vm<H>) -> crate::Step {
             }
         }
         NodeKind::Chain(c) => {
+            vm.host.finish_script();
             let next = c.script.clone();
             match vm.host.load_script(&next) {
                 Some(ir) => {

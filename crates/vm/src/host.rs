@@ -29,7 +29,8 @@ impl StageFilters {
 }
 pub trait Host {
     fn message(&mut self, msg: &Message, is_read: bool);
-    fn message_is_read(&self, _message_no: u32) -> bool {
+    fn finish_script(&mut self) {}
+    fn message_is_read(&mut self, _script: &str, _message_no: u32) -> bool {
         false
     }
     fn message_complete(&self) -> bool {

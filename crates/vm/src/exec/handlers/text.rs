@@ -5,7 +5,7 @@ pub fn exec<H: Host>(vm: &mut Vm<H>) -> crate::Step {
     let NodeKind::Message(m) = &vm.ir.nodes[vm.pc as usize - 1].kind else {
         return crate::Step::Continue;
     };
-    let is_read = vm.host.message_is_read(m.no);
+    let is_read = vm.host.message_is_read(&vm.script_name, m.no);
     vm.host.message(m, is_read);
     vm.last_message_no = Some(m.no);
     let voice = m

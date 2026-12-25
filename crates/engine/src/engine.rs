@@ -355,9 +355,7 @@ impl Engine {
         let cg_seen = Rc::new(RefCell::new(crate::cgmode::load_cgseen()));
         let read_history = Rc::new(
             RefCell::new(
-                crate::read_history::ReadHistory::load(
-                    Self::save_dir().join("readflags.bin"),
-                ),
+                crate::read_history::ReadHistory::default(),
             ),
         );
         let settings = Rc::new(RefCell::new(Settings::load_or_default()));
