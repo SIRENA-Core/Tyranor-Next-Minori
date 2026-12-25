@@ -116,25 +116,24 @@ impl EngineHost {
             .borrow_mut()
             .start_effect_cutin(crate::stage_fx::EffectCutin::new(&image, w, h, hold, speed));
     }
-    fn play_voice_resolved(&mut self, name: &str) {
-        self.audio.borrow_mut().stop_voice();
-        let tail = name.rsplit('\\').next().unwrap_or(name);
-        let s = self.settings.borrow();
-        let (allowed, matched_key) = s.voice_allowed(tail, &self.voice_keys);
-        if !allowed {
-            log::info!(
-                "角色配音已静音（key={}，voice={}），跳过播放",
-                matched_key.as_deref().unwrap_or(""),
-                tail
-            );
-            return;
-        }
-        let (resolved, vol, pan) = parse_vol_pan(tail, s.volume_voice);
-        let mute = s.mute_voice;
-        drop(s);
-        if !mute {
-            self.audio.borrow_mut().play_voice(&resolved, vol, pan);
-        }
+    fn play_voice_resolved(&mut self, name: &str, coords: &[i32]) {
+        play_line(&mut *self.audio.borrow_mut(), &self.settings.borrow(), &self.voice_keys, name, coords);
+    }
+}
+
+pub(crate) fn play_line(audio: &mut dyn AudioBackend, settings: &Settings, keys: &[String],
+                        name: &str, coords: &[i32]) {
+    audio.stop_voice();
+    let tail = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let (file, volume, pan) = if let Some(v) = coords.first() {
+        (tail.to_owned(), settings.volume_voice * i64::from((*v).clamp(0, 100)) / 100,
+         coords.get(1).copied().unwrap_or(0).clamp(-100, 100))
+    } else {
+        // 原版回看 L1 和 playVoice 都是带方括号的资源名。
+        parse_vol_pan(tail, settings.volume_voice)
+    };
+    if !settings.mute_voice && settings.voice_allowed(&file, keys).0 {
+        audio.play_voice(&file, volume, pan);
     }
 }
 impl Drop for EngineHost {
@@ -179,7 +178,7 @@ impl Host for EngineHost {
         }
         drop(scene);
         if let Some(v) = &msg.voice {
-            self.play_voice_resolved(&v.name);
+            self.play_voice_resolved(&v.name, &v.coords);
         }
     }
     fn message_complete(&self) -> bool {
@@ -434,7 +433,7 @@ impl Host for EngineHost {
     }
     fn play_voice(&mut self, name: &str, _rest: &[Arg]) {
         if name != "*" {
-            self.play_voice_resolved(name);
+            self.play_voice_resolved(name, &[]);
         } else {
             self.audio.borrow_mut().stop_voice();
         }
@@ -585,6 +584,31 @@ mod unsupported_script_tests {
         assert_eq!(store.read("readflags.bin").unwrap().unwrap(), vec![255;8192]);
     }
 
+    #[test]
+    fn voice_mix_reaches_backend_for_script_and_replay() {
+        let played = Rc::new(RefCell::new(Vec::new()));
+        let mut h = voice_gated_host(played.clone());
+        h.settings.borrow_mut().volume_voice = 80;
+        for (coords, raw, expected) in [
+            (vec![50, -30], "[50,-30]", "40:-30"),
+            (vec![25], "[25]", "20:0"),
+            (vec![150, 200], "[150,200]", "80:100"),
+            (vec![], "", "80:0"),
+        ] {
+            h.message(&Message { no: 1, body: vec![], speaker: None,
+                voice: Some(eden_formats::script::VoiceRef { name: "hot-mix".into(), coords }) }, false);
+            h.play_voice_resolved(&format!("hot-mix{raw}"), &[]);
+            assert_eq!(*played.borrow(), [expected, expected]);
+            played.borrow_mut().clear();
+        }
+        h.settings.borrow_mut().mute_voice = true;
+        h.play_voice_resolved("hot-mix", &[]);
+        assert!(played.borrow().is_empty() && !h.voice_playing());
+        h.settings.borrow_mut().mute_voice = false;
+        h.play_voice_resolved("missing", &[]);
+        assert!(!h.voice_playing());
+    }
+
     /// 只记录 `play_voice` 收到的文件名，其余后端调用全部忽略。
     struct RecordingAudio {
         played: Rc<RefCell<Vec<String>>>,
@@ -616,7 +640,9 @@ mod unsupported_script_tests {
         }
         fn stop_se(&mut self, _channel: usize, _fade: FadeTicks) {}
         fn play_voice(&mut self, name: &str, _volume: i64, _pan: i32) {
-            self.played.borrow_mut().push(name.to_string());
+            self.played.borrow_mut().push(if name == "hot-mix" {
+                format!("{_volume}:{_pan}")
+            } else { name.to_string() });
         }
         fn stop_voice(&mut self) {}
         fn play_aux(&mut self, _name: &str, _volume: i64, _channel: crate::audio::AuxChannel) {}

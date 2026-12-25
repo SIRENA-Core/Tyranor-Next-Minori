@@ -373,6 +373,12 @@ impl<H: Host> Vm<H> {
         }
         step
     }
+    pub fn skip_wait(&mut self) {
+        if !self.pragma_enabled("disable_control") && matches!(self.state, RunState::WaitFrames(_))
+            && matches!(self.ir.nodes.get(self.pc as usize - 1).map(|n| &n.kind), Some(NodeKind::Wait(_))) {
+            self.pump(u32::MAX);
+        }
+    }
     pub fn pump(&mut self, frames: u32) -> RunState {
         if let RunState::WaitFrames(n) = self.state {
             let n = n.saturating_sub(frames);
@@ -657,6 +663,22 @@ mod edition_and_filter_tests {
             vm.step();
         }
         vm
+    }
+    #[test]
+    fn skip_wait_only_for_unlocked_script_wait() {
+        let mut vm = run('e', ".wait 50\n.end");
+        vm.advance_input();
+        assert_eq!(vm.state(), &RunState::WaitFrames(50));
+        vm.skip_wait();
+        assert_eq!(vm.state(), &RunState::Running);
+        let mut vm = run('e', ".pragma disable_control\n.wait 50\n.end");
+        vm.skip_wait();
+        assert_eq!(vm.state(), &RunState::WaitFrames(50));
+        let mut vm = run('e', ".panel 1\n.end");
+        vm.pc = 1;
+        vm.state = RunState::WaitFrames(20);
+        vm.skip_wait();
+        assert_eq!(vm.state(), &RunState::WaitFrames(20));
     }
     #[test]
     fn edition_prefixed_lines_follow_the_selected_script_edition() {

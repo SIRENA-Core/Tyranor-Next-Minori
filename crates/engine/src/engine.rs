@@ -804,6 +804,7 @@ impl Engine {
                 }
             }
             if skip {
+                vm.skip_wait();
                 self.scene.borrow_mut().finish_transition();
                 self.scene.borrow_mut().finish_scroll();
                 self.scene.borrow_mut().finish_shake();
@@ -818,10 +819,12 @@ impl Engine {
                     .as_ref()
                     .map_or((true, false), |m| (m.done(), m.paused()));
                 if msg_done || msg_paused {
-                    self.auto_ticks += 1;
+                    self.auto_ticks = self.auto_ticks.saturating_add(1);
                     let need = 10
                         * self.settings.borrow().message_speed_autoplay.clamp(0, 100);
-                    if self.auto_ticks as i64 >= need {
+                    if (msg_paused && i64::from(self.auto_ticks) >= need)
+                        || (msg_done && auto_ready(self.auto_ticks, need,
+                            !self.settings.borrow().mute_voice && self.audio.borrow().voice_playing())) {
                         self.auto_ticks = 0;
                         if msg_paused {
                             // 自动模式在 `\p` 断点处同样等一段时间后接着显示。
@@ -3951,26 +3954,8 @@ impl Engine {
         if voice.is_empty() {
             return;
         }
-        let tail = voice.rsplit('\\').next().unwrap_or(voice);
-        let settings = self.settings.borrow();
-        let (allowed, matched_key) = settings.voice_allowed(tail, &self.voice_keys);
-        if !allowed {
-            log::info!(
-                "回看角色配音已静音（key={}，voice={}），跳过播放",
-                matched_key.as_deref().unwrap_or(""),
-                tail
-            );
-            drop(settings);
-            self.audio.borrow_mut().stop_voice();
-            return;
-        }
-        let (name, volume, pan) = parse_vol_pan(tail, settings.volume_voice);
-        let muted = settings.mute_voice;
-        drop(settings);
-        self.audio.borrow_mut().stop_voice();
-        if !muted {
-            self.audio.borrow_mut().play_voice(&name, volume, pan);
-        }
+        crate::host::play_line(&mut *self.audio.borrow_mut(), &self.settings.borrow(),
+                               &self.voice_keys, voice, &[]);
     }
     pub fn quick_save(&mut self, path: &Path) -> anyhow::Result<()> {
         self.save_to(path, "クイックセーブ")
@@ -7032,6 +7017,18 @@ fn config_slider_set(settings: &Rc<RefCell<Settings>>, cmd: u8, v: i64) {
 fn background_progress_allowed(focused: bool, settings: &Rc<RefCell<Settings>>) -> bool {
     focused || settings.borrow().progress_in_background != 0
 }
+fn auto_ready(ticks: u32, need: i64, playing: bool) -> bool {
+    i64::from(ticks) > need && !playing
+}
+
+#[test]
+fn auto_waits_for_both_text_delay_and_channel() {
+    for end in [0, 3, 50] {
+        let advance = (1..100).find(|&t| auto_ready(t, 10, t < end));
+        assert_eq!(advance, Some(end.max(11)));
+    }
+}
+
 fn stop_voice_on_advance(
     settings: &Rc<RefCell<Settings>>,
     audio: &Rc<RefCell<dyn AudioBackend>>,
