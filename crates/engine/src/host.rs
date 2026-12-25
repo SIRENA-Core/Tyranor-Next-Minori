@@ -608,11 +608,11 @@ mod unsupported_script_tests {
     fn delayed_expression_survives_serialization_and_single_page_backlog() {
         use eden_formats::save::{SaveFile, read_save_file, write_port_sav};
         let scene = Rc::new(RefCell::new(Scene::default()));
-        let mut vm = eden_vm::Vm::new(host(scene.clone()), "a.sc",
-            eden_formats::ScriptIr::parse(concat!(
+        let script = eden_formats::ScriptIr::parse(concat!(
                 ".char load 105 old.png\n.stage front.png bg.png 0 0\n",
                 ".char load 106 new.png\n.char blendrate 106 0\n",
-                r".message 1 v @ \x{trans,220,106,50,255}\x{trans,240,105,30,0}OK")));
+                r".message 1 v @ \x{trans,220,106,50,255}\x{trans,240,105,30,0}OK"));
+        let mut vm = eden_vm::Vm::new(host(scene.clone()), "a.sc", script.clone());
         for _ in 0..5 { vm.step(); }
         let before = scene.borrow().clone();
         assert!(before.pending_chars.contains_key(&106));
@@ -625,7 +625,7 @@ mod unsupported_script_tests {
         let raw = write_port_sav(&SaveFile {header: Default::default(),body});
         let saved = read_save_file(&raw).unwrap();
         let mut loaded = eden_vm::Vm::new(host(Rc::new(RefCell::new(Scene::default()))),
-            "a.sc", eden_formats::ScriptIr::parse(""));
+            "a.sc", script);
         loaded.restore_save(&saved.body);
         let restored = Scene::rebuild_from_system(&loaded.system_snapshot());
         assert_eq!(restored.active_chars, copy.active_chars);
