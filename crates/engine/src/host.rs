@@ -663,6 +663,17 @@ mod unsupported_script_tests {
     }
 
     #[test]
+    fn background_flush_keeps_current_message_unread() {
+        let mut h = host(Default::default());
+        h.message_is_read("route/a", 1);
+        h.message_is_read("route/a", 2);
+        h.read_history.borrow_mut().flush(&*h.storage);
+        let mut restarted = ReadHistory::default();
+        assert!(restarted.contains(&*h.storage, "route/a", 1));
+        assert!(!restarted.contains(&*h.storage, "route/a", 2));
+    }
+
+    #[test]
     fn read_flags_follow_chain_and_ignore_legacy() {
         let scene = Rc::new(RefCell::new(Scene::default()));
         let h = host(scene.clone());

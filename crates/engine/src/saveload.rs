@@ -872,17 +872,7 @@ pub(crate) mod auto_writer {
                 std::fs::create_dir_all(dir)?;
             }
             for (ext, bytes) in [("png", png), ("sav", data)] {
-                use std::io::Write;
-                let tmp = self.path.with_extension(format!("{ext}.{}.tmp", std::process::id()));
-                let mut out = std::fs::File::create_new(&tmp)?;
-                let result = out.write_all(&bytes);
-                drop(out);
-                if let Err(e) = result
-                    .and_then(|_| std::fs::rename(&tmp, self.path.with_extension(ext)))
-                {
-                    let _ = std::fs::remove_file(tmp);
-                    return Err(e.into());
-                }
+                crate::storage::atomic_write(&self.path.with_extension(ext), &bytes)?;
             }
             Ok(())
         }

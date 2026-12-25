@@ -14,13 +14,13 @@ pub struct ReadHistory {
     pages: HashMap<String, Page>,
 }
 
-// 只保留文件名。编码成十六进制，避免目录穿越、设备名和大小写冲突。
+// 语言根目录之外保留完整相对路径；编码后不把脚本名直接用作文件路径。
 fn key(script: &str) -> String {
-    let leaf = script
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
+    let name = crate::vfs::canonical_resource_name(script).unwrap_or_else(|| script.to_ascii_lowercase());
+    let leaf = match name.split_once('/') {
+        Some(("ja" | "zh" | "zh-cn" | "cn", path)) => path,
+        _ => &name,
+    };
     let id: String = leaf.bytes().map(|b| format!("{b:02x}")).collect();
     format!("read-{id}.tbr")
 }
@@ -96,4 +96,11 @@ fn flags_batch_writes_and_use_high_bit_first() {
     assert_eq!(bits.len(), BYTES);
     assert_eq!(&bits[..3], &[127, 255, 128]);
     assert!(!h.contains(&store, "a", 65536));
+}
+
+#[test]
+fn read_keys_preserve_route_directories() {
+    assert_eq!(key(r"ja\route\A.sc"), key("zh-CN/route/./a.sc"));
+    assert_ne!(key("route/a.sc"),key("other/a.sc"));
+    assert_ne!(key("route/ja/a.sc"),key("route/a.sc"));
 }

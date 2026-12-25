@@ -602,7 +602,7 @@ impl Engine {
             if let Some(directory) = path.parent() {
                 std::fs::create_dir_all(directory)?;
             }
-            std::fs::write(path, bytes)?;
+            crate::storage::atomic_write(path, bytes)?;
             return Ok(());
         }
         self.storage
@@ -2084,9 +2084,9 @@ impl Engine {
         }
         self.persist_progress();
     }
-    /// Writes global flags set since the last script change, so ending a backgrounded process
-    /// does not lose them. Saves, read history, unlocks and settings are already on disk.
+    /// 切后台只刷新已提交的已读位，不把正在播放的台词提前记为已读。
     pub fn flush_progress(&mut self) {
+        self.read_history.borrow_mut().flush(&*self.storage);
         self.snapshot_progress();
     }
     fn title_activate(&mut self, item: usize) {
