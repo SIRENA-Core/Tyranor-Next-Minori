@@ -755,7 +755,7 @@ impl FireflyParticle {
     }
     fn reset(&mut self, base_life: i64) {
         let base_life = base_life.max(1);
-        let (w,h) = crate::stage_fx::canvas();
+        let (w, h) = crate::stage_fx::canvas();
         for point in &mut self.points {
             point[0] = (rand_u32() % (2 * w as u32)) as f64 - w as f64 / 2.0;
             point[1] = (rand_u32() % (2 * h as u32)) as f64 - h as f64 / 2.0;
@@ -767,13 +767,14 @@ impl FireflyParticle {
         self.x = self.points[0][0] as i32;
         self.y = self.points[0][1] as i32;
     }
-    fn tick(&mut self, elapsed: i64, base_life: i64) {
+    fn tick(&mut self, elapsed: i64) {
         self.age += elapsed;
         if self.age < self.life {
             self.set_curve(self.age as f64 / self.life as f64);
         } else {
             self.set_curve(1.0);
-            self.reset(base_life);
+            let previous_life = self.life;
+            self.reset(previous_life);
         }
     }
     fn set_curve(&mut self, t: f64) {
@@ -805,7 +806,8 @@ pub struct Firefly {
     pub alpha: u16,
     pub fading_out: bool,
     fade_accumulator: u32,
-    clock: crate::stage_fx::MsClock,
+    clock: u32,
+    last_update: Option<u32>,
 }
 impl Firefly {
     pub fn new(count: i64, life: i64) -> Self {
@@ -813,7 +815,7 @@ impl Firefly {
     }
     pub fn with_prefix(prefix: &str, count: i64, life: i64) -> Self {
         let count = count.clamp(0, 256) as usize;
-        let base_life = life.unsigned_abs().clamp(1, u32::MAX as u64) as i64;
+        let base_life = life.unsigned_abs().max(1) as i64;
         Firefly {
             prefix: prefix.to_string(),
             particles: (0..count).map(|_| FireflyParticle::new(base_life)).collect(),
@@ -822,7 +824,8 @@ impl Firefly {
             alpha: 0,
             fading_out: false,
             fade_accumulator: 0,
-            clock: Default::default(),
+            clock: 0,
+            last_update: None,
         }
     }
     pub fn image_name(&self, texture: usize) -> String {
@@ -834,8 +837,19 @@ impl Firefly {
         format!("{}{suffix}", self.prefix)
     }
     pub fn tick(&mut self) -> bool {
-        // 毫秒单位待原版录像确认。
-        let elapsed = self.clock.advance() as u32;
+        const DRAW_INTERVAL: u32 = 10;
+        self.clock = self.clock.wrapping_add(1);
+        let elapsed = match self.last_update {
+            None => 1,
+            Some(last) => {
+                let elapsed = self.clock.abs_diff(last);
+                if elapsed < DRAW_INTERVAL {
+                    return true;
+                }
+                if elapsed > 20 { DRAW_INTERVAL } else { elapsed }
+            }
+        };
+        self.last_update = Some(self.clock);
         if self.fading_out {
             self.alpha = self.alpha.saturating_sub(16);
             if self.alpha == 0 {
@@ -847,7 +861,7 @@ impl Firefly {
             self.alpha = self.alpha.saturating_add(step).min(256);
         }
         for particle in &mut self.particles {
-            particle.tick(elapsed as i64, self.base_life);
+            particle.tick(elapsed as i64);
         }
         true
     }
@@ -879,10 +893,10 @@ impl SnowParticle {
         }
     }
 
-    fn advance(&mut self, ms: i64) {
+    fn advance(&mut self, ticks: i64) {
         // 0x42f490：运动时 y 的偏置为 30，初始化时为 50。
-        self.fixed[0] += self.velocity[0] * ms;
-        self.fixed[1] += self.velocity[1] * ms;
+        self.fixed[0] += self.velocity[0] * ticks;
+        self.fixed[1] += self.velocity[1] * ticks;
         self.x = (self.fixed[0] / 65536) as i32 - 50;
         self.y = (self.fixed[1] / 65536) as i32 - 30;
     }
@@ -893,13 +907,12 @@ pub struct SnowEffect {
     pub particles: Vec<SnowParticle>,
     pub alpha: u16,
     pub fading_out: bool,
-    clock: crate::stage_fx::MsClock,
 }
 impl SnowEffect {
     fn new(mut random: impl FnMut() -> u32) -> Self {
         Self {
             particles: (0..50).map(|_| SnowParticle::spawn(false, &mut random)).collect(),
-            alpha: 0, fading_out: false, clock: Default::default(),
+            alpha: 0, fading_out: false,
         }
     }
     pub fn tick(&mut self) -> bool {
@@ -909,10 +922,10 @@ impl SnowEffect {
         } else {
             self.alpha = self.alpha.saturating_add(4).min(255);
         }
-        let ms = self.clock.advance();
+        // 先行篇 0x451d85 传入 100 Hz 计数，0x423234 直接乘以差值。
         let (_, h) = crate::stage_fx::canvas();
         for p in &mut self.particles {
-            p.advance(ms);
+            p.advance(1);
             if p.y >= h { *p = SnowParticle::spawn(true, &mut rand_u32); }
         }
         true
@@ -2510,7 +2523,7 @@ mod compat_scene_tests {
     }
 
     #[test]
-    fn particles_use_canvas_and_ms() {
+    fn particles_use_canvas_and_native_ticks() {
         let saved = crate::stage_fx::canvas();
         for (w,h) in [(800,600),(1024,640),(1280,720)] {
             crate::stage_fx::set_canvas(w,h);
@@ -2520,8 +2533,9 @@ mod compat_scene_tests {
                 assert!((-h/2..3*h/2).contains(&(point[1] as i32)));
             }
             fire.particles[0].life = 6000;
-            for _ in 0..599 { fire.tick(); }
-            assert_eq!(fire.particles[0].age,5990);
+            // 沿用原来的首次更新 1 tick，之后每累计 10 tick 更新一次。
+            for _ in 0..6000 { fire.tick(); }
+            assert_eq!(fire.particles[0].age,5991);
             fire.tick();
             assert_eq!(fire.particles[0].age,0);
 
@@ -2544,7 +2558,7 @@ mod compat_scene_tests {
             let first = snow.particles[0].clone();
             snow.particles[1].fixed[1] = i64::from(h+30) << 16;
             snow.tick();
-            assert_eq!(snow.particles[0].fixed[1], first.fixed[1]+first.velocity[1]*10);
+            assert_eq!(snow.particles[0].fixed[1], first.fixed[1]+first.velocity[1]);
             assert_eq!(snow.particles[1].y,-50);
         }
         crate::stage_fx::set_canvas(saved.0,saved.1);
