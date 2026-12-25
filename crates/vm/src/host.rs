@@ -41,6 +41,7 @@ pub trait Host {
     fn voice_playing(&self) -> bool {
         false
     }
+    fn set_cg_registration(&mut self, _enabled: bool) {}
     fn stage(&mut self, s: &Stage);
     fn char_cmd(&mut self, _c: &CharCmd) {}
     fn select(&mut self, _s: &Select) {}

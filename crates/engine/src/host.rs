@@ -26,6 +26,7 @@ pub struct EngineHost {
     pub read_history: Rc<RefCell<ReadHistory>>,
     pub storage: Rc<dyn StorageBackend>,
     pub(crate) inline: crate::inline_ops::Timeline,
+    register_cg: bool,
     pending_read: Option<(String, u32)>,
     pub strict_mode: bool,
     pub voice_keys: Rc<Vec<String>>,
@@ -67,6 +68,7 @@ impl EngineHost {
             read_history,
             storage,
             inline: Default::default(),
+            register_cg: true,
             pending_read: None,
             strict_mode: strict_mode_from_env(),
             voice_keys: Rc::new(Vec::new()),
@@ -233,9 +235,12 @@ impl Host for EngineHost {
     fn voice_playing(&self) -> bool {
         self.audio.borrow().voice_playing()
     }
+    fn set_cg_registration(&mut self, enabled: bool) {
+        self.register_cg = enabled;
+    }
     fn stage(&mut self, s: &Stage) {
-        let mut seen_changed = false;
-        {
+        if self.register_cg {
+            let mut seen_changed = false;
             let mut seen = self.cg_seen.borrow_mut();
             let bg_name = s.file.to_string();
             if !bg_name.is_empty() && bg_name != "*" {
@@ -591,6 +596,18 @@ mod unsupported_script_tests {
             Rc::new(RefCell::new(crate::audio::NullAudio::default())),
             Rc::new(RefCell::new(CgSeen::default())),
             Rc::new(RefCell::new(Settings::default())))
+    }
+
+    #[test]
+    fn noaddcgv_controls_registration_not_rendering() {
+        for (prefix,seen) in [("",true),(".set NOADDCGV = 0\n",true),(".set NOADDCGV = 1\n",false)] {
+            let scene = Rc::new(RefCell::new(Scene::default()));
+            let mut vm = eden_vm::Vm::new(host(scene.clone()),"a",
+                eden_formats::ScriptIr::parse(&format!("{prefix}.stage * bg.png 0 0\n.end")));
+            while matches!(vm.state(),eden_vm::RunState::Running) { vm.step(); }
+            assert!(scene.borrow().bg.is_some());
+            assert_eq!(vm.host().cg_seen.borrow().contains("bg.png"),seen);
+        }
     }
 
     #[test]

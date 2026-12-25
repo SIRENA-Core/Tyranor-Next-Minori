@@ -5,6 +5,7 @@ pub const MAX_SE_CHANNELS: usize = 16;
 pub const SE_CHANNEL_NAMES: [&str; MAX_SE_CHANNELS] = ["se1","se2","se3","se4","se5","se6","se7","se8","se9","se10","se11","se12","se13","se14","se15","se16"];
 const SE_COMMAND_TAGS: [&str; MAX_SE_CHANNELS] = ["playSE","playSE2","playSE3","playSE4","playSE5","playSE6","playSE7","playSE8","playSE9","playSE10","playSE11","playSE12","playSE13","playSE14","playSE15","playSE16"];
 pub const KNOWN_TAGS: &[&str] = &[
+    "deleteVar",
     "setGlobal",
     "set",
     "if",
@@ -111,6 +112,7 @@ pub struct Node {
 pub enum NodeKind {
     NoOp(NoOp),
     Message(Message),
+    DeleteVar(String),
     SetGlobal(Assign),
     Set(Assign),
     If(If),
@@ -836,6 +838,7 @@ impl NodeKind {
         match self {
             NodeKind::NoOp(_) => "",
             NodeKind::Message(_) => "message",
+            NodeKind::DeleteVar(_) => "deleteVar",
             NodeKind::SetGlobal(_) => "setGlobal",
             NodeKind::Set(_) => "set",
             NodeKind::If(_) => "if",
@@ -913,6 +916,7 @@ impl NodeKind {
                 s.push_str(&m.body_text());
                 s
             }
+            NodeKind::DeleteVar(name) => format!(".deleteVar {name}"),
             NodeKind::SetGlobal(a) => {
                 join(".setGlobal", &[a.var.clone(), "=".into(), a.value.to_string()])
             }
@@ -1258,6 +1262,8 @@ fn parse_command(tag: &str, args_str: &str) -> Option<NodeKind> {
         other => other.to_string(),
     };
     match tag {
+        "deleteVar" if args_str.split_whitespace().count() == 1 =>
+            Some(NodeKind::DeleteVar(args_str.trim().to_owned())),
         "setGlobal" | "set" => {
             let value = if args.len() == 3 && args[1] == Arg::Word("=".into()) {
                 AssignValue::Simple(args[2].clone())

@@ -787,7 +787,7 @@ impl Engine {
         if let (true, Some(vm)) = (in_game, &mut self.vm) {
             let control_disabled = vm.pragma_enabled("disable_control");
             let skip = (self.fast_forward || self.adv_mode == 2) && !control_disabled
-                && background_ok;
+                && !vm.pragma_enabled("skip_disable") && background_ok;
             let movie_active = self.scene.borrow().movie.is_some();
             self.scene.borrow_mut().skipping = skip;
             vm.host_mut().inline.advance(&mut self.scene.borrow_mut(), skip);

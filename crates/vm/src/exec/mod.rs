@@ -479,7 +479,7 @@ impl<H: Host> Vm<H> {
     }
 
     pub fn skip_wait(&mut self) {
-        if !self.pragma_enabled("disable_control") && matches!(self.state, RunState::WaitFrames(_))
+        if !self.pragma_enabled("disable_control") && !self.pragma_enabled("skip_disable") && matches!(self.state, RunState::WaitFrames(_))
             && matches!(self.ir.nodes.get(self.pc as usize - 1).map(|n| &n.kind), Some(NodeKind::Wait(_))) {
             self.pump(u32::MAX);
         }
@@ -583,8 +583,12 @@ impl<H: Host> Vm<H> {
         match kind {
             NoOp(_) | Label(_) => Step::Continue,
             Message(_) => handlers::text::exec(self),
-            Stage(_)
-            | Char(_)
+            Stage(_) => {
+                let enabled = self.locals.get("NOADDCGV").is_none_or(|v| atoi_def0(v) == 0);
+                self.host.set_cg_registration(enabled);
+                handlers::scene::exec(self)
+            }
+            Char(_)
             | Transition(_)
             | Vscroll(_)
             | Hscroll(_)
@@ -601,7 +605,7 @@ impl<H: Host> Vm<H> {
             | Cutin(_)
             | RotateFg(_) => handlers::scene::exec(self),
             PlayBgm(_) | PlaySe(_) | PlayVoice(_) | Movie(_) => handlers::av::exec(self),
-            SetGlobal(_) | Set(_) | Pragma(_) | Panel(_) | Wait(_) | Raw(_) => {
+            DeleteVar(_) | SetGlobal(_) | Set(_) | Pragma(_) | Panel(_) | Wait(_) | Raw(_) => {
                 handlers::system::exec(self)
             }
             Goto(_) | If(_) | Select(_) | Chain(_) | End => handlers::flow::exec(self),
@@ -796,6 +800,18 @@ mod edition_and_filter_tests {
         let j = run('j', src);
         assert_eq!(j.locals().get("a").map(String::as_str), Some("2"));
         assert_eq!(j.locals().get("b"), None);
+    }
+    #[test]
+    fn delete_both_scopes_and_toggle_skip() {
+        let mut vm = run('e', ".set x = 1\n.setGlobal x = 2\n.deleteVar x\n.pragma skip_disable\n.wait 2\n.pragma skip_enable\n.wait 2\n.end");
+        assert!(!vm.locals.contains_key("x") && !vm.globals.contains_key("x"));
+        vm.skip_wait();
+        assert_eq!(vm.state(),&RunState::WaitFrames(2));
+        vm.pump(2);
+        vm.step();
+        vm.step();
+        vm.skip_wait();
+        assert_eq!(vm.state(),&RunState::Running);
     }
     #[test]
     fn timed_pause_cancels_auto_until_enabled_again() {

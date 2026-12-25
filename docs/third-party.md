@@ -86,3 +86,7 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+## 脚本运行行为参考
+
+[shinki-emu-musica](https://github.com/Project-Shinkirou/shinki-emu-musica/tree/3e23ab6)（提交 3e23ab6）：已读、消息、存档及脚本控制的行为参考，未移植代码。

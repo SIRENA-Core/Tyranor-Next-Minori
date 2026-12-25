@@ -232,6 +232,7 @@ fn classify_node(kind: &NodeKind) -> Option<(String, SupportStatus, String, Opti
             let s = if m.speaker.is_some() { "S" } else { "-" };
             Some(("message".into(), SupportStatus::Implemented, format!("{v}{s}"), None))
         }
+        NodeKind::DeleteVar(_) => Some(("deleteVar".into(), SupportStatus::Implemented, "name".into(), None)),
         NodeKind::SetGlobal(a) => {
             let shape = match &a.value {
                 eden_formats::script::AssignValue::Simple(v) => format!("simple({})", classify_arg(v)),
@@ -405,7 +406,7 @@ fn classify_node(kind: &NodeKind) -> Option<(String, SupportStatus, String, Opti
         NodeKind::Pragma(p) => {
             let known = matches!(
                 p.name.as_str(),
-                "monologue" | "monologue_end" | "clear_global_var" | "clear_local_var"
+                "skip_enable" | "skip_disable" | "monologue" | "monologue_end" | "clear_global_var" | "clear_local_var"
             ) || p.name.starts_with("enable_")
                 || p.name.starts_with("disable_");
             let status = if known {
@@ -574,6 +575,14 @@ fn classify_node(kind: &NodeKind) -> Option<(String, SupportStatus, String, Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_skip_and_variable_commands() {
+        let ir = ScriptIr::parse(".pragma skip_disable\n.deleteVar x\n.pragma skip_enable");
+        let mut report = CoverageReport::new("synthetic","ja");
+        report.analyze_script("a",&ir);
+        assert_eq!(report.implemented_lines,3);
+    }
 
     #[test]
     fn reports_fallback_transitions_separately() {
