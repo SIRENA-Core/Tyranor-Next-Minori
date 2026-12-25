@@ -798,6 +798,11 @@ mod edition_and_filter_tests {
         assert_eq!(j.locals().get("b"), None);
     }
     #[test]
+    fn timed_pause_cancels_auto_until_enabled_again() {
+        assert_eq!(run('e',r".message 1 v @ A\a\wB").state(), &RunState::AwaitInput);
+        assert_eq!(run('e',r".message 1 v @ A\wB\a\v").state(), &RunState::AwaitAutoMessage{wait_voice:true});
+    }
+    #[test]
     fn local_save_roundtrip_preserves_current_global_state() {
         use eden_formats::save::{parse_body, write_body};
         let mut vm = run('e', ".set flag = 7\n.message 1 v @ test");

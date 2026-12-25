@@ -800,7 +800,7 @@ impl Engine {
                     let mut s = self.scene.borrow_mut();
                     match &mut s.message {
                         Some(m) if !m.done() => {
-                            m.reveal_all();
+                            m.skip_text();
                             true
                         }
                         _ => false,
@@ -1052,6 +1052,9 @@ impl Engine {
         }
         self.tick_cg_anim();
         self.scene.borrow_mut().effect_tick = self.settings.borrow().screen_effect != 0;
+        if in_game && (self.settings.borrow().mute_voice || !self.audio.borrow().voice_playing()) {
+            if let Some(m) = &mut self.scene.borrow_mut().message { m.release_voice(); }
+        }
         self.scene.borrow_mut().tick();
         self.sync_stage_fx();
         let mut gallery_dead = false;

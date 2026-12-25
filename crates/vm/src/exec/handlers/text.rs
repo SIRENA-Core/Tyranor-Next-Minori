@@ -36,11 +36,18 @@ pub fn exec<H: Host>(vm: &mut Vm<H>) -> crate::Step {
             body: eden_formats::script::split_inline(&m.body_text()).0,
             view,
         });
-    let auto = m.body.iter().any(|t| matches!(t, BodyToken::Ctrl(c) if c == "\\a"));
-    let wait_voice = m
-        .body
-        .iter()
-        .any(|t| matches!(t, BodyToken::Ctrl(c) if c == "\\v"));
+    let mut auto = false;
+    let mut wait_voice = false;
+    for token in &m.body {
+        if let BodyToken::Ctrl(c) = token {
+            match c.as_str() {
+                "\\a" => auto = true,
+                "\\w" => auto = false,
+                "\\v" => wait_voice = true,
+                _ => {}
+            }
+        }
+    }
     vm.state = if auto {
         crate::RunState::AwaitAutoMessage {
             wait_voice,

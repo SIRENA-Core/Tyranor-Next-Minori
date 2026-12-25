@@ -334,18 +334,21 @@ pub fn plain_text(text: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
-/// 正文里 `\p`（点击后接着显示）前面的可见字数，按出现顺序。
-pub fn pause_points(text: &str) -> Vec<usize> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pause { Click, Delay(u8), Voice }
+
+pub fn pause_points(text: &str) -> Vec<(usize, Pause)> {
     let mut out = Vec::new();
-    let mut prev = None;
-    for (i, c) in text.char_indices() {
-        if c == 'p' && matches!(prev, Some('\\' | '￥')) {
-            let start = i - prev.map_or(0, char::len_utf8);
-            out.push(visible_chars(&text[..start]));
-            prev = None;
-            continue;
-        }
-        prev = if matches!(prev, Some('\\' | '￥')) { None } else { Some(c) };
+    let mut chars = text.char_indices();
+    while let Some((i,c)) = chars.next() {
+        if !matches!(c, '\\' | '￥') { continue; }
+        let pause = match chars.next() {
+            Some((_, 'p')) => Pause::Click,
+            Some((_, 'w')) => Pause::Delay(10),
+            Some((_, 'v')) => Pause::Voice,
+            _ => continue,
+        };
+        out.push((visible_chars(&text[..i]), pause));
     }
     out
 }

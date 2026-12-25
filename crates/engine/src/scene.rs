@@ -214,8 +214,8 @@ pub struct MessageState {
     pub visible_total: usize,
     pub is_read: bool,
     pub char_interval: u32,
-    /// `\p` 断点（可见字数），原程序在这里停下等点击再接着显示后面的字。
-    pub pauses: Vec<usize>,
+    /// 可见字数和放行条件；允许同一位置有多个停顿。
+    pub pauses: Vec<(usize, crate::render::text::Pause)>,
     /// 已经点过的断点个数。
     pub pause_cursor: usize,
 }
@@ -228,7 +228,7 @@ impl MessageState {
         voice: Option<String>,
     ) {
         let base = self.visible_total;
-        self.pauses.extend(crate::render::text::pause_points(body).into_iter().map(|p| base + p));
+        self.pauses.extend(crate::render::text::pause_points(body).into_iter().map(|(p,kind)| (base + p,kind)));
         self.body.push_str(body);
         self.visible_total = self.visible_total.saturating_add(visible);
         if speaker.is_some() {
@@ -237,20 +237,42 @@ impl MessageState {
         self.voice = voice;
     }
     pub fn done(&self) -> bool {
-        self.revealed >= self.visible_total
+        self.revealed >= self.visible_total && self.pause_cursor >= self.pauses.len()
     }
     /// 当前这一段能显示到的字数。
     fn segment_limit(&self) -> usize {
-        self.pauses.get(self.pause_cursor).copied().unwrap_or(self.visible_total).min(self.visible_total)
+        self.pauses.get(self.pause_cursor).map(|p| p.0).unwrap_or(self.visible_total).min(self.visible_total)
     }
     /// 停在 `\p` 断点上等点击。
     pub fn paused(&self) -> bool {
-        !self.done() && self.revealed >= self.segment_limit()
+        self.at_pause() && matches!(self.pauses[self.pause_cursor].1, crate::render::text::Pause::Click)
+    }
+    fn at_pause(&self) -> bool {
+        self.pause_cursor < self.pauses.len() && self.revealed >= self.segment_limit()
+    }
+    pub(crate) fn release_voice(&mut self) {
+        if self.at_pause() && matches!(self.pauses[self.pause_cursor].1, crate::render::text::Pause::Voice) {
+            self.pause_cursor += 1;
+            self.char_timer = 0;
+        }
+    }
+    pub(crate) fn skip_text(&mut self) {
+        self.pause_cursor = self.pauses.len();
+        self.revealed = self.visible_total;
+        self.char_timer = 0;
     }
     fn type_tick(&mut self) {
-        if self.done() || self.paused() {
+        if self.at_pause() {
+            if let crate::render::text::Pause::Delay(remaining) = &mut self.pauses[self.pause_cursor].1 {
+                *remaining = remaining.saturating_sub(1);
+                if *remaining == 0 {
+                    self.pause_cursor += 1;
+                    self.char_timer = 0;
+                }
+            }
             return;
         }
+        if self.done() { return; }
         if self.char_timer > 0 {
             self.char_timer -= 1;
             return;
@@ -2511,9 +2533,27 @@ mod pause_and_seq_tests {
         }
     }
     #[test]
+    fn timed_and_voice_pauses_block_only_until_release() {
+        let mut m = msg(r"a\wb\vc");
+        m.type_tick();
+        for _ in 0..10 { m.type_tick(); assert_eq!(m.revealed,1); }
+        m.type_tick();
+        for _ in 0..15 { m.type_tick(); assert_eq!(m.revealed,2); }
+        m.release_voice();
+        m.type_tick();
+        assert!(m.done());
+        let mut silent = msg(r"\vX");
+        silent.release_voice();
+        silent.type_tick();
+        assert!(silent.done());
+        let mut skip = msg(r"\wX\vY");
+        skip.skip_text();
+        assert!(skip.done());
+    }
+    #[test]
     fn backslash_p_pauses_until_click() {
         let mut m = msg("ab\\pcd");
-        assert_eq!(m.pauses, vec![2]);
+        assert_eq!(m.pauses, vec![(2,crate::render::text::Pause::Click)]);
         for _ in 0..10 {
             m.type_tick();
         }
