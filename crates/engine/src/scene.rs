@@ -2098,6 +2098,41 @@ impl Scene {
             }
         }
     }
+    /// 单页回看只取画面变量，不允许回看条目的滤镜字段注入其他存档状态。
+    pub(crate) fn from_message_view(view: &eden_vm::MessageView) -> Self {
+        use crate::image_fx::LayerKind;
+        use eden_vm::host::StageFilters;
+        let mut fields = std::collections::BTreeMap::from([
+            ("stage_BGFilename".into(), view.bg.clone()),
+            ("stage_BGX".into(), view.bg_x.clone()),
+            ("stage_BGY".into(), view.bg_y.clone()),
+            ("panel_Mode".into(), view.panel_mode.clone()),
+        ]);
+        for (key, value) in &view.filters {
+            if StageFilters::SCREEN_KEYS.contains(&key.as_str())
+                || StageFilters::OVERLAY_KEYS.contains(&key.as_str())
+                || StageFilters::HSV_KEYS.contains(&key.as_str())
+            {
+                fields.insert(key.clone(), value.clone());
+            }
+        }
+        let mut scene = Self::rebuild_from_system(&fields);
+        scene.fg_layers = view.fg.iter()
+            .filter(|name| !name.is_empty() && *name != "*")
+            .map(|name| scene.fx_name(name, LayerKind::Foreground, None)).collect();
+        scene.fg_x = view.fg_x.parse().unwrap_or(0);
+        scene.fg_y = view.fg_y.parse().unwrap_or(0);
+        scene.stands = view.stands.iter()
+            .filter(|s| !s.resource.is_empty() && s.resource != "*")
+            .map(|s| SceneStand {
+                resource: scene.fx_name(&s.resource, LayerKind::Stand, None),
+                x: s.x, y_off: s.y_off, z: s.z, alpha: s.alpha,
+                visible: true, movie: None, seq: None,
+            }).collect();
+        scene.stands.sort_by_key(|s| s.z);
+        scene
+    }
+
     pub fn rebuild_from_system(
         system: &std::collections::BTreeMap<String, String>,
     ) -> Scene {

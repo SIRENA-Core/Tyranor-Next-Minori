@@ -80,18 +80,7 @@ impl BacklogView {
     }
 }
 fn scene_for(entry: &BacklogEntry) -> Scene {
-    let mut scene = Scene::default();
-    if !entry.view.bg.is_empty() {
-        scene
-            .stage(
-                &entry.view.bg,
-                entry.view.bg_x.parse().unwrap_or(0),
-                entry.view.bg_y.parse().unwrap_or(0),
-            );
-        scene.active_tr = None;
-        scene.prev_bg = None;
-    }
-    scene.panel_mode = entry.view.panel_mode.parse().unwrap_or(0);
+    let mut scene = Scene::from_message_view(&entry.view);
     let body = entry.body.clone();
     let visible_total = visible_chars(&body);
     scene.message = Some(MessageState {
@@ -111,3 +100,45 @@ fn scene_for(entry: &BacklogEntry) -> Scene {
     scene
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eden_vm::{MessageView, exec::ViewStand};
+
+    #[test]
+    fn single_page_rebuilds_two_stands_and_foreground_without_leaking_to_old_entries() {
+        let entry = |view| BacklogEntry {
+            script: "sample".into(), line: 1, no: 1, voice: String::new(),
+            speaker: String::new(), body: "test".into(), view,
+        };
+        for width in [800,1024,1280] {
+            let old = MessageView { bg: "room".into(), bg_x: "17".into(), ..Default::default() };
+            let full = MessageView {
+                fg: vec!["glass".into(),"mist".into()],
+                fg_x: "12".into(), fg_y: "-2".into(),
+                stands: vec![
+                    ViewStand { resource: "right".into(), x: width*3/4, y_off: 0, z: 2, alpha: 255 },
+                    ViewStand { resource: "left".into(), x: width/4, y_off: -6, z: 1, alpha: 97 },
+                ],
+                filters: vec![("stS".into(), "-40".into()), ("screen_BGFilename".into(),"shade".into())],
+                ..old.clone()
+            };
+            let mut pages = BacklogView::new(vec![entry(old),entry(full)]).unwrap();
+            let scene = pages.scene();
+            assert_eq!((scene.fg_x, scene.fg_y), (12,-2));
+            assert_eq!(scene.fg_layers, ["glass","mist"]);
+            assert_eq!(scene.stands.len(),2);
+            let left = &scene.stands[0];
+            assert_eq!((left.x,left.y_off,left.alpha), (width/4,-6,97));
+            assert_eq!(crate::image_fx::base_name(&left.resource),"left");
+            assert_ne!(left.resource,"left");
+            assert_ne!(scene.bg.as_ref().unwrap().name,"room");
+            pages.older(1);
+            let old = pages.scene();
+            assert!(old.stands.is_empty() && old.fg_layers.is_empty());
+            assert_eq!(old.bg.as_ref().unwrap().name,"room");
+            assert_eq!(old.bg.as_ref().unwrap().win_x,17);
+        }
+    }
+}
