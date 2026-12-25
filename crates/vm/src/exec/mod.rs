@@ -26,7 +26,21 @@ pub enum RunState {
     Ended,
 }
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ViewStand {
+    pub resource: String,
+    pub x: i32,
+    pub y_off: i32,
+    pub z: i64,
+    pub alpha: u8,
+}
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MessageView {
+    pub fg: Vec<String>,
+    pub fg_x: String,
+    pub fg_y: String,
+    pub stands: Vec<ViewStand>,
+    pub filters: Vec<(String, String)>,
     pub font_color: String,
     pub font_size: String,
     pub ruby_size: String,
@@ -78,6 +92,7 @@ impl MessageView {
             st_s: g("stS"),
             st_v: g("stV"),
             tr_param: g("Ct3"),
+            ..Self::default()
         }
     }
     fn capture(system: &BTreeMap<String, String>) -> Self {
@@ -109,6 +124,7 @@ impl MessageView {
             st_s: g("stS"),
             st_v: g("stV"),
             tr_param: g("tr_Param"),
+            ..Self::default()
         }
     }
 }
