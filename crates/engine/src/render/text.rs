@@ -76,6 +76,22 @@ struct BaseTok {
     c: char,
     ruby: Option<String>,
 }
+// 宿主文本仅承认实际换行，不解析脚本、停顿或注音。
+fn literal_tokens(text: &str) -> Vec<Vec<BaseTok>> {
+    text.split('\n')
+        .map(|line| line.chars().map(|c| BaseTok { c, ruby: None }).collect())
+        .collect()
+}
+
+#[test]
+fn host_text_preserves_markup() {
+    let text = r"￥n{ruby}\x{test}\w";
+    let tokens = literal_tokens(&format!("{text}\nB"));
+    assert_eq!(tokens.len(), 2);
+    assert_eq!(tokens[0].iter().map(|t| t.c).collect::<String>(), text);
+    assert!(tokens[0].iter().all(|t| t.ruby.is_none()));
+}
+
 fn body_tokens(body: &str) -> Vec<Vec<BaseTok>> {
     let mut out: Vec<Vec<BaseTok>> = vec![Vec::new()];
     let clean;
@@ -144,7 +160,7 @@ pub fn layout_ex(
     first_line: usize,
     reveal: Option<usize>,
 ) -> TextOut {
-    layout_inner(atlas, vp, text, box_, size, ruby_size, color, shadow, first_line, reveal, true)
+    layout_inner(atlas, vp, text, box_, size, ruby_size, color, shadow, first_line, reveal, true, false)
 }
 /// 姓名框：只排一行，不按框宽自动折行。
 /// 窄的姓名框（字幕条、竖排模式）按正文的折行余量只放得下两个字，
@@ -160,7 +176,7 @@ pub fn layout_name(
     color: [f32; 4],
     shadow: bool,
 ) -> TextOut {
-    layout_inner(atlas, vp, text, box_, size, ruby_size, color, shadow, 0, None, false)
+    layout_inner(atlas, vp, text, box_, size, ruby_size, color, shadow, 0, None, false, false)
 }
 /// 不折行时右边界取无穷远，整段排在一行。
 fn line_breaker(box_: &TextBox, size: f32, shadow: bool, wrap: bool) -> LineBreaker {
@@ -168,7 +184,7 @@ fn line_breaker(box_: &TextBox, size: f32, shadow: bool, wrap: bool) -> LineBrea
     LineBreaker::new(left, if wrap { right } else { f32::INFINITY }, size, shadow, true)
 }
 #[allow(clippy::too_many_arguments)]
-fn layout_inner(
+pub(crate) fn layout_inner(
     atlas: &mut GlyphAtlas,
     vp: &Viewport,
     text: &str,
@@ -180,8 +196,9 @@ fn layout_inner(
     first_line: usize,
     reveal: Option<usize>,
     wrap: bool,
+    literal: bool,
 ) -> TextOut {
-    let segments = body_tokens(text);
+    let segments = if literal { literal_tokens(text) } else { body_tokens(text) };
     let [_, top, right, _bottom] = box_.rect;
     let mut width_map = std::collections::HashMap::new();
     for t in segments.iter().flatten() {

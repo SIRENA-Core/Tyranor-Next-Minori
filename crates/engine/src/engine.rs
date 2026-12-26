@@ -24,7 +24,7 @@ use crate::render::frame::{
     EffectSpriteDraw, FrameDraw, MaskTransitionDraw, SpriteDraw, StageFade,
 };
 use crate::render::text::{
-    layout_ex, layout_name, speaker_display_for_panel, GlyphQuad, TextBox, MSG_BOX_BAR, MSG_BOX_FULL,
+    layout_ex, layout_inner, speaker_display_for_panel, GlyphQuad, TextBox, MSG_BOX_BAR, MSG_BOX_FULL,
     MSG_BOX_FULL2, MSG_BOX_HD, MSG_BOX_HD_FULL, MSG_BOX_PANEL1, NAME_BOX_BAR, NAME_BOX_FULL,
     NAME_BOX_HD, NAME_BOX_HD_FULL, NAME_BOX_PANEL1,
 };
@@ -276,7 +276,30 @@ pub struct EngineServices {
     pub read_history: Rc<RefCell<crate::read_history::ReadHistory>>,
     pub progress: std::collections::BTreeMap<String, String>,
 }
+/// 当前页的纯文本显示覆盖。空缺项保留原生排版，选项按 VM 顺序对应。
+#[derive(Default, PartialEq, Eq)]
+pub struct DisplayText {
+    pub body: Option<String>,
+    pub speaker: Option<String>,
+    pub choices: Vec<Option<String>>,
+}
+
+impl DisplayText {
+    fn name(&self, msg: &crate::scene::MessageState, mode: i64) -> Option<String> {
+        let Some(name) = &self.speaker else {
+            return msg.speaker.as_deref().and_then(|s| speaker_display_for_panel(s, mode));
+        };
+        match mode {
+            4 => None,
+            _ if name.is_empty() => None,
+            1 => Some(format!("【{name}】")),
+            _ => Some(name.clone()),
+        }
+    }
+}
+
 pub struct Engine {
+    display_text: DisplayText,
     #[cfg(feature = "player")]
     pub renderer: Renderer,
     #[cfg(not(feature = "player"))]
@@ -564,6 +587,7 @@ impl Engine {
             select_hover: None,
             select_press: None,
             runtime_error_reported: false,
+            display_text: DisplayText::default(),
             frame_no: 0,
             #[cfg(feature = "player")]
             next_auto: std::time::Duration::ZERO,
@@ -4347,6 +4371,19 @@ impl Engine {
                 .as_secs_f32(), self.phase_variant()
             );
         }
+        self.redraw_frame()
+    }
+
+    /// 由宿主管理页面生命周期，翻页时传入默认值。原生播放器保持默认值。
+    pub fn set_display_text(&mut self, text: DisplayText) {
+        if text != self.display_text {
+            self.display_text = text;
+            self.shake_snapshot = None;
+        }
+    }
+
+    /// 重排当前画面，不推进脚本、调度器和光标动画。
+    pub fn redraw_frame(&mut self) -> (FrameDraw, Option<MaskTransitionDraw>) {
         let vp = self.viewport();
         let (mut draw, mut mask_tr) = self.compose(&vp);
         let shaking = self.scene.borrow().shake.is_some();
@@ -4607,6 +4644,7 @@ impl Engine {
                         vp,
                         sprites,
                         glyphs,
+                        &self.display_text,
                         scene.message.as_ref(),
                         panel_tr.from,
                         panel1_name,
@@ -4624,6 +4662,7 @@ impl Engine {
                         vp,
                         panel_sprites2,
                         panel_glyphs2,
+                        &self.display_text,
                         scene.message.as_ref(),
                         panel_tr.to,
                         panel1_name,
@@ -4694,17 +4733,12 @@ impl Engine {
                     && (!panel_hidden || backlog_active)
                 {
                     if let Some(msg) = &scene.message {
-                        let name = msg
-                            .speaker
-                            .as_deref()
-                            .and_then(|s| speaker_display_for_panel(
-                                s,
-                                scene.panel_mode,
-                            ));
+                        let display = &self.display_text;
+                        let name = display.name(msg, scene.panel_mode);
                         if let (Some(box_), Some(shown)) = (name_box, name.as_deref()) {
                             glyphs
                                 .extend(
-                                    layout_name(
+                                    layout_inner(
                                             &mut self.atlas,
                                             vp,
                                             shown,
@@ -4712,7 +4746,7 @@ impl Engine {
                                             font_size,
                                             ruby_size,
                                             [1.0, 1.0, 1.0, 1.0],
-                                            hd,
+                                            hd, 0, None, false, display.speaker.is_some(),
                                         )
                                         .quads,
                                 );
@@ -4720,17 +4754,19 @@ impl Engine {
                         let first_line = usize::from(
                             !hd && name.is_some() && scene.panel_mode == 1,
                         );
-                        let body = layout_ex(
+                        let body = layout_inner(
                             &mut self.atlas,
                             vp,
-                            &msg.body,
+                            display.body.as_deref().unwrap_or(&msg.body),
                             msg_box,
                             font_size,
                             ruby_size,
                             [1.0, 1.0, 1.0, 1.0],
                             true,
                             first_line,
-                            Some(msg.revealed),
+                            display.body.is_none().then_some(msg.revealed),
+                            true,
+                            display.body.is_some(),
                         );
                         glyphs.extend(body.quads);
                         let awaiting = !backlog_active
@@ -4798,13 +4834,15 @@ impl Engine {
                             uv: [0.0, 0.0, 1.0, 1.0],
                             color: [1.0; 4],
                         });
-                        let text_w = ch.text.chars().count() as f32 * 24.0;
+                        let translated = self.display_text.choices.get(idx).and_then(Option::as_deref);
+                        let label = translated.unwrap_or(&ch.text);
+                        let text_w = label.chars().count() as f32 * 24.0;
                         let tx = rect[0] + ((rect[2] - rect[0]) - text_w).max(24.0) * 0.5;
                         let ty = rect[1] + 6.0;
-                        let out = layout_ex(
+                        let out = layout_inner(
                             &mut self.atlas,
                             vp,
-                            &ch.text,
+                            label,
                             &TextBox {
                                 ox: 0.0,
                                 oy: 0.0,
@@ -4816,6 +4854,8 @@ impl Engine {
                             true,
                             0,
                             None,
+                            true,
+                            translated.is_some(),
                         );
                         panel_glyphs2.extend(out.quads);
                     }
@@ -7127,6 +7167,7 @@ fn push_panel_layer_ex(
     vp: &Viewport,
     sprites: &mut Vec<SpriteDraw>,
     glyphs: &mut Vec<GlyphQuad>,
+    display: &DisplayText,
     message: Option<&crate::scene::MessageState>,
     mode: i64,
     panel1_name: &str,
@@ -7181,26 +7222,29 @@ fn push_panel_layer_ex(
             color: [alpha; 4],
         });
     let Some(msg) = message else { return };
-    let name = msg.speaker.as_deref().and_then(|s| speaker_display_for_panel(s, mode));
+    let name = display.name(msg, mode);
     if let (Some(box_), Some(shown)) = (name_box, name.as_deref()) {
-        let mut out = layout_name(atlas, vp, shown, box_, font_size, ruby_size, [1.0; 4], hd);
+        let mut out = layout_inner(atlas, vp, shown, box_, font_size, ruby_size, [1.0; 4], hd,
+            0, None, false, display.speaker.is_some());
         for q in &mut out.quads {
             q.color[3] *= alpha;
         }
         glyphs.extend(out.quads);
     }
     let first_line = usize::from(!hd && name.is_some() && mode == 1);
-    let mut body = layout_ex(
+    let mut body = layout_inner(
         atlas,
         vp,
-        &msg.body,
+        display.body.as_deref().unwrap_or(&msg.body),
         msg_box,
         font_size,
         ruby_size,
         [1.0; 4],
         true,
         first_line,
-        Some(msg.revealed),
+        display.body.is_none().then_some(msg.revealed),
+        true,
+        display.body.is_some(),
     );
     for q in &mut body.quads {
         q.color[3] *= alpha;
