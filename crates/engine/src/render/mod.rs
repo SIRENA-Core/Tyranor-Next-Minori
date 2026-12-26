@@ -1,3 +1,5 @@
+pub mod frame;
+#[cfg(feature = "player")]
 pub mod gpu;
 pub mod text;
 pub const LOGICAL_W: f32 = 1024.0;

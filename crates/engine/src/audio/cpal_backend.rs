@@ -4,6 +4,7 @@ use super::mixer::{
 };
 use super::{AudioBackend, AuxChannel, FadeTicks, MovieAudioStream, MAX_SE_CHANNELS};
 use crate::vfs::Vfs;
+#[cfg(feature = "player")]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -20,7 +21,10 @@ const ACTIVE_CHANNELS: usize = ACTIVE_MOVIE_TRACK + 1;
 pub struct CpalAudio {
     shared: Arc<MixerShared>,
     tx: Sender<LoaderCmd>,
+    #[cfg(feature = "player")]
     _stream: cpal::Stream,
+    #[cfg(not(feature = "player"))]
+    bank: ResampBank,
     paused: bool,
     vfs: Rc<Vfs>,
     names: RefCell<[Option<String>; SLOTS]>,
@@ -28,6 +32,27 @@ pub struct CpalAudio {
     cursor: usize,
 }
 impl CpalAudio {
+    /// 复用原有声道及加载器，由嵌入方拉取 48 kHz 交错双声道 PCM。
+    #[cfg(not(feature = "player"))]
+    pub fn pull_backend(vfs: Rc<Vfs>) -> std::io::Result<Self> {
+        let shared = Arc::new(MixerShared::new(48000));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = Arc::clone(&shared);
+        std::thread::Builder::new().name("eden-audio-loader".into())
+            .spawn(move || mixer::loader_loop(rx, worker))?;
+        Ok(Self {
+            shared, tx, vfs, bank: ResampBank::new(), paused: false,
+            names: RefCell::new(std::array::from_fn(|_| None)),
+            active: RefCell::new([None; ACTIVE_CHANNELS]),
+            cursor: mixer::STREAM_SLOTS - 1,
+        })
+    }
+    #[cfg(not(feature = "player"))]
+    pub fn pull(&mut self, frames: &mut [[f32; 2]]) {
+        if self.paused { frames.fill([0.0; 2]); }
+        else { self.shared.mix(&mut self.bank, frames.as_flattened_mut()); }
+    }
+    #[cfg(feature = "player")]
     pub fn new(vfs: Rc<Vfs>) -> Option<Self> {
         let host = cpal::default_host();
         let device = host.default_output_device()?;
@@ -153,12 +178,13 @@ impl CpalAudio {
         Some(slot)
     }
 }
+#[cfg(feature = "player")]
 fn output_config(range: cpal::SupportedStreamConfigRange) -> Option<cpal::SupportedStreamConfig> {
     let rate = 48000u32.clamp(range.min_sample_rate().0, range.max_sample_rate().0);
     range.try_with_sample_rate(cpal::SampleRate(rate))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "player"))]
 mod tests {
     #[test]
     fn accepts_fixed_rate_android_devices() {
@@ -203,15 +229,20 @@ impl CpalAudio {
 impl AudioBackend for CpalAudio {
     fn set_paused(&mut self, paused: bool) {
         if paused == self.paused { return; }
-        let result = if paused {
-            self._stream.pause().map_err(|error| error.to_string())
-        } else {
-            self._stream.play().map_err(|error| error.to_string())
-        };
-        if let Err(error) = result {
-            log::warn!("音频流暂停/恢复失败: {error}");
-        } else {
-            self.paused = paused;
+        #[cfg(not(feature = "player"))]
+        { self.paused = paused; }
+        #[cfg(feature = "player")]
+        {
+            let result = if paused {
+                self._stream.pause().map_err(|error| error.to_string())
+            } else {
+                self._stream.play().map_err(|error| error.to_string())
+            };
+            if let Err(error) = result {
+                log::warn!("音频流暂停/恢复失败: {error}");
+            } else {
+                self.paused = paused;
+            }
         }
     }
     fn play_bgm(

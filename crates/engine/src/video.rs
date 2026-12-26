@@ -27,6 +27,7 @@ pub enum MoviePixels {
     Nv12 { luma: Arc<Vec<u8>>, chroma: Arc<Vec<u8>> },
     Bgra8(Arc<Vec<u8>>),
     Rgba8(Arc<Vec<u8>>),
+    #[cfg(feature = "player")]
     Rgba8Texture(Arc<wgpu::Texture>),
 }
 #[derive(Clone, Debug)]
@@ -81,6 +82,9 @@ pub trait VideoBackend {
     fn current_frame(&self) -> Option<MovieFrame>;
     fn cleanup(&mut self, audio: &mut dyn AudioBackend);
 }
+#[cfg(not(feature = "player"))]
+pub fn create_layer_video_backend() -> Option<Box<dyn VideoBackend>> { None }
+#[cfg(feature = "player")]
 pub fn create_layer_video_backend() -> Option<Box<dyn VideoBackend>> {
     #[cfg(windows)]
     {

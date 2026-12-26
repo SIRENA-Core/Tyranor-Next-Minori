@@ -1,5 +1,5 @@
+pub use super::frame::*;
 use crate::font::GlyphAtlas;
-use crate::render::text::GlyphQuad;
 use crate::render::Viewport;
 use crate::resource::ResourceStore;
 use crate::vfs::Image;
@@ -34,33 +34,6 @@ struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, @l
 }
 "#;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum SpriteBlend {
-    Normal,
-    Screen,
-    Multiply,
-    Additive,
-}
-
-/// 按原程序 0x41cee0 规则根据资源文件名后缀判断混合模式：
-/// `_sc.png` 滤色、`_ml.png` 正片叠底、`_ad.png` 加法。
-pub(crate) fn sprite_blend(name: &str) -> SpriteBlend {
-    let base = crate::image_fx::base_name(name);
-    let len = base.len();
-    if len < 7 || !base.is_char_boundary(len - 7) {
-        return SpriteBlend::Normal;
-    }
-    let tail = &base[len - 7..];
-    if tail.eq_ignore_ascii_case("_sc.png") {
-        SpriteBlend::Screen
-    } else if tail.eq_ignore_ascii_case("_ml.png") {
-        SpriteBlend::Multiply
-    } else if tail.eq_ignore_ascii_case("_ad.png") {
-        SpriteBlend::Additive
-    } else {
-        SpriteBlend::Normal
-    }
-}
 const GLYPH_WGSL: &str = r#"
 struct VSOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, @location(1) color: vec4<f32> };
 @vertex fn vs(@location(0) p: vec2<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>) -> VSOut {
@@ -180,14 +153,6 @@ struct StageTarget {
     new: wgpu::TextureView,
     size: wgpu::Extent3d,
 }
-/// 舞台之外的面板、文字和叠加层不参与过渡。
-#[derive(Clone)]
-pub(crate) struct StageFade {
-    pub old: std::ops::Range<usize>,
-    pub new: std::ops::Range<usize>,
-    pub kind: i64,
-    pub progress: u32,
-}
 struct EffectTexture {
     texture: wgpu::Texture,
     bind: wgpu::BindGroup,
@@ -206,47 +171,6 @@ struct MovieTexture {
     height: u32,
     matrix: MovieColorMatrix,
     kind: MovieTextureKind,
-}
-#[derive(Clone)]
-pub struct FrameDraw {
-    pub sprites: Vec<SpriteDraw>,
-    pub glyphs: Vec<GlyphQuad>,
-    pub sprites2: Vec<SpriteDraw>,
-    pub glyphs2: Vec<GlyphQuad>,
-    pub effects: Vec<EffectSpriteDraw>,
-    pub(crate) movie: Option<MovieFrame>,
-    pub(crate) layer_movies: Vec<(String, MovieFrame)>,
-    /// 整屏绕画面中心的旋转角（弧度），用于 `.shakeScreen O`。
-    pub rotation: f32,
-    pub(crate) stage_fade: Option<StageFade>,
-    pub(crate) fg_rotation: Option<(std::ops::Range<usize>, crate::stage_fx::FgRotation)>,
-}
-#[derive(Clone)]
-pub struct SpriteDraw {
-    pub image: String,
-    pub rect: [f32; 4],
-    pub uv: [f32; 4],
-    pub color: [f32; 4],
-}
-impl SpriteDraw {
-    pub fn full_sized(image: impl Into<String>, w: f32, h: f32) -> Self {
-        SpriteDraw {
-            image: image.into(),
-            rect: [0.0, 0.0, w, h],
-            uv: [0.0, 0.0, 1.0, 1.0],
-            color: [1.0; 4],
-        }
-    }
-    pub fn full(image: impl Into<String>) -> Self {
-        Self::full_sized(image, 1024.0, 640.0)
-    }
-}
-#[derive(Clone)]
-pub struct EffectSpriteDraw {
-    pub image: String,
-    pub x: i32,
-    pub y: i32,
-    pub alpha: u16,
 }
 /// 在物理像素坐标下把顶点绕游戏画面中心旋转 `angle` 弧度（保持横纵比例不变）。
 fn rotate_ndc(vp: &Viewport, verts: &mut [Vertex], angle: f32) {
@@ -292,25 +216,6 @@ fn max_effect_pixel(
     dst_rgba[1] = ((g * alpha + 127) / 255) as u8;
     dst_rgba[2] = ((b * alpha + 127) / 255) as u8;
     dst_rgba[3] = alpha as u8;
-}
-#[derive(Clone)]
-pub struct MaskTransitionDraw {
-    pub mask: String,
-    pub rect: [f32; 4],
-}
-/// 宿主控件位图（预乘 alpha 的 RGBA8）。`id` 相同视为内容相同。
-pub struct OverlayBitmap {
-    pub id: u64,
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
-}
-/// 画在游戏画面之上的一层，`rect` 是物理像素 x/y/w/h，可落在黑边里。
-#[derive(Clone)]
-pub struct OverlayLayer {
-    pub bitmap: Arc<OverlayBitmap>,
-    pub rect: [f32; 4],
-    pub alpha: f32,
 }
 pub struct Renderer {
     overlay: Vec<OverlayLayer>,

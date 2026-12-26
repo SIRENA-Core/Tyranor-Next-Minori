@@ -1320,7 +1320,7 @@ mod tests {
 
     #[test]
     fn animation_cache_keys_preserve_blend_modes() {
-        use crate::render::gpu::sprite_blend;
+        use crate::render::frame::sprite_blend;
         for name in ["ray_ad.png", "noise_ml.png", "light_sc.png", "hair.png"] {
             let key = super::sqz_frame_key(name, 3).unwrap();
             assert_eq!(sprite_blend(&key), sprite_blend(name));

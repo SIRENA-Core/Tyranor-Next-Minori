@@ -32,7 +32,7 @@ pub mod subdir_ui;
 pub mod ui_derive;
 pub mod vfs;
 pub mod video;
-#[cfg(target_os = "android")]
+#[cfg(all(feature = "player", target_os = "android"))]
 mod android_video;
 pub use audio::{AudioBackend, NullAudio};
 pub use cgmode::{CgGallery, CgSeen, CgViewer};
@@ -46,7 +46,7 @@ pub use platform::api::{
     ContextMenuCommand, ContextMenuState, PlatformRequest, PlatformResponse, RequestId,
     ScreenMode, WindowGeometry,
 };
-pub use render::gpu::{OverlayBitmap, OverlayLayer};
+pub use render::frame::{OverlayBitmap, OverlayLayer};
 pub use render::Viewport;
 pub use resource::{
     NativeResourceStore, ResourceGroup, ResourceRequestCache, ResourceState,

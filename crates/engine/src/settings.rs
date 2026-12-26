@@ -1,12 +1,23 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+#[cfg(not(feature = "player"))]
+thread_local! {
+    static HSE_LOCAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[cfg(feature = "player")]
 static HSE_CHANNEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// 由引擎在启动时按游戏 exe 是否带 `volumeHSE` 设置键来开关（genesis 的设置页第 4 行
 /// 就是 H 场景音效音量，exe 里还有 `hse_` 前缀串和 `config\testHSE.wav`）。
 pub fn set_hse_channel(on: bool) {
+    #[cfg(not(feature = "player"))]
+    HSE_LOCAL.set(on);
+    #[cfg(feature = "player")]
     HSE_CHANNEL.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 pub fn hse_channel() -> bool {
+    #[cfg(not(feature = "player"))]
+    return HSE_LOCAL.get();
+    #[cfg(feature = "player")]
     HSE_CHANNEL.load(std::sync::atomic::Ordering::Relaxed)
 }
 /// 去掉目录和 `,音量,声像` 参数后，文件名是否以 `hse_` 开头（不分大小写）。

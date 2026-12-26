@@ -1,6 +1,8 @@
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "player")]
 use crate::audio::cpal_backend::CpalAudio;
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "player")]
 use crate::audio::NullAudio;
 use crate::audio::{parse_vol_pan, AudioBackend, AuxChannel};
 use crate::backlog::{gauge_rect_for, BacklogView};
@@ -16,8 +18,10 @@ use crate::platform::api::{
     ContextMenuCommand, ContextMenuState, PlatformRequest, PlatformResponse, RequestId,
     ScreenMode, WindowGeometry,
 };
-use crate::render::gpu::{
-    EffectSpriteDraw, FrameDraw, MaskTransitionDraw, Renderer, SpriteDraw, StageFade,
+#[cfg(feature = "player")]
+use crate::render::gpu::Renderer;
+use crate::render::frame::{
+    EffectSpriteDraw, FrameDraw, MaskTransitionDraw, SpriteDraw, StageFade,
 };
 use crate::render::text::{
     layout_ex, layout_name, speaker_display_for_panel, GlyphQuad, TextBox, MSG_BOX_BAR, MSG_BOX_FULL,
@@ -32,8 +36,10 @@ use crate::settings::Settings;
 use crate::storage::StorageBackend;
 use crate::vfs::Vfs;
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))]
+#[cfg(feature = "player")]
 use crate::video::NativeVideoBackend;
 #[cfg(target_os = "android")]
+#[cfg(feature = "player")]
 use crate::android_video::AndroidVideoBackend as NativeVideoBackend;
 use crate::video::{MovieStatus, MovieTarget, VideoBackend};
 use eden_vm::{RunState, Scheduler, Step, Vm};
@@ -41,10 +47,14 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+#[cfg(feature = "player")]
 use std::sync::OnceLock;
 use std::time::Duration;
+#[cfg(feature = "player")]
 static SAVE_DIR: OnceLock<PathBuf> = OnceLock::new();
+#[cfg(feature = "player")]
 const USER_DATA_DIR: &str = "userdata";
+#[cfg(feature = "player")]
 fn resolve_save_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("MINORI_SAVE_DIR") {
         return PathBuf::from(dir);
@@ -69,6 +79,7 @@ fn resolve_save_dir() -> PathBuf {
     log::info!("用户数据目录（文档目录）: {}", dir.display());
     dir
 }
+#[cfg(feature = "player")]
 fn probe_writable(dir: &Path) -> bool {
     let probe = dir.join(".eden-write-probe");
     match std::fs::File::create(&probe) {
@@ -266,7 +277,10 @@ pub struct EngineServices {
     pub progress: std::collections::BTreeMap<String, String>,
 }
 pub struct Engine {
+    #[cfg(feature = "player")]
     pub renderer: Renderer,
+    #[cfg(not(feature = "player"))]
+    viewport_size: (u32, u32),
     pub resources: Rc<dyn ResourceStore>,
     native_vfs: Option<Rc<Vfs>>,
     pub scene: Rc<RefCell<Scene>>,
@@ -287,6 +301,7 @@ pub struct Engine {
     select_press: Option<usize>,
     runtime_error_reported: bool,
     frame_no: u64,
+    #[cfg(feature = "player")]
     next_auto: std::time::Duration,
     pub shots: Vec<(std::time::Duration, PathBuf)>,
     pub auto_advance_every: Option<std::time::Duration>,
@@ -368,6 +383,7 @@ impl Engine {
         self.movie.borrow_mut().take_error()
     }
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "player")]
     pub fn new(
         window: impl wgpu::WindowHandle + 'static,
         vfs_root: impl Into<PathBuf>,
@@ -377,6 +393,7 @@ impl Engine {
         Self::new_with_override(window, vfs_root, None, phys_w, phys_h)
     }
     #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(feature = "player")]
     pub fn new_with_override(
         window: impl wgpu::WindowHandle + 'static,
         vfs_root: impl Into<PathBuf>,
@@ -435,7 +452,9 @@ impl Engine {
             },
         )
     }
+    /// 默认 player 构建接收窗口渲染器；关闭默认功能时仅注入服务。
     pub fn assemble(
+        #[cfg(feature = "player")]
         renderer: Renderer,
         services: EngineServices,
     ) -> anyhow::Result<Self> {
@@ -519,7 +538,10 @@ impl Engine {
                 });
         }
         Ok(Engine {
+            #[cfg(feature = "player")]
             renderer,
+            #[cfg(not(feature = "player"))]
+            viewport_size: (logical_w as u32, logical_h as u32),
             resources,
             native_vfs,
             scene,
@@ -543,6 +565,7 @@ impl Engine {
             select_press: None,
             runtime_error_reported: false,
             frame_no: 0,
+            #[cfg(feature = "player")]
             next_auto: std::time::Duration::ZERO,
             shots: Vec::new(),
             auto_advance_every: None,
@@ -606,7 +629,10 @@ impl Engine {
         })
     }
     pub fn resize(&mut self, w: u32, h: u32) {
+        #[cfg(feature = "player")]
         self.renderer.resize(w, h);
+        #[cfg(not(feature = "player"))]
+        { self.viewport_size = (w, h); }
     }
     fn persist_progress(&self) {
         let bytes = match eden_formats::system_dat::encode(&self.progress) {
@@ -630,7 +656,7 @@ impl Engine {
         Ok(format!("saves/{name}"))
     }
     fn read_persistent(&self, path: &Path) -> anyhow::Result<Vec<u8>> {
-        if self.native_vfs.is_some() {
+        if self.file_saves() {
             return Ok(std::fs::read(path)?);
         }
         self.storage
@@ -640,7 +666,7 @@ impl Engine {
     }
     #[cfg(not(target_arch = "wasm32"))]
     fn write_persistent(&self, path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-        if self.native_vfs.is_some() {
+        if self.file_saves() {
             if let Some(directory) = path.parent() {
                 std::fs::create_dir_all(directory)?;
             }
@@ -691,9 +717,12 @@ impl Engine {
         host_drawn.then_some(stage)
     }
     fn viewport(&self) -> Viewport {
+        #[cfg(feature = "player")]
+        let (width, height) = (self.renderer.config_width(), self.renderer.config_height());
+        #[cfg(not(feature = "player"))]
+        let (width, height) = self.viewport_size;
         Viewport::with_logical(
-            self.renderer.config_width(),
-            self.renderer.config_height(),
+            width, height,
             self.logical_w,
             self.logical_h,
         )
@@ -743,14 +772,41 @@ impl Engine {
     fn delete_save_slot(&mut self, abs: usize) {
         let sav = crate::saveload::slot_file(abs, "sav");
         let thumb = crate::saveload::slot_file(abs, "png");
-        let _ = std::fs::remove_file(&sav);
-        let _ = std::fs::remove_file(&thumb);
+        for path in [&sav, &thumb] {
+            if self.file_saves() {
+                let _ = std::fs::remove_file(path);
+            } else if let Ok(key) = Self::persistent_key(path) {
+                let _ = self.storage.remove(&key);
+            }
+        }
         self.saves_exist.set(None);
         self.resources.invalidate_image(&thumb.to_string_lossy());
         if let Some(name) = thumb.file_name().and_then(|n| n.to_str()) {
             self.resources.invalidate_image(&format!("~save/{name}"));
         }
         log::info!("已删除存档槽位 {abs}");
+    }
+    /// 无指针宿主按原始索引选择当前路线、确认按钮或脚本选项。
+    /// 不跳过路线确认页，不执行选项显示文本。
+    pub fn choose_item(&mut self, index: usize) -> bool {
+        if let Some(ask) = &self.ask {
+            if index >= ask.buttons.rects.len() { return false; }
+            self.ask_chosen(ask.kind, index);
+            return true;
+        }
+        if let Some(route) = &self.route_select {
+            if !route.settled() || index >= route.buttons.rects.len() { return false; }
+            self.route_chosen(index);
+            return true;
+        }
+        if matches!(self.phase, Phase::Game)
+            && self.vm.as_mut().is_some_and(|vm| vm.choose_select(index))
+        {
+            self.select_hover = None;
+            self.select_press = None;
+            return true;
+        }
+        false
     }
     pub fn mouse_move(&mut self, phys_x: f32, phys_y: f32) {
         let vp = self.viewport();
@@ -966,7 +1022,7 @@ impl Engine {
             }
             if autosave {
                 let dir = Self::save_dir();
-                let storage = self.native_vfs.is_none().then_some(&*self.storage);
+                let storage = (!self.file_saves()).then_some(&*self.storage);
                 let stem = self.auto_slots.next(&dir, storage);
                 let path = dir.join(format!("{stem}.sav"));
                 if let Err(e) = self.save_impl(&path, self.save_label("オートセーブ", "自动存档"), true) {
@@ -2059,6 +2115,11 @@ impl Engine {
             if let Some(known) = self.saves_exist.get() {
                 return known;
             }
+            if !self.file_saves() {
+                let found = self.storage.has_saves();
+                self.saves_exist.set(Some(found));
+                return found;
+            }
             let found = std::fs::read_dir(Self::save_dir()).is_ok_and(|entries| {
                 entries.flatten().any(|entry| {
                     let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
@@ -2698,6 +2759,12 @@ impl Engine {
         }
         false
     }
+    fn file_saves(&self) -> bool {
+        cfg!(feature = "player") && self.native_vfs.is_some()
+    }
+    #[cfg(not(feature = "player"))]
+    pub(crate) fn save_dir() -> PathBuf { PathBuf::new() }
+    #[cfg(feature = "player")]
     pub(crate) fn save_dir() -> std::path::PathBuf {
         SAVE_DIR.get_or_init(|| {
             let dir = resolve_save_dir();
@@ -2711,7 +2778,7 @@ impl Engine {
         self.side_menu.hide_now();
         let page = self.last_save_page;
         let from_game = matches!(self.phase, Phase::Game);
-        let mut menu = if self.native_vfs.is_some() {
+        let mut menu = if self.file_saves() {
             SaveLoadMenu::open(mode, page, from_game)
         } else {
             SaveLoadMenu::open_with_storage(
@@ -4156,7 +4223,7 @@ impl Engine {
             };
             let thumb = path.with_extension("png");
             self.resources.invalidate_image(&thumb.to_string_lossy());
-            if self.native_vfs.is_some() { return self.auto_writer.submit(job); }
+            if self.file_saves() { return self.auto_writer.submit(job); }
             let (bytes,png) = job.encode()?;
             self.write_persistent(&thumb, &png)?;
             return self.write_persistent(path, &bytes);
@@ -4191,39 +4258,42 @@ impl Engine {
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.write_persistent(path, &bytes)?;
-            let vp = self.viewport();
-            let (draw, mask_tr) = self.compose(&vp);
-            let names: Vec<&str> = draw
-                .sprites
-                .iter()
-                .chain(draw.sprites2.iter())
-                .map(|s| s.image.as_str())
-                .chain(draw.effects.iter().map(|effect| effect.image.as_str()))
-                .chain(mask_tr.as_ref().map(|m| m.mask.as_str()))
-                .collect();
-            self.renderer.prefetch(self.resources.as_ref(), &names);
-            match self
-                .renderer
-                .render_thumbnail_png_sized(
-                    &draw,
-                    mask_tr.as_ref(),
-                    &mut self.atlas,
-                    self.resources.as_ref(),
-                    self.logical_w.round() as u32,
-                    self.logical_h.round() as u32,
-                )
+            #[cfg(feature = "player")]
             {
-                Ok(png) => {
-                    let thumb = path.with_extension("png");
-                    self.write_persistent(&thumb, &png)?;
-                    self.resources.invalidate_image(&thumb.to_string_lossy());
-                    if let Some(name) = thumb.file_name().and_then(|name| name.to_str())
-                    {
-                        self.resources.invalidate_image(&format!("~save/{name}"));
+                let vp = self.viewport();
+                let (draw, mask_tr) = self.compose(&vp);
+                let names: Vec<&str> = draw
+                    .sprites
+                    .iter()
+                    .chain(draw.sprites2.iter())
+                    .map(|s| s.image.as_str())
+                    .chain(draw.effects.iter().map(|effect| effect.image.as_str()))
+                    .chain(mask_tr.as_ref().map(|m| m.mask.as_str()))
+                    .collect();
+                self.renderer.prefetch(self.resources.as_ref(), &names);
+                match self
+                    .renderer
+                    .render_thumbnail_png_sized(
+                        &draw,
+                        mask_tr.as_ref(),
+                        &mut self.atlas,
+                        self.resources.as_ref(),
+                        self.logical_w.round() as u32,
+                        self.logical_h.round() as u32,
+                    )
+                {
+                    Ok(png) => {
+                        let thumb = path.with_extension("png");
+                        self.write_persistent(&thumb, &png)?;
+                        self.resources.invalidate_image(&thumb.to_string_lossy());
+                        if let Some(name) = thumb.file_name().and_then(|name| name.to_str())
+                        {
+                            self.resources.invalidate_image(&format!("~save/{name}"));
+                        }
+                        log::info!("缩略图 → {}", thumb.display());
                     }
-                    log::info!("缩略图 → {}", thumb.display());
+                    Err(e) => log::warn!("缩略图渲染失败: {e:?}"),
                 }
-                Err(e) => log::warn!("缩略图渲染失败: {e:?}"),
             }
             log::info!("存档 → {}", path.display());
             Ok(())
@@ -4268,7 +4338,8 @@ impl Engine {
         log::info!("读档 ← {}（{}:{}）", path.display(), script, pc);
         Ok(())
     }
-    pub fn render(&mut self) {
+    /// 组装一帧逻辑绘制数据，包含震屏状态，不执行窗口呈现和调试自动操作。
+    pub fn compose_frame(&mut self) -> (FrameDraw, Option<MaskTransitionDraw>) {
         self.frame_no += 1;
         if std::env::var_os("EDEN_TRACE").is_some() && self.frame_no % 300 == 0 {
             log::info!(
@@ -4299,6 +4370,12 @@ impl Engine {
             translate_frame_draw(&mut draw, mask_tr.as_mut(), shx, shy);
         }
         draw.rotation = self.scene.borrow().shake_rotation();
+        (draw, mask_tr)
+    }
+    #[cfg(feature = "player")]
+    pub fn render(&mut self) {
+        let vp = self.viewport();
+        let (draw, mask_tr) = self.compose_frame();
         let names: Vec<&str> = draw
             .sprites
             .iter()
@@ -4948,17 +5025,20 @@ impl Engine {
                 let alpha = (self.title_fade as f32 / 255.0).clamp(0.0, 1.0);
                 let item = *hover;
                 let fallback = title_assets.base.is_none();
-                let mut prefetch_names: Vec<&str> = Vec::new();
-                if let Some(base) = title_assets.base.as_deref() {
-                    prefetch_names.push(base);
-                }
-                if item.is_some() {
-                    if let Some(over) = title_assets.over.as_deref() {
-                        prefetch_names.push(over);
+                #[cfg(feature = "player")]
+                {
+                    let mut prefetch_names: Vec<&str> = Vec::new();
+                    if let Some(base) = title_assets.base.as_deref() {
+                        prefetch_names.push(base);
                     }
-                }
-                if !prefetch_names.is_empty() {
-                    self.renderer.prefetch(self.resources.as_ref(), &prefetch_names);
+                    if item.is_some() {
+                        if let Some(over) = title_assets.over.as_deref() {
+                            prefetch_names.push(over);
+                        }
+                    }
+                    if !prefetch_names.is_empty() {
+                        self.renderer.prefetch(self.resources.as_ref(), &prefetch_names);
+                    }
                 }
                 let base_name = title_assets
                     .base
@@ -7319,6 +7399,7 @@ fn visible_title_items() -> usize {
     TITLE_MENU.iter().rposition(|(_, vis)| *vis).map(|i| i + 1).unwrap_or(1)
 }
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg(feature = "player")]
 fn load_progress_from(
     storage: &dyn StorageBackend,
 ) -> std::collections::BTreeMap<String, String> {
@@ -7408,6 +7489,7 @@ fn menu_release_commit(
 fn gallery_wheel_steps(dx: f32, dy: f32) -> (i32, i32) {
     ((-dx * 50.0) as i32, (-dy * 50.0) as i32)
 }
+#[cfg(feature = "player")]
 fn encode_gray_png(data: &[u8], w: u32, h: u32) -> Vec<u8> {
     let mut out = Vec::new();
     {

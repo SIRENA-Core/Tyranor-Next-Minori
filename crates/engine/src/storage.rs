@@ -2,6 +2,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 pub trait StorageBackend {
+    /// 嵌入模式由宿主存储判断是否存在存档，不在工作目录查找。
+    fn has_saves(&self) -> bool { false }
     fn read(&self, key: &str) -> Result<Option<Vec<u8>>, String>;
     fn write(&self, key: &str, bytes: &[u8]) -> Result<(), String>;
     fn remove(&self, key: &str) -> Result<(), String>;
@@ -16,6 +18,9 @@ impl MemoryStorage {
     }
 }
 impl StorageBackend for MemoryStorage {
+    fn has_saves(&self) -> bool {
+        self.values.borrow().keys().any(|key| key.starts_with("saves/eden") && key.ends_with(".sav"))
+    }
     fn read(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
         Ok(self.values.borrow().get(key).cloned())
     }
@@ -190,3 +195,16 @@ mod tests {
     }
 }
 
+
+#[test]
+fn embedded_saves_are_private_to_the_store() {
+    let first = MemoryStorage::default();
+    let second = MemoryStorage::default();
+    first.write("saves/eden0001.png", &[1]).unwrap();
+    assert!(!first.has_saves());
+    first.write("saves/eden0001.sav", &[1]).unwrap();
+    assert!(first.has_saves());
+    assert!(!second.has_saves());
+    first.remove("saves/eden0001.sav").unwrap();
+    assert!(!first.has_saves());
+}

@@ -66,3 +66,14 @@ $env:ANDROID_NDK_HOME = Join-Path $env:ANDROID_HOME 'ndk/27.3.13750724'
 ## 发布边界
 
 推送 main 会触发常规 CI。正式发布须另获明确授权，从 main 手动运行 **Build and test**，传入未使用的 `release_tag`（`v主版本.次版本.修订号`）。核对递增的 versionCode、与标签对应的 versionName 和 [CHANGELOG](../CHANGELOG.md) 同版本二级标题。工作流截取该段发布说明，签名、验签并发布 `Tyranor-Next-Minori.apk`、`SHA256SUMS.txt`、`LICENSE`、`NOTICE`。复核标签、资产与校验值，不分发本机构建。
+
+### 作为嵌入式核心
+
+原 Windows、Android 和 Web 构建保留默认 `player` 功能。原生 Rust 宿主单独依赖 `eden-engine` 时可关闭默认功能。该模式下 `Engine::assemble(services)` 只接收服务，不需要窗口、wgpu 或 CPAL。不要在同一依赖图对同一个包同时启用 player，Cargo 会合并功能。
+
+宿主注入 Vfs、NativeResourceStore、字体、设置及独立的 StorageBackend。可选用 MemoryStorage、NullAudio 和 NullVideoBackend。使用 `CpalAudio::pull_backend` 时由宿主通过 `pull` 拉取 48 kHz 双声道 PCM。调用 `input`、`advance_time` 后用 `compose_frame` 取得逻辑图层、转场和字形坐标，图集从 Engine::atlas 获取，纹理由宿主管理。原生存档请求交给注入的存储，手动档不生成 GPU 缩略图。宿主需要自行处理平台请求和影片。
+
+```sh
+cargo test --locked -p eden-engine --no-default-features -j 2
+cargo tree --locked -p eden-engine --no-default-features --edges normal
+```
